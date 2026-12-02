@@ -28,7 +28,8 @@ export interface Journal {
 export interface StepDef<C> {
   id: string;
   label: string;
-  run: (ctx: C, log: Logger, created: Record<string, unknown>) => Promise<void>;
+  /** `persist` saves what the step is about to create, before it runs the command that creates it. */
+  run: (ctx: C, log: Logger, created: Record<string, unknown>, persist: () => Promise<void>) => Promise<void>;
   undo?: (ctx: C, log: Logger, created: Record<string, unknown>) => Promise<void>;
 }
 
@@ -115,7 +116,7 @@ export async function runSteps<C>(journal: Journal, defs: StepDef<C>[], ctx: C, 
     progress?.({ type: 'step', index: i, id: st.id, status: 'running' });
     log(`▸ ${st.label}`);
     try {
-      await def.run(ctx, log, st.created);
+      await def.run(ctx, log, st.created, save);
       st.status = 'done';
       await save();
       progress?.({ type: 'step', index: i, id: st.id, status: 'done' });

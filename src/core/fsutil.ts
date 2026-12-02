@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile, open, unlink, stat } from 'node:fs/promises';
+import { link, mkdir, readFile, rename, writeFile, open, unlink, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 export async function readJson<T>(file: string, fallback: T): Promise<T> {
@@ -35,6 +35,22 @@ function alive(pid: number): boolean {
   }
 }
 
+/**
+ * Removes a stale lock without ever removing a live one: the lock is moved aside atomically, and if what was
+ * moved is not the stale content we saw (another process took over in between), it is put back.
+ */
+async function takeOverStale(lockFile: string, seen: string): Promise<void> {
+  const aside = `${lockFile}.${process.pid}.${Math.random().toString(36).slice(2)}`;
+  try {
+    await rename(lockFile, aside);
+  } catch {
+    return;
+  }
+  const moved = (await readFile(aside, 'utf8').catch(() => '')).trim();
+  if (moved !== seen) await link(aside, lockFile).catch(() => {});
+  await unlink(aside).catch(() => {});
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Exclusive lock through an O_EXCL lock file holding the owner's pid; stale locks of dead processes are taken over. */
@@ -49,14 +65,12 @@ export async function withLock<T>(lockFile: string, fn: () => Promise<T>, timeou
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      const pid = Number((await readFile(lockFile, 'utf8').catch(() => '')).trim());
-      if (pid && !alive(pid)) {
-        await unlink(lockFile).catch(() => {});
+      const seen = (await readFile(lockFile, 'utf8').catch(() => '')).trim();
+      const pid = Number(seen);
+      const age = await stat(lockFile).then((s) => Date.now() - s.mtimeMs).catch(() => 0);
+      if ((pid && !alive(pid)) || (!pid && age > 5000)) {
+        await takeOverStale(lockFile, seen);
         continue;
-      }
-      if (!pid) {
-        const age = await stat(lockFile).then((s) => Date.now() - s.mtimeMs).catch(() => 0);
-        if (age > 5000) await unlink(lockFile).catch(() => {});
       }
       if (Date.now() - t0 > timeoutMs) throw new Error(`Registry is locked by process ${pid || 'unknown'} (${lockFile})`);
       await sleep(25 + Math.random() * 50);

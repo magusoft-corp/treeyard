@@ -140,11 +140,37 @@ export async function aheadBehind(cwd: string, base: string): Promise<{ ahead: n
   return { ahead: ahead ?? 0, behind: behind ?? 0 };
 }
 
-/** Commits on HEAD that no remote has. */
-export async function unpushed(cwd: string): Promise<number> {
-  if (!(await hasRemote(cwd))) return 0;
-  const r = await git(cwd, ['rev-list', '--count', 'HEAD', '--not', '--remotes']);
+/**
+ * Commits on HEAD that no remote has. A detached HEAD also counts commits no local branch has,
+ * because removing its worktree leaves nothing pointing at them.
+ */
+export async function unpushed(cwd: string, detached = false): Promise<number> {
+  const remote = await hasRemote(cwd);
+  if (!remote && !detached) return 0;
+  const r = await git(cwd, ['rev-list', '--count', 'HEAD', '--not', ...(remote ? ['--remotes'] : []), ...(detached ? ['--branches'] : [])]);
   return r.code === 0 ? Number(r.stdout.trim()) : 0;
+}
+
+/** Drops git's record of one worktree whose folder is gone, leaving every other worktree alone. */
+export async function forgetMissingWorktree(mainCwd: string, path: string): Promise<void> {
+  if ((await listWorktrees(mainCwd)).some((w) => w.path === path)) await gitOk(mainCwd, ['worktree', 'remove', '--force', path]);
+}
+
+/**
+ * Work that only exists inside submodules someone initialised in a root worktree: uncommitted changes,
+ * commits on no remote and no other branch, and stashes. Their git data lives in the worktree's admin folder.
+ */
+export async function initialisedSubmoduleWork(rootPath: string, skip: string[] = []): Promise<string[]> {
+  const script = 'echo "@@ $displaypath"; git status --porcelain --untracked-files=all; git rev-list HEAD --branches --not --remotes; git stash list';
+  const r = await git(rootPath, ['submodule', 'foreach', '--quiet', '--recursive', script]);
+  if (r.code !== 0) return r.stderr.trim() ? [`can’t inspect submodules: ${r.stderr.trim().split('\n').pop()}`] : [];
+  const out: string[] = [];
+  for (const block of r.stdout.split(/^@@ /m).filter(Boolean)) {
+    const [path, ...lines] = block.split('\n').filter((l) => l.trim());
+    if (skip.includes(path)) continue;
+    if (lines.length) out.push(`${path}: ${lines.length} uncommitted change${lines.length > 1 ? 's' : ''}, unpushed commit${lines.length > 1 ? 's' : ''} or stash${lines.length > 1 ? 'es' : ''}`);
+  }
+  return out;
 }
 
 export async function fetch(cwd: string, opts: RunOptions = {}): Promise<boolean> {

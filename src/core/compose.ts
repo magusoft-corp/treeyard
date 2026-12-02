@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { run, runOk, type RunOptions, type RunResult } from './exec.js';
 import { paths } from './paths.js';
 
@@ -59,7 +60,7 @@ export interface ResolvedService {
 export interface ResolvedConfig {
   name?: string;
   services: Record<string, ResolvedService>;
-  volumes?: Record<string, { name?: string; external?: boolean }>;
+  volumes?: Record<string, { name?: string; external?: boolean; driver_opts?: Record<string, string> }>;
   networks?: Record<string, { name?: string; external?: boolean }>;
 }
 
@@ -95,9 +96,25 @@ export interface CheckInput {
   readOnlyMounts: string[];
 }
 
+/** Resolves symlinks of the longest existing prefix, so a link inside the workspace can't point out of it. */
+function real(p: string): string {
+  let cur = resolve(p);
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...rest.reverse());
+    } catch {
+      const up = dirname(cur);
+      if (up === cur) return resolve(p);
+      rest.push(basename(cur));
+      cur = up;
+    }
+  }
+}
+
 const inside = (p: string, dir: string) => {
-  const a = resolve(p);
-  const b = resolve(dir);
+  const a = real(p);
+  const b = real(dir);
   return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep);
 };
 
@@ -133,6 +150,8 @@ export function checkConfig(cfg: ResolvedConfig, inp: CheckInput): string[] {
   for (const kind of ['volumes', 'networks'] as const) {
     for (const [k, v] of Object.entries(cfg[kind] ?? {})) {
       if (v.external) errs.push(`${kind}.${k}: external ${kind} are shared between stacks; remove "external"`);
+      else if (kind === 'volumes' && (v as { driver_opts?: Record<string, string> }).driver_opts?.device)
+        errs.push(`volumes.${k}: driver_opts.device mounts a host path; use a bind mount inside the workspace instead`);
       else if (v.name && projectName && v.name !== `${projectName}_${k}`) errs.push(`${kind}.${k}: fixed name "${v.name}"; remove "name" so each workspace gets its own`);
     }
   }
