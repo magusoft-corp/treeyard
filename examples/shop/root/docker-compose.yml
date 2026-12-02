@@ -1,0 +1,6 @@
+# The main stack: what the main checkout runs day to day, on fixed ports.
+# Treeyard never starts, stops or changes it; it only reads it to show its ports.
+services:
+  cache:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:${MAIN_CACHE_PORT:-16379}:6379"]

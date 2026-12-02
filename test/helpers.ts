@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -67,3 +67,16 @@ export default defineConfig({
   files: [{ copy: 'local.secrets', target: 'config/local.env' }],
 });
 `;
+
+/** A copy of this package with another version number, packed, to stand in for a release. */
+export function fakeRelease(v: string): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ty-release-')));
+  for (const f of ['dist', 'ui', 'README.md', 'LICENSE']) cpSync(join(REPO, f), join(dir, f), { recursive: true });
+  const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'));
+  pkg.version = v;
+  delete pkg.scripts;
+  writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg, null, 2));
+  const out = execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', dir, dir]).toString();
+  return join(dir, JSON.parse(out)[0].filename);
+}
+

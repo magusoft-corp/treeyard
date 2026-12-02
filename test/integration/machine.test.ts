@@ -1,27 +1,37 @@
 import { describe, expect, it } from 'vitest';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { Project } from '../../src/core/project.js';
 import { addProject, listProjects } from '../../src/core/projects.js';
-import { breaking, compatible, currentMachineVersion, healthCheck, installService, isPatch, machineRollback, machineUpdate, prepareUpdate, previousVersion, unitFile } from '../../src/core/service.js';
+import { breaking, compatible, currentMachineVersion, healthCheck, installService, isPatch, machineRollback, machineUpdate, prepareUpdate, previousVersion, runningOperations, unitFile } from '../../src/core/service.js';
+import { readSettings, writeSettings } from '../../src/core/machine.js';
 import { serve } from '../../src/ui/server.js';
-import { fixture, gitOnlyConfig, REPO } from '../helpers.js';
+import { fakeRelease, fixture, gitOnlyConfig, REPO } from '../helpers.js';
 
 const version = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).version as string;
 
-/** A copy of this package with another version number, packed, to stand in for a release. */
-function fakeRelease(v: string): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ty-release-')));
-  for (const f of ['dist', 'ui', 'README.md', 'LICENSE']) cpSync(join(REPO, f), join(dir, f), { recursive: true });
-  const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'));
-  pkg.version = v;
-  delete pkg.scripts;
-  writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg, null, 2));
-  const out = execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', dir, dir]).toString();
-  return join(dir, JSON.parse(out)[0].filename);
-}
+describe('settings and quiet', () => {
+  it('keeps settings in ~/.treeyard/config.json', async () => {
+    fixture({ config: gitOnlyConfig() });
+    expect(await readSettings()).toEqual({ updateCheck: true, channel: 'stable' });
+    await writeSettings({ channel: 'beta', autoUpdate: true });
+    expect(JSON.parse(readFileSync(join(process.env.TREEYARD_HOME!, 'config.json'), 'utf8'))).toEqual({ updateCheck: true, channel: 'beta', autoUpdate: true });
+  });
+
+  it('waits while another process is creating or removing a workspace', async () => {
+    fixture({ config: gitOnlyConfig() });
+    const busy = spawn('sleep', ['30']);
+    mkdirSync(join(process.env.TREEYARD_HOME!, 'journal'), { recursive: true });
+    writeFileSync(join(process.env.TREEYARD_HOME!, 'journal', 'x--BUSY-1.json'), JSON.stringify({ op: 'create', key: 'BUSY-1', pid: busy.pid, steps: [{ status: 'running' }] }));
+    try {
+      expect(await runningOperations()).toEqual(['create of BUSY-1']);
+      await expect(prepareUpdate('9.9.9', {}, () => {}, [])).rejects.toThrow(/Waiting for quiet: create of BUSY-1 is in progress/);
+    } finally {
+      busy.kill();
+    }
+  });
+});
 
 describe('version ranges', () => {
   it('treats 0.x minors and majors as breaking, like a caret range', () => {

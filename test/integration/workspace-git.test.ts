@@ -270,6 +270,28 @@ describe('workspaces on git (no Docker needed)', () => {
     await p.remove('DIFF-1');
   });
 
+  it('notices branches that were merged into the base or deleted on the remote', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const p = await trusted(main);
+    const w = await p.create({ key: 'MRG-1' });
+    expect(await p.mergedState(await p.record('MRG-1'))).toBe(false);
+    git(w.path, 'commit', '-q', '--allow-empty', '-m', 'work');
+    git(w.path, 'push', '-q', '-u', 'origin', 'feature/MRG-1');
+    expect(await p.mergedState(await p.record('MRG-1'))).toBe(false);
+    // Someone merges it on the remote; a fetch brings that in.
+    git(main, 'fetch', '-q');
+    git(main, 'push', '-q', 'origin', 'origin/feature/MRG-1:refs/heads/main');
+    git(main, 'fetch', '-q');
+    expect(await p.mergedState(await p.record('MRG-1'))).toBe(true);
+    const w2 = await p.create({ key: 'MRG-2' });
+    git(w2.path, 'commit', '-q', '--allow-empty', '-m', 'other');
+    git(w2.path, 'push', '-q', '-u', 'origin', 'feature/MRG-2');
+    git(main, 'push', '-q', 'origin', '--delete', 'feature/MRG-2');
+    git(main, 'fetch', '-q', '--prune');
+    expect(await p.mergedState(await p.record('MRG-2'))).toBe(true);
+  });
+
   it('never gives two processes the same port block', () => {
     const { home } = fixture({ config: gitOnlyConfig() });
     const script = `

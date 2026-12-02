@@ -4,12 +4,23 @@ import { createServer, type Server } from 'node:net';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Project } from '../../src/core/project.js';
-import { caches, evictCaches, orphans, pruneOrphan } from '../../src/core/machine.js';
-import { fixture, hasDocker, REPO, uniqueName } from '../helpers.js';
+import { caches, evictCaches, housekeep, mainStack, orphans, pruneOrphan } from '../../src/core/machine.js';
+import { patchWorkspace } from '../../src/core/registry.js';
+import { createServer as netServer } from 'node:net';
+import { fixture, git, hasDocker, REPO, uniqueName } from '../helpers.js';
 
 const docker = hasDocker();
 const name = uniqueName();
-const exampleConfig = readFileSync(join(REPO, 'examples/shop/root/treeyard.config.ts'), 'utf8').replace("name: 'shop'", `name: '${name}'`).replace('limits: { memoryPerStack: 0.5 }', 'limits: { memoryPerStack: 0.5, maxRunning: 50 }');
+const exampleConfig = readFileSync(join(REPO, 'examples/shop/root/treeyard.config.ts'), 'utf8').replace("name: 'shop'", `name: '${name}'`).replace('limits: { memoryPerStack: 0.5 }', 'limits: { memoryPerStack: 0.5, maxRunning: 50 }')
+  .replace("files: ['docker-compose.treeyard.yml'],", `files: ['docker-compose.treeyard.yml'],\n    mainProject: '${name}-main',`);
+
+const freePort = () =>
+  new Promise<number>((resolve) => {
+    const s = netServer().listen(0, '127.0.0.1', () => {
+      const port = (s.address() as { port: number }).port;
+      s.close(() => resolve(port));
+    });
+  });
 
 const dockerLines = (...args: string[]) => execFileSync('docker', args).toString().split('\n').filter(Boolean);
 
@@ -22,14 +33,20 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     for (const h of holders) h.close();
     for (const k of ['DOCK-1', 'DOCK-2', 'DOCK-3']) await p?.remove(k).catch(() => {});
     for (const k of ['SNAP-1', 'SNAP-2']) await p?.remove(k).catch(() => {});
+    if (main) execFileSync('docker', ['compose', '-p', `${name}-main`, 'down', '--volumes'], { cwd: main });
     const vols = dockerLines('volume', 'ls', '-q', '--filter', `label=dev.treeyard.project=${name}`);
     if (vols.length) execFileSync('docker', ['volume', 'rm', ...vols]);
     const imgs = dockerLines('images', '--filter', `label=dev.treeyard.project=${name}`, '--format', '{{.Repository}}:{{.Tag}}');
     if (imgs.length) execFileSync('docker', ['image', 'rm', ...imgs]);
   });
 
-  it('creates a workspace with its own stack, seeds it, tests it and removes everything', async () => {
+  it('creates a workspace with its own stack, seeds it, tests it and removes everything, while the main stack keeps running untouched', async () => {
     ({ main } = fixture({ config: exampleConfig }));
+    // The main checkout's own stack, on a fixed port, as a developer would have it running.
+    const mainPort = String(await freePort());
+    execFileSync('docker', ['compose', '-p', `${name}-main`, 'up', '-d', '--wait'], { cwd: main, env: { ...process.env, MAIN_CACHE_PORT: mainPort } });
+    const mainBefore = dockerLines('ps', '--filter', `label=com.docker.compose.project=${name}-main`, '--format', '{{.ID}} {{.Status}} {{.Ports}}');
+    expect(mainBefore).toHaveLength(1);
     p = await Project.open(main);
     await p.trust();
     const w = await p.create({ key: 'DOCK-1', title: 'Docker flow', repos: [{ name: 'api' }, { name: 'web' }] });
@@ -81,6 +98,12 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
 
     await p.remove('DOCK-1');
     expect(dockerLines('ps', '-a', '--filter', `label=com.docker.compose.project=${st.stack}`, '-q')).toEqual([]);
+    // The main stack is the same container, still up on the same port, and Treeyard shows it read-only.
+    const mainAfter = dockerLines('ps', '--filter', `label=com.docker.compose.project=${name}-main`, '--format', '{{.ID}} {{.Status}} {{.Ports}}');
+    expect(mainAfter.map((x) => x.split(' ')[0])).toEqual(mainBefore.map((x) => x.split(' ')[0]));
+    expect(mainAfter[0]).toContain(`127.0.0.1:${mainPort}->6379`);
+    expect((await mainStack(p)).services).toEqual([{ service: 'cache', state: 'running', ports: [Number(mainPort)] }]);
+    expect(git(main, 'status', '--porcelain', '--ignore-submodules=all').trim()).toBe('');
     expect(dockerLines('volume', 'ls', '--filter', `label=com.docker.compose.project=${st.stack}`, '-q')).toEqual([]);
     expect(existsSync(w.path)).toBe(false);
   });
@@ -183,6 +206,14 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     await p.restoreSnapshot('SNAP-2', 'before-change');
     expect(await redis('SNAP-2', 'GET', 'greeting')).toBe('mine');
 
+    // A stack idle longer than the limit is stopped by housekeeping; the others keep running.
+    await patchWorkspace(p.root, 'SNAP-2', (x) => {
+      x.lastActivity = new Date(Date.now() - 3 * 3600_000).toISOString();
+    });
+    const hk = await housekeep(p);
+    expect(hk.stopped).toEqual(['SNAP-2']);
+    expect((await p.status('SNAP-2', { git: false })).state).toBe('stopped');
+    expect((await p.status('SNAP-1', { git: false })).state).toBe('running');
     await p.remove('SNAP-2');
     expect(dockerLines('volume', 'ls', '-q', '--filter', `label=dev.treeyard.key=SNAP-2`)).toEqual([]);
     await p.remove('SNAP-1');
