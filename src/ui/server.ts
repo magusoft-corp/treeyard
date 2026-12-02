@@ -141,10 +141,15 @@ export async function serve(initial: Project, o: ServeOptions) {
   const state = async () => {
     const p = project;
     const docker = await dockerInfo();
-    const ws = p.loaded && docker.ok ? await p.list({ git: false }) : p.loaded ? await p.list({ git: false }).catch(() => []) : [];
-    const attention: Array<{ kind: string; text: string; key?: string }> = [];
+    let registryError: string | null = null;
+    const ws = p.loaded
+      ? await p.list({ git: false }).catch((e: Error) => {
+          registryError = e.message;
+          return [];
+        })
+      : [];
     const trust = p.loaded ? await p.trustReview() : null;
-    const recs = p.loaded ? await p.records() : [];
+    const recs = p.loaded && !registryError ? await p.records() : [];
     const merged: string[] = [];
     for (const r of recs) if (await p.mergedState(r).catch(() => false)) merged.push(r.key);
     const failed = ws.filter((w) => w.state === 'failed' || w.state === 'removing');
@@ -165,7 +170,7 @@ export async function serve(initial: Project, o: ServeOptions) {
       orphans: orphanList.length,
       update,
       ops: [...ops.values()].filter((x) => !x.done).map((x) => ({ id: x.id, kind: x.kind, key: x.key })),
-      attention,
+      registryError,
       settings: await M.readSettings(),
     };
   };

@@ -191,7 +191,7 @@ function renderSide() {
     $('#memBar').style.width = '0';
     $('#memNote').textContent = 'Docker memory unknown';
   }
-  const line = !st.docker.ok ? ['var(--red)', 'Docker isn’t running'] : st.project.configError ? ['var(--red)', 'treeyard.config has an error'] : ['var(--green)', `Treeyard ${st.version} · project install`];
+  const line = !st.docker.ok ? ['var(--red)', 'Docker isn’t running'] : st.registryError ? ['var(--yellow)', `Treeyard ${st.version} · version mismatch`] : st.project.configError ? ['var(--red)', 'treeyard.config has an error'] : ['var(--green)', `Treeyard ${st.version} · project install`];
   $('#svcLine').innerHTML = `<span style="width:6px;height:6px;border-radius:50%;background:${line[0]};flex:none"></span>${esc(line[1])}`;
 }
 
@@ -201,6 +201,7 @@ function banners() {
   const st = S.st;
   const items = [];
   if (!st.docker.ok) items.push(['err', `<b>Docker isn’t running.</b> Stacks can’t start or report status. Start Docker Desktop, OrbStack or Colima; Treeyard reconnects on its own.`, '']);
+  if (st.registryError) items.push(['err', `<b>Version mismatch.</b> ${esc(st.registryError)}. Existing stacks keep running; update this project’s treeyard to manage them.`, '']);
   if (st.project.configError) items.push(['err', `<b>treeyard.config.ts doesn’t load:</b> <span class="mono">${esc(st.project.configError)}</span>. Existing stacks keep running; creating workspaces is off until it’s fixed.`, '<button class="btn" type="button" id="reloadCfg">Reload</button>']);
   return items;
 }
