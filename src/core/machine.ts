@@ -322,3 +322,24 @@ export function portsForSlot(p: Project, slot: number): Record<string, number> {
   return assignPorts(slot, portOffsets(p.config));
 }
 
+
+// ---------- disk ----------
+
+/** Folder size of each workspace and volume size of each stack. Slow (docker system df), so callers cache it. */
+export async function disk(p: Project): Promise<Record<string, { folder: number; volumes: number }>> {
+  const out: Record<string, { folder: number; volumes: number }> = {};
+  const recs = await p.records();
+  for (const w of recs) {
+    const r = await run(['du', '-sk', w.path], { timeoutMs: 60_000 }).catch(() => null);
+    out[w.key] = { folder: r && r.code === 0 ? Number(r.stdout.split(/\s+/)[0]) * 1024 : 0, volumes: 0 };
+  }
+  const df = await run(['docker', 'system', 'df', '-v', '--format', '{{json .Volumes}}'], { timeoutMs: 180_000 }).catch(() => null);
+  if (df && df.code === 0 && p.loaded) {
+    const vols = (JSON.parse(df.stdout.trim() || '[]') ?? []) as Array<{ Name: string; Size: string }>;
+    for (const w of recs) {
+      const prefix = `${p.stackName(w.key)}_`;
+      out[w.key].volumes = vols.filter((v) => v.Name.startsWith(prefix)).reduce((a, v) => a + C.parseSize(v.Size), 0);
+    }
+  }
+  return out;
+}

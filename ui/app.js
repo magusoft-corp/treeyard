@@ -370,6 +370,7 @@ function renderDetail() {
         <div class="prop"><span class="k">Name</span><span class="v mono">${esc(w.stack)}</span></div>
         <div class="prop"><span class="k">Ports</span><span class="v mono">${block}</span></div>
         <div class="prop"><span class="k">Memory</span><span class="v">${running && memB ? MEM(memB) : '—'}</span></div>
+        <div class="prop"><span class="k">Disk</span><span class="v">${(() => { const dk = S.st.disk?.[w.key]; return dk ? `${MEM(dk.folder + dk.volumes)} <span class="muted">+ shared images</span>` : '<span class="muted">measuring…</span>'; })()}</span></div>
         <div class="prop"><span class="k">Caches</span><span class="v"><button class="link" type="button" id="shLink">${w.cache ? 'Images reused' : 'Built for this workspace'}</button></span></div>
       </div>` : ''}
       <div class="pgrp"><h4>Branches<button class="btn sm" type="button" id="fetchBtn" style="margin-left:auto">Fetch</button></h4>
@@ -504,7 +505,15 @@ async function act(w, a) {
   if (a === 'stop') return runOp(post(`/api/workspaces/${k}/stop`), w.key, (ok, e) => toast(ok ? `Stopped ${esc(w.stack)}. Data and the port block are kept.` : `${ICON.fail} ${esc(e)}`));
   if (a === 'start') {
     toast(`${ICON.busy} Starting ${esc(w.stack)}…`);
-    return runOp(post(`/api/workspaces/${k}/start`), w.key, (ok, e) => toast(ok ? `${ICON.ok} ${esc(w.stack)} is up; all services answer` : `${ICON.fail} ${esc(e)}`), (l) => pushOut(w.key, l));
+    return runOp(
+      post(`/api/workspaces/${k}/start`),
+      w.key,
+      (ok, e) => {
+        if (!ok && /trusted/.test(e ?? '')) return openTrust(w.key);
+        toast(ok ? `${ICON.ok} ${esc(w.stack)} is up; all services answer` : `${ICON.fail} ${esc(e)}`);
+      },
+      (l) => pushOut(w.key, l),
+    );
   }
   if (a === 'test') {
     S.tab = 'tests';
@@ -994,16 +1003,16 @@ async function openDoctor() {
 
 async function openTrust(key) {
   try {
-    const r = key ? null : await get('/api/trust');
+    const r = await get(`/api/trust${key ? `?key=${encodeURIComponent(key)}` : ''}`);
     if (!r) return;
     if (r.trusted) return toast('Already trusted');
     modal(`<div class="mh">Review before Treeyard runs it</div><div class="mb">
-      <p style="margin:0">${r.firstTime ? 'Treeyard runs these files from the repo: hooks and commands in the config, compose files and templates.' : 'These files changed since you last trusted them.'} Treeyard won’t run them until you trust this version.</p>
+      <p style="margin:0">${key ? `Files on ${esc(key)}’s branch. ` : ''}${r.firstTime ? 'Treeyard runs these files from the repo: hooks and commands in the config, compose files and templates.' : 'These files changed since you last trusted them.'} Treeyard won’t run them until you trust this version.</p>
       ${r.changes.map((c) => `<div class="sect"><h3 class="mono">${esc(c.file)}</h3><pre class="term" style="height:auto;max-height:40vh;margin:0">${c.diff.map((l) => (l.t === '+' ? `<span class="g">+ ${esc(l.s)}</span>` : l.t === '-' ? `<span class="r">- ${esc(l.s)}</span>` : `<span class="d">  ${esc(l.s)}</span>`)).join('\n')}</pre></div>`).join('')}
     </div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Not now</button><button class="btn primary" type="button" id="trustOk">Trust this version</button></div>`);
     $('#trustOk').onclick = async () => {
       try {
-        await post('/api/trust');
+        await post('/api/trust', key ? { key } : {});
         $('#rmScrim').hidden = true;
         toast('Trusted; Treeyard asks again if these files change');
         refresh();

@@ -286,7 +286,8 @@ export class Project {
         out.describe = p.describe;
         if (p.branch) {
           const at = await G.checkedOutAt(cwd, p.branch);
-          if (at) out.error = `${p.branch} is checked out in ${at === cwd ? 'the main checkout' : at}, and Git won’t check a branch out twice. Choose “detached”.`;
+          const gitDir = (await G.git(cwd, ['rev-parse', '--path-format=absolute', '--git-dir'])).stdout.trim();
+          if (at) out.error = `${p.branch} is checked out in ${at === cwd || at === gitDir ? 'the main checkout' : at}, and Git won’t check a branch out twice. Choose “detached”.`;
         }
         if (detached && !branch) out.describe = `Detached at ${p.start}`;
       } catch (e) {
@@ -481,14 +482,18 @@ export class Project {
     const addRepo = async (w: WorkspaceRecord, r: RepoRecord, log: Logger, created: Record<string, unknown>) => {
       const mainCwd = r.name === ROOT ? self.root : join(self.root, r.path);
       const target = r.name === ROOT ? w.path : join(w.path, r.path);
-      const plan = await G.planBranch(mainCwd, r.branch ?? '', r.base, r.detached);
-      if (r.name === ROOT) await mkdir(dirname(target), { recursive: true });
-      log(`git -C ${mainCwd} worktree add … ${target} (${plan.describe})`);
-      await G.addWorktree(mainCwd, target, plan);
       created.path = target;
       created.mainCwd = mainCwd;
-      created.newBranch = plan.mode === 'new' || plan.mode === 'tracking' ? plan.branch : null;
-      created.start = (await G.gitOk(target, ['rev-parse', 'HEAD'])).trim();
+      const already = (await exists(join(target, '.git'))) && (await G.listWorktrees(mainCwd)).some((x) => x.path === target);
+      if (already) log(`${target} is already a worktree; continuing`);
+      else {
+        const plan = await G.planBranch(mainCwd, r.branch ?? '', r.base, r.detached);
+        if (r.name === ROOT) await mkdir(dirname(target), { recursive: true });
+        created.newBranch = plan.mode === 'new' || plan.mode === 'tracking' ? plan.branch : null;
+        log(`git -C ${mainCwd} worktree add … ${target} (${plan.describe})`);
+        await G.addWorktree(mainCwd, target, plan);
+      }
+      created.start ??= (await G.gitOk(target, ['rev-parse', 'HEAD'])).trim();
       await patchWorkspace(self.root, w.key, (x) => {
         const t = r.name === ROOT ? x.root : x.repos.find((y) => y.name === r.name)!;
         t.startCommit = created.start as string;

@@ -62,6 +62,15 @@ export async function serve(initial: Project, o: ServeOptions) {
     }
     return upd;
   };
+  let diskInfo: Record<string, { folder: number; volumes: number }> = {};
+  let diskAt = 0;
+  const diskSizes = () => {
+    if (Date.now() - diskAt > 5 * 60_000 && project.loaded) {
+      diskAt = Date.now();
+      M.disk(project).then((d) => (diskInfo = d), () => {});
+    }
+    return diskInfo;
+  };
   const memory = () => {
     if (Date.now() - memAt > 8000) void refreshMem();
     return mem;
@@ -151,6 +160,7 @@ export async function serve(initial: Project, o: ServeOptions) {
       failed: failed.map((w) => w.key),
       trust: trust ? { trusted: trust.trusted, firstTime: trust.firstTime, changes: trust.changes } : null,
       memory: m,
+      disk: diskSizes(),
       limits: p.loaded ? limits(p.loaded.config) : null,
       orphans: orphanList.length,
       update,
@@ -263,9 +273,6 @@ export async function serve(initial: Project, o: ServeOptions) {
           return send(res, 200, await p.setRuntime(key, String(body.service), body.runtime as Runtime));
         case 'cache':
           return send(res, 200, await p.setCache(key, !!body.cache));
-        case 'trust':
-          await p.trust(await p.record(key));
-          return send(res, 200, { ok: true });
         case 'code': {
           const mode = body.mode === 'folder' ? 'folder' : 'workspace';
           if (mode === 'workspace') await p.codeWorkspaceFile(key);
@@ -294,9 +301,12 @@ export async function serve(initial: Project, o: ServeOptions) {
       return send(res, 200, { ok: true });
     }
     if (path === '/api/doctor' && m === 'GET') return send(res, 200, await M.doctor(p));
-    if (path === '/api/trust' && m === 'GET') return send(res, 200, p.loaded ? await p.trustReview() : null);
+    if (path === '/api/trust' && m === 'GET') {
+      const k = url.searchParams.get('key');
+      return send(res, 200, p.loaded ? await p.trustReview(k ? await p.record(k) : undefined) : null);
+    }
     if (path === '/api/trust' && m === 'POST') {
-      await p.trust();
+      await p.trust(body.key ? await p.record(String(body.key)) : undefined);
       return send(res, 200, { ok: true });
     }
     if (path === '/api/updates' && m === 'GET') {
