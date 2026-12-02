@@ -39,6 +39,7 @@ Users are developers who run a multi-service local stack, and the AI agents they
 ## Scope by phase
 
 Phase 1 ships a safe, project-local core; speed features and the machine service follow once it works on real tasks.
+All three phases are now built; the README describes what shipped, and the phases below stay as the record of scope.
 Every feature works the same from the CLI (`ty …`) and the local web UI (`ty ui`).
 
 ### Phase 1: safe core, installed in the project

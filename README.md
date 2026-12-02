@@ -67,7 +67,7 @@ export default defineConfig({
       services: ['api'],              // compose services this repo turns on
       checks: {                       // run in order by `ty check`
         lint: { service: 'api', run: ['npm', 'run', 'lint'] },
-        test: { service: 'api', run: ['npm', 'test'] },
+        test: 'test',                 // a check can name a command
       },
     },
     web: { path: 'services/web', services: ['web'] },
@@ -80,7 +80,11 @@ export default defineConfig({
         ports: { API_PORT: 1 },               // env var → offset in the workspace's 100-port block
         http: 'API_PORT',                     // linked in the UI and in `ty env`
         memory: 0.5,                          // GB, for the "will it fit" check
-        host: { run: ['npm', 'start'], repo: 'api' },   // allows "run on host"; Treeyard prints the command
+        host: {                               // allows "run on host"; Treeyard starts and watches the process
+          run: ['npm', 'start'],
+          repo: 'api',
+          env: { PORT: '{{API_PORT}}', DATABASE_URL: 'postgres://dev:dev@127.0.0.1:{{DB_PORT}}/app' },
+        },
       },
       web: { ports: { WEB_PORT: 30 }, http: 'WEB_PORT' },
       db: { ports: { DB_PORT: 6 } },          // infrastructure: starts when a service needs it
@@ -103,16 +107,29 @@ export default defineConfig({
     { copy: true, target: '.env.local' },                                // copied from the main checkout
   ],
 
-  test: { service: 'api', run: ['npm', 'test', '--'] },     // `ty test KEY <pattern>` appends the pattern
-  seed: [{ service: 'api', run: ['npm', 'run', 'seed'] }],  // runs on create and on `ty seed`
-  checks: {},                                               // root-level checks, before repo checks
+  commands: {                                 // `ty run KEY <name> [args…]`, the Commands tab and `ty env --json`
+    test: { service: 'api', run: ['npm', 'test', '--'], description: 'API tests' },   // also `ty test KEY <pattern>`
+    seed: { service: 'api', run: ['npm', 'run', 'seed'], description: 'Seed test data' },  // runs on create and `ty seed`
+    migrate: { service: 'api', run: ['npm', 'run', 'migrate'], description: 'Run migrations' },
+    e2e: { repo: 'web', run: ['npx', 'playwright', 'test', '--base-url', 'http://127.0.0.1:{{WEB_PORT}}'] },
+    fresh: { steps: ['migrate', 'seed'], description: 'Migrate, then seed' },   // steps run in order
+  },
+  checks: {},                                 // root-level checks, before repo checks
   hooks: {
-    postCreate: [{ repo: 'web', run: ['npm', 'ci'] }],
+    postCreate: [{ repo: 'web', run: ['npm', 'ci'] }],   // an inline command or a command name
     postStart: [],
     preRemove: [],
   },
 
-  limits: { memoryPerStack: 2, maxRunning: 3, idleStopMinutes: 120 },
+  snapshots: {                                // seeded data reused by stacks with the same inputs
+    db: { service: 'db', volume: 'db-data', inputs: ['services/api/migrations', 'services/api/seeds'] },
+  },
+  debug: [                                    // attach configs in the workspace's VS Code file
+    { name: 'Attach to api', type: 'node', port: 'API_DEBUG_PORT' },
+  ],
+  terminal: { run: ['kitty', '--directory', '{{TY_ROOT}}'] },   // "Open terminal here"; default: the system terminal
+
+  limits: { memoryPerStack: 2, maxRunning: 3, idleStopMinutes: 120, cacheMaxAgeDays: 30, cacheMaxGb: 20 },
   cache: true,                                // set false to build images per workspace
   workspaces: { dir: '../treeyard/shop', keyPattern: '^[A-Z]+-\\d+$' },
   agent: { run: ['claude'] },                 // "Open agent here"
@@ -122,6 +139,16 @@ export default defineConfig({
 
 Every command is a list of arguments; Treeyard never builds shell strings.
 A command with `service` runs inside that container with `docker compose exec`; otherwise it runs on the host in the root worktree or in the named repo's worktree.
+`{{VAR}}` in an argument takes a value from the workspace environment (below), since no shell expands `$VAR`.
+
+### Commands
+
+Treeyard's own verbs (`add`, `start`, `stop`, `rm` and the rest) are fixed, because they own worktrees, ports and stacks.
+Everything a project does inside a workspace is yours to name under `commands`: one command, or `steps` that run in order and may name other commands.
+Arguments after the name go to the last step.
+Two names also drive built-in behaviour: `test` (`ty test`, its pattern box and the recorded last result) and `seed` (run on create, and by `ty seed` when no snapshot matches).
+The older top-level `test` and `seed` keys still load as those commands.
+A command that runs in a service or repo the workspace doesn't include is listed as unavailable, with the reason.
 
 ### The compose file
 
@@ -159,24 +186,35 @@ Compose files, templates, hooks and `ty env` see:
 | `ty ls [--json]` | Workspaces with state, port block, branches and last test |
 | `ty status <KEY> [--json]` | One workspace: ahead/behind each base, changes, services |
 | `ty start <KEY> [--no-cache\|--cache] [--force]` / `ty stop <KEY>` | Start or stop the stack; stop keeps data and ports |
-| `ty test <KEY> [pattern]` | Run the test command, with a pattern; Ctrl+C cancels |
-| `ty check <KEY>` | Compose check, then each repo's lint, typecheck and tests |
-| `ty seed <KEY>` | Re-seed the test data |
+| `ty run <KEY> [name] [args…]` | Run a named command; without a name, list them |
+| `ty test <KEY> [pattern]` | Run the test command, with a pattern; Ctrl+C cancels, inside the container too |
+| `ty check <KEY>` | Compose check, then each repo's checks |
+| `ty seed <KEY> [--fresh]` | Reset to seed: restore the matching snapshot, or run the seed command |
+| `ty snapshot save\|restore\|rm <KEY> <name>` / `ty snapshot ls <KEY>` | Named snapshots of every volume of a stack |
 | `ty logs <KEY> [service] [-f]` | Service logs |
 | `ty env <KEY> [--json]` | Paths, ports, URLs and commands, for scripts and agents |
 | `ty rm <KEY> [--resume] [--yes]` | Remove: stack and volumes, repo worktrees, root, port block |
 | `ty fetch <KEY>` | Fetch every repo and show how far each base moved |
-| `ty set <KEY> <service> --run docker\|host\|off` | Choose where a service runs |
+| `ty set <KEY> <service> [--run docker\|host\|off] [--port ENV=port]` | Choose where a service runs; move a host port inside the block |
+| `ty diff <KEY> [--stat]` | One diff of every repo against its base, uncommitted changes included |
+| `ty pr <KEY>` | Pull request of each branch, read-only through the GitHub CLI |
+| `ty debug <KEY>` | Write debugger attach configs into the workspace's VS Code file |
+| `ty terminal <KEY>` | Open a terminal in the root worktree |
 | `ty ports [--json]` | Every port: main stack, workspace blocks, conflicts |
 | `ty prune` | Remove orphaned stacks (owned by Treeyard, workspace gone) |
-| `ty cache ls` / `ty cache prune` | Shared images and their users |
+| `ty cache ls` / `ty cache prune` | Shared images and snapshots, their users, and removal of unused ones |
 | `ty trust [KEY]` | Review and trust hooks, compose files and templates |
 | `ty code <KEY> [--folder [repo]] [-r]` | Open in VS Code (multi-root workspace or one folder) |
 | `ty agent <KEY>` | Start the configured agent in the root worktree |
 | `ty doctor` | Check Docker, Compose, Git, memory, ports, VS Code, config, trust |
-| `ty update [--check] [--off\|--on] [--channel stable\|beta]` | Check for a newer version and show the command to update |
-| `ty housekeep` | Stop idle stacks; list workspaces whose branches were merged or deleted |
-| `ty ui [--port <n>] [--no-open]` | Open the web UI |
+| `ty update [--check] [--off\|--on] [--channel stable\|beta]` | Check for a newer version and show the command to update the project |
+| `ty housekeep` | Stop idle stacks, evict old caches, list workspaces whose branches were merged or deleted |
+| `ty ui [--port <n>] [--no-open] [--local]` | Open the web UI; the machine service's when it runs and fits this project |
+| `ty project add [path]` / `rm` / `ls` | Projects the machine service shows |
+| `ty service install [--from <tgz\|dir>] [--version <v>]` | Run Treeyard as a background service with one UI for every project |
+| `ty service status` / `uninstall` | The machine service's state |
+| `ty service update [version] [--from …] [--yes]` / `rollback` | Verified update with health check and rollback |
+| `ty service auto on\|off` | Install patch releases (at least 3 days old) automatically |
 | `ty init` | Write a starter config |
 
 Keys are ticket keys (`SHOP-142`) or lowercase slugs (`fix-login`); a pasted ticket URL or branch name works too.
@@ -186,7 +224,8 @@ Git refuses to check out a branch that is already checked out elsewhere, so revi
 ## Web UI
 
 `ty ui` starts a local server and opens the browser.
-It shows every workspace grouped by state, with Services, Tests, Logs, Caches and Changes tabs, the properties of the stack and branches, and the Ports, Main stack, Orphaned, Caches and Updates views.
+It shows every workspace grouped by state, with Services, Tests, Commands, Logs, Caches and Changes tabs, the properties of the stack and branches, and the Ports, Main stack, Orphaned, Caches and Updates views.
+Services switch between Docker, the host and off, and host ports can be edited in place; Tests run a pattern, all checks, reset to seed and named snapshots; Commands run each named command with arguments; Changes shows one diff against base and each branch's pull request.
 The New workspace dialog previews the branches, ports and memory before anything runs and shows the equivalent CLI command; creation and removal show each step, with Retry and Roll back on failure.
 Keyboard: `C` new workspace, `E` VS Code, `T` run tests, `J`/`K` next and previous, `P` ports, `⌘K`/`Ctrl K` command menu, `?` shortcuts.
 
@@ -225,9 +264,33 @@ A branch's own `treeyard.config.ts` is code, so Treeyard never loads it until th
 The main checkout's config is loaded as your own code, like a script in `package.json`.
 `--trust` on `ty add` and `ty start` accepts without asking.
 
+**Snapshots.**
+After seeding, each volume in `snapshots` is copied into a shared snapshot keyed on the service image, its `inputs` (migrations, seeders, index mappings) and the seed command.
+A later stack with the same key gets that data restored into fresh storage and skips seeding; a branch that changes an input gets a fresh seed and its own snapshot.
+Databases are restored per stack, never shared live, and `--no-cache` turns snapshots off for a stack.
+`ty seed` resets a stack to its snapshot, and `ty snapshot save` keeps named copies of every volume of one stack, removed with the workspace.
+
+**Services on the host.**
+A service with a `host` command can run on your machine instead of in Docker: Treeyard starts it with the workspace environment in its own process group, keeps its output for `ty logs` and the Logs tab, and stops it with the stack.
+It records each process's start time, so it never signals a process it didn't start.
+
 **Housekeeping.**
-While `ty ui` runs, stacks idle for `idleStopMinutes` are stopped; `ty housekeep` does the same once.
+While `ty ui` runs, stacks idle for `idleStopMinutes` are stopped and unused caches older than `cacheMaxAgeDays` or beyond `cacheMaxGb` are evicted (the newest snapshot of each name stays); `ty housekeep` does the same once.
 `ty start` refuses to run more than `maxRunning` stacks at once unless you pass `--force`.
+
+## Machine service
+
+A project install gives each project its own `ty ui`.
+`ty service install` adds a machine service instead: one UI at `127.0.0.1:7700` for every registered project, running as a systemd user service on Linux or a launchd agent on macOS.
+
+- **Projects:** a project registers when it creates a workspace or with `ty project add`; the sidebar switches between them.
+- **Versions:** the service runs `~/.treeyard/current`, which points at one of the versions under `~/.treeyard/versions`.
+  A project whose pinned `treeyard` falls outside the service's range (same major; same minor for 0.x) shows a version mismatch and can't be changed from the service; `ty ui` in that project uses its own copy and says which side to upgrade.
+- **Updates:** `ty service update` (or Update in the UI) verifies registry signatures and the provenance attestation, installs next to the current version with install scripts off, runs a health check that loads every project, backs up the registry, switches over and restarts.
+  A breaking version needs an explicit confirmation, a registered project outside the new range blocks it, and it waits while a create, removal or other operation runs.
+  On failure nothing changes; `ty service rollback` switches back to the previous version, which stays installed, and never touches workspaces created meanwhile.
+- **Automatic updates:** `ty service auto on` installs patch releases at least 3 days old, only while nothing runs.
+  Settings (`updateCheck`, `channel`, `autoUpdate`) live in `~/.treeyard/config.json`.
 
 ## Security
 
@@ -238,6 +301,7 @@ Treeyard isolates stacks for testing; it is not a sandbox.
 - Every published port binds 127.0.0.1; the compose check rejects anything else.
 - A stack that mounts the Docker socket lets code in a workspace reach the host: workspaces separate agents' data, not their privileges.
 - Update checks ask your npm registry for the newest `treeyard` version and send nothing about your project; turn them off with `ty update --off`.
+- The machine service keeps its session token in `~/.treeyard/service.json`, readable only by you, so `ty ui` can open it; installs run with install scripts off.
 
 ## Try it with the example
 
@@ -255,10 +319,11 @@ node <path-to-treeyard>/dist/cli.js ui
 ## Decisions on the spec's open questions
 
 - **Workspaces folder:** a sibling of the main checkout, `../treeyard/<name>/<KEY>`; set `workspaces.dir` to change it.
-- **Docker runtime for the web app in phase 1:** both; each service runs in Docker by default, and services with a `host` command can run on the host, where Treeyard prints the command and environment.
+- **Docker runtime for the web app:** both; each service runs in Docker by default, and services with a `host` command can run on the host as supervised processes.
 - **AI agents:** no automatic workspace; `ty env --json` and "Open agent here" give an agent its own workspace when you create one.
 - **Idle and running limits:** 2 hours and 3 stacks by default, configurable in `limits`.
-- **Rust core:** not yet; phase 1 is TypeScript behind one shared core, so a later Rust binary keeps the same package and command.
+- **Rust core:** not yet; Treeyard is TypeScript behind one shared core, so a later Rust binary keeps the same package and command.
+- **Commands:** lifecycle verbs stay built in; project workflows are named `commands` (see Configuration), after comparing DDEV, Lando, worktrunk, devcontainers, Conductor, Tilt and mise.
 
 ## Development
 
