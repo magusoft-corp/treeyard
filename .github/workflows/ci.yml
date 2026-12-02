@@ -35,3 +35,44 @@ jobs:
       - run: npm test
       - name: Package
         run: npm pack --dry-run
+
+  lock-stress:
+    name: registry lock under contention (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci && npm run build
+      - name: Current lock, 10 rounds of 30 processes
+        run: node scripts/lock-stress.mjs 10 30
+      - name: "For comparison: the lock before the fix (informational)"
+        continue-on-error: true
+        run: |
+          git worktree add -q "$RUNNER_TEMP/before" 6d712aab355eb58ec6a6b9c90cc5376753450c7d
+          cd "$RUNNER_TEMP/before" && npm ci --silent && npm run -s build
+          cp "$GITHUB_WORKSPACE/scripts/lock-stress.mjs" scripts/ && node scripts/lock-stress.mjs 10 30
+
+  service:
+    name: machine service install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci && npm run build
+      - run: scripts/service-smoke.sh
