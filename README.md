@@ -293,7 +293,8 @@ A project install gives each project its own `ty ui`.
   After switching, run `ty migrate` in the listed projects and commit the result.
   On failure nothing changes; `ty service rollback` switches back to the previous version, which stays installed, and never touches workspaces created meanwhile.
 - **Automatic updates:** `ty service auto on` installs patch releases at least 3 days old, only while nothing runs.
-  Settings (`updateCheck`, `channel`, `autoUpdate`) live in `~/.treeyard/config.json`.
+  Settings (`updateCheck`, `channel`, `autoUpdate`, `updateFrom`) live in `~/.treeyard/config.json`.
+- **Offline updates:** on machines without registry access, set `updateFrom` (or `TREEYARD_UPDATE_FROM`) to a package file from `npm pack`; checks, the update card and `ty service update` then take versions from that file.
 
 ## Security
 
@@ -327,6 +328,10 @@ node <path-to-treeyard>/dist/cli.js ui
 - **Idle and running limits:** 2 hours and 3 stacks by default, configurable in `limits`.
 - **Rust core:** not yet; Treeyard is TypeScript behind one shared core, so a later Rust binary keeps the same package and command.
 - **Commands:** lifecycle verbs stay built in; project workflows are named `commands` (see Configuration), after comparing DDEV, Lando, worktrunk, devcontainers, Conductor, Tilt and mise.
+
+## How the spec is covered
+
+[docs/spec-coverage.md](docs/spec-coverage.md) maps every requirement of the [spec](docs/spec.md) to where it is built and the test that proves it, with the known limits.
 
 ## Development
 
