@@ -29,6 +29,8 @@ describe.skipIf(!hasDocker() || !browserPath)('web UI end to end', () => {
     await ui?.close();
     const imgs = execFileSync('docker', ['images', '--filter', `label=dev.treeyard.project=${name}`, '--format', '{{.Repository}}:{{.Tag}}']).toString().split('\n').filter(Boolean);
     if (imgs.length) execFileSync('docker', ['image', 'rm', ...imgs]);
+    const vols = execFileSync('docker', ['volume', 'ls', '-q', '--filter', `label=dev.treeyard.project=${name}`]).toString().split('\n').filter(Boolean);
+    if (vols.length) execFileSync('docker', ['volume', 'rm', ...vols]);
   });
 
   it('creates a workspace, runs its tests and removes it, like the prototype', async () => {
