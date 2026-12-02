@@ -12,6 +12,8 @@ export interface RepoRecord {
   branch: string | null;
   base: string;
   detached: boolean;
+  /** The ref a detached worktree checks out. */
+  ref?: string;
   startCommit?: string;
 }
 

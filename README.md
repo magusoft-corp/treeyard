@@ -220,6 +220,9 @@ With caches off, a workspace builds its own image, removed with it.
 
 **Trust.**
 Hooks, compose files and templates come from the repo, so Treeyard shows them and asks before running them the first time, and again whenever they change.
+A new workspace's files are reviewed at the ref it checks out, before anything is created.
+A branch's own `treeyard.config.ts` is code, so Treeyard never loads it until that exact text is trusted; until then it uses the main checkout's config.
+The main checkout's config is loaded as your own code, like a script in `package.json`.
 `--trust` on `ty add` and `ty start` accepts without asking.
 
 **Housekeeping.**
