@@ -359,6 +359,8 @@ export function limits(c: TreeyardConfig) {
     memoryPerStack: c.limits?.memoryPerStack ?? 2,
     maxRunning: c.limits?.maxRunning ?? 3,
     idleStopMinutes: c.limits?.idleStopMinutes ?? 120,
+    cacheMaxAgeDays: c.limits?.cacheMaxAgeDays ?? 30,
+    cacheMaxGb: c.limits?.cacheMaxGb ?? 20,
   };
 }
 

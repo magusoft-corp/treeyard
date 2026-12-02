@@ -300,7 +300,7 @@ function renderList() {
   } else if (S.view === 'caches') {
     const enabled = S.views.caches?.enabled ?? true;
     p.innerHTML = `${head('Caches')}<div class="scroll" style="padding:16px;display:grid;gap:12px;align-content:start">${banner}
-      <p class="muted" style="margin:0">New stacks reuse service images built from the same inputs. Database and index snapshots come in a later version.</p><details class="more"><summary>How caches stay correct</summary><p class="muted">Each image is tagged by a hash of its Dockerfile, input files, base image digest and platform, so a branch that changes the lock file gets a fresh build instead of a stale image.</p></details>
+      <p class="muted" style="margin:0">New stacks reuse service images built from the same inputs, and restore seeded data from snapshots taken after seeding.</p><details class="more"><summary>How caches stay correct</summary><p class="muted">Each image is tagged by a hash of its Dockerfile, input files, base image digest and platform; each snapshot by the service image, its input files (migrations, seeders) and the seed command. A branch that changes one gets a fresh build instead of stale data. Databases are restored into each stack, never shared live.</p></details>
       <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Reuse caches for new stacks<div class="note">Set by <span class="mono">cache</span> in treeyard.config.ts</div></span><span class="chip">${enabled ? 'On' : 'Off'}</span></div>
       <p class="muted" style="margin:0">Turn caches off for one stack in its Caches tab, for this project in <span class="mono">treeyard.config.ts</span>, or for one command with <span class="mono">--no-cache</span>.</p></div>`;
   } else {
@@ -729,7 +729,12 @@ function renderTab(w, det) {
         <button class="btn" type="button" id="seedBtn" ${running && !run ? '' : 'disabled'}>Re-seed</button></div>
       ${running ? '<span class="note">An empty pattern runs every test.</span>' : '<span class="muted">Start the stack to run tests.</span>'}
       <div class="term" id="term" ${lines?.length ? '' : 'data-empty="1"'}>${lines?.length ? lines.map(colorLine).join('\n') : '<span class="d">No output yet. Run tests to see results here; leave the pattern empty to run every test.</span>'}</div>
-      <div class="cli">CLI <code id="tCli">${esc(ty())} test ${esc(w.key)} ${esc(pat)}</code> · <code>${esc(ty())} check ${esc(w.key)}</code></div>`;
+      <div class="cli">CLI <code id="tCli">${esc(ty())} test ${esc(w.key)} ${esc(pat)}</code> · <code>${esc(ty())} check ${esc(w.key)}</code></div>
+      <div class="sect"><h3 style="display:flex;gap:6px;align-items:center">Snapshots<span class="sp" style="flex:1"></span>
+        <input class="portin" style="width:150px" id="snapName" aria-label="Snapshot name" placeholder="name" spellcheck="false">
+        <button class="btn" type="button" id="snapSave" ${running && !run ? '' : 'disabled'}>Save snapshot</button></h3>
+        <div class="tablewrap"><table class="table"><tbody id="snapRows"><tr><td class="muted">Loading…</td></tr></tbody></table></div>
+        <div class="note">A snapshot copies every volume of the stack; the stack pauses while it copies. CLI <span class="mono">${esc(ty())} snapshot save|restore ${esc(w.key)} &lt;name&gt;</span></div></div>`;
     $('#term').scrollTop = 1e9;
     $('#pattern').oninput = (e) => {
       S.pat[w.key] = e.target.value;
@@ -745,6 +750,44 @@ function renderTab(w, det) {
     const cr = $('#cancelRun');
     if (cr) cr.onclick = () => act(w, 'cancelrun');
     $('#checkBtn').onclick = () => runTests(w, '', true);
+    const snapOp = (path, body, msg) =>
+      runOp(post(`/api/workspaces/${k}/${path}`, body), w.key, (ok, e) => {
+        toast(ok ? msg : `${ICON.fail} ${esc(e)}`, { error: !ok });
+        S.snapList = null;
+        if (S.tab === 'tests' && S.selected === w.key) renderDetail();
+      });
+    $('#snapSave').onclick = () => {
+      const name = $('#snapName').value.trim() || `snap-${new Date().toISOString().slice(5, 16).replace(/[-:T]/g, '')}`;
+      toast(`${ICON.busy} Saving snapshot “${esc(name)}”; the stack pauses meanwhile…`);
+      snapOp('snapshot-save', { name }, `${ICON.ok} Saved snapshot “${esc(name)}”`);
+    };
+    get(`/api/workspaces/${k}/snapshots`)
+      .then((list) => {
+        const body = $('#snapRows');
+        if (!body) return;
+        const seeded = Object.entries(w.snapshots ?? {});
+        body.innerHTML =
+          (seeded.length || S.meta?.services
+            ? `<tr><td>after seed <span class="note">${seeded.length ? `base, ${seeded.map(([n, x]) => `${esc(n)} ${esc(x.key.slice(0, 6))}`).join(', ')}` : 'runs the seed command'}</span></td><td class="muted">${seeded.some(([, x]) => x.restored) ? 'restored from cache' : ''}</td><td><button class="btn sm" type="button" id="snapReset" ${running && !S.runs[w.key] ? '' : 'disabled'}>Reset to seed</button></td></tr>`
+            : '') +
+          list.map((x, i) => `<tr><td>${esc(x.name)} <span class="note">${esc(x.volumes.join(', '))}</span></td><td class="muted">${esc(new Date(x.created).toLocaleString())}</td><td style="white-space:nowrap"><button class="btn sm" type="button" data-snap="${i}" ${running && !S.runs[w.key] ? '' : 'disabled'}>Restore</button> <button class="btn sm danger" type="button" data-snaprm="${i}">Remove</button></td></tr>`).join('');
+        const rs = $('#snapReset');
+        if (rs)
+          rs.onclick = () => {
+            toast(`${ICON.busy} Resetting ${esc(w.key)} to its seeded data…`);
+            runOp(post(`/api/workspaces/${k}/seed`), w.key, (ok, e) => toast(ok ? `${ICON.ok} ${esc(w.key)} is back to its seeded data` : `${ICON.fail} ${esc(e)}`, { error: !ok }), (l) => pushOut(w.key, l));
+          };
+        body.querySelectorAll('[data-snap]').forEach((b) => (b.onclick = () => snapOp('snapshot-restore', { name: list[+b.dataset.snap].name }, `${ICON.ok} Restored “${esc(list[+b.dataset.snap].name)}”`)));
+        body.querySelectorAll('[data-snaprm]').forEach(
+          (b) =>
+            (b.onclick = () =>
+              confirmBox('Remove snapshot', `<p style="margin:0">Removes the snapshot “${esc(list[+b.dataset.snaprm].name)}” of ${esc(w.key)}. The stack’s current data stays.</p>`, 'Remove', async () => {
+                await post(`/api/workspaces/${k}/snapshot-rm`, { name: list[+b.dataset.snaprm].name }).catch(fail);
+                renderDetail();
+              })),
+        );
+      })
+      .catch(() => {});
     $('#seedBtn').onclick = () => act(w, 'seed');
   } else if (S.tab === 'logs') {
     const svcs = w.services.filter((s) => s.runtime === 'docker' || (s.runtime === 'host' && s.state));
@@ -820,6 +863,7 @@ function renderTab(w, det) {
         <button class="switch" type="button" role="switch" id="shAll" aria-checked="${w.cache}" aria-label="Reuse caches for this stack"></button></div>
       <div class="tablewrap"><table class="table wrap"><thead><tr><th>Item</th><th>Comes from</th><th>Active key</th></tr></thead><tbody>
       ${images.length ? images.map(([n, tag]) => `<tr><td>${esc(n)} image<div class="note">Read-only: containers start from it. Never the main stack’s own image tag</div></td><td class="muted">${w.cache ? 'Built by Treeyard; shared by workspaces with the same hash' : 'This workspace only'}</td><td class="mono muted">${esc(tag.split(':')[1] ?? tag)}</td></tr>`).join('') : '<tr><td colspan="3" class="muted">No images built for this workspace.</td></tr>'}
+      ${Object.entries(w.snapshots ?? {}).map(([n, x]) => `<tr><td>${esc(n)} snapshot<div class="note">${x.restored ? 'Restored from the cached snapshot into fresh storage for this stack' : 'Seeded in this stack; saved for stacks with the same inputs'}</div></td><td class="muted">${w.cache ? 'Snapshot after seeding, keyed on image, inputs and seed command' : 'This workspace only'}</td><td class="mono muted">${esc(x.key)}</td></tr>`).join('')}
       <tr><td>Package manager cache<div class="note">Your package manager’s own cache; hooks see <span class="mono">TY_NO_CACHE=1</span> when caches are off</div></td><td class="muted">Shared by every project on this machine</td><td class="mono muted">content-addressed</td></tr>
       </tbody></table></div>
       <div class="cli">CLI <code>${esc(ty())} start ${esc(w.key)} --no-cache</code> · <code>${esc(ty())} cache ls</code></div>`;
@@ -887,13 +931,13 @@ function renderPortsDetail() {
 function renderCachesDetail() {
   const d = $('#paneDetail');
   const rows = S.views.caches?.rows ?? [];
-  const unused = rows.filter((c) => !c.usedBy.length);
+  const unused = rows.filter((c) => !c.usedBy.length && !c.base);
   d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Caches</b></div><span class="sp"></span>
     ${unused.length ? `<button class="btn" type="button" id="clrUnused">Remove unused (${GB(unused.reduce((a, c) => a + c.size, 0))} GB)</button>` : ''}</div>
     <div class="content"><div class="tablewrap"><table class="table"><thead><tr><th>Cache</th><th>Built from</th><th>Size</th><th>Used by</th><th>Created</th><th></th></tr></thead><tbody>
-    ${rows.map((c, i) => `<tr><td>${esc(c.name)} image${c.private ? ' <span class="note">private</span>' : ''}</td><td class="mono muted">${esc(c.key)}</td><td class="mono">${GB(c.size)} GB</td>
+    ${rows.map((c, i) => `<tr><td>${esc(c.name)} ${c.kind === 'snapshot' ? 'snapshot' : 'image'}${c.private ? ' <span class="note">private</span>' : ''}${c.base ? ' <span class="note">base, kept</span>' : ''}</td><td class="mono muted">${esc(c.key)}</td><td class="mono">${GB(c.size)} GB</td>
       <td>${c.usedBy.length ? c.usedBy.map((k) => `<span class="chip">${esc(k)}</span>`).join(' ') : '<span class="chip" style="color:var(--yellow)">Unused</span>'}</td>
-      <td class="muted">${esc(c.created)}</td><td>${c.usedBy.length ? '' : `<button class="btn sm" type="button" data-clr="${i}">Remove</button>`}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No caches yet. Images appear here after the first start.</td></tr>'}
+      <td class="muted">${esc(c.created)}</td><td>${c.usedBy.length || c.base ? '' : `<button class="btn sm" type="button" data-clr="${i}">Remove</button>`}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No caches yet. Images appear here after the first start.</td></tr>'}
     </tbody></table></div>
     <p class="muted" style="margin:0">Workspaces with the same image hash share one image; a workspace with caches off builds its own, removed with the workspace.</p>
     <div class="cli">CLI <code>${esc(ty())} cache ls</code> · <code>${esc(ty())} cache prune</code></div></div></div>`;

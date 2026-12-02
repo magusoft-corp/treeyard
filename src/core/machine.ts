@@ -8,6 +8,7 @@ import { run, which } from './exec.js';
 import { exists, readJson, writeJsonAtomic } from './fsutil.js';
 import { gitVersion, versionAtLeast } from './git.js';
 import { ownedImages } from './images.js';
+import { removeVolume, SNAP_LABEL, snapshotVolumes, volumeSize } from './snapshots.js';
 import { readRegistry } from './registry.js';
 import { assignPorts, block, canBind, EPHEMERAL_START, MAX_SLOT, PORT_BASE, portHolder } from './ports.js';
 import { paths } from './paths.js';
@@ -154,39 +155,83 @@ export async function pruneOrphan(composeProject: string): Promise<void> {
 // ---------- caches ----------
 
 export interface CacheRow {
-  kind: 'image';
+  kind: 'image' | 'snapshot';
   name: string;
   key: string;
   size: number;
   created: string;
+  createdAt: string;
   usedBy: string[];
   private: boolean;
+  /** Newest snapshot of its name; kept by eviction even when unused. */
+  base?: boolean;
   id: string;
 }
 
-export async function caches(p: Project): Promise<CacheRow[]> {
+export async function caches(p: Project, opts: { sizes?: boolean } = { sizes: true }): Promise<CacheRow[]> {
   const reg = await readRegistry();
-  const imgs = await ownedImages();
-  return imgs
-    .filter((i) => !p.loaded || i.project === p.loaded.config.name)
+  const name = p.loaded?.config.name;
+  const rows: CacheRow[] = (await ownedImages())
+    .filter((i) => !name || i.project === name)
     .map((i) => ({
       kind: 'image' as const,
       name: i.tag.split(':')[0].replace(/^treeyard\//, ''),
       key: i.tag.split(':')[1],
       size: i.size,
       created: i.created,
+      createdAt: i.createdAt,
       usedBy: reg.workspaces.filter((w) => Object.values(w.images).includes(i.tag)).map((w) => w.key),
       private: !!i.key,
       id: i.tag,
     }));
+  const snaps = (await snapshotVolumes(name ? { [C.LABEL.project]: name, [SNAP_LABEL.kind]: 'snapshot' } : { [SNAP_LABEL.kind]: 'snapshot' })).filter((v) => v.kind === 'shared');
+  const newest = new Map<string, string>();
+  for (const v of snaps) if ((newest.get(v.name) ?? '') < v.created) newest.set(v.name, v.created);
+  for (const v of snaps)
+    rows.push({
+      kind: 'snapshot',
+      name: v.name,
+      key: v.key ?? '',
+      size: opts.sizes ? await volumeSize(v.volume) : 0,
+      created: v.created ? new Date(v.created).toLocaleString() : '',
+      createdAt: v.created,
+      usedBy: reg.workspaces.filter((w) => w.project === v.project && w.snapshots?.[v.name]?.key === v.key).map((w) => w.key),
+      private: false,
+      base: newest.get(v.name) === v.created,
+      id: v.volume,
+    });
+  return rows;
 }
 
-export async function removeCache(p: Project, tag: string): Promise<void> {
-  const row = (await caches(p)).find((c) => c.id === tag);
-  if (!row) throw new Error(`${tag} is not a Treeyard cache of this project`);
-  if (row.usedBy.length) throw new Error(`${tag} is used by ${row.usedBy.join(', ')}`);
-  const r = await run(['docker', 'image', 'rm', tag]);
+export async function removeCache(p: Project, id: string): Promise<void> {
+  const row = (await caches(p, { sizes: false })).find((c) => c.id === id);
+  if (!row) throw new Error(`${id} is not a Treeyard cache of this project`);
+  if (row.usedBy.length) throw new Error(`${id} is used by ${row.usedBy.join(', ')}`);
+  if (row.kind === 'snapshot') return removeVolume(id);
+  const r = await run(['docker', 'image', 'rm', id]);
   if (r.code !== 0) throw new Error(r.stderr.trim());
+}
+
+/**
+ * Evicts unused caches older than the age limit, then the oldest unused ones while the total is over the size
+ * limit. The newest snapshot of each name is the base and stays.
+ */
+export async function evictCaches(p: Project): Promise<string[]> {
+  if (!p.loaded) return [];
+  const lim = limits(p.loaded.config);
+  const rows = await caches(p);
+  const removed: string[] = [];
+  const evictable = rows.filter((r) => !r.usedBy.length && !r.base).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const maxAge = lim.cacheMaxAgeDays * 86400_000;
+  let total = rows.reduce((a, r) => a + r.size, 0);
+  for (const r of evictable) {
+    const old = r.createdAt && Date.now() - Date.parse(r.createdAt) > maxAge;
+    if (!old && total <= lim.cacheMaxGb * 1024 ** 3) continue;
+    await removeCache(p, r.id).catch(() => {});
+    removed.push(r.id);
+    total -= r.size;
+  }
+  return removed;
 }
 
 // ---------- doctor ----------
@@ -287,11 +332,12 @@ export async function checkUpdate(p: Project | null, force = false): Promise<Upd
 export interface Housekeeping {
   stopped: string[];
   merged: string[];
+  evicted: string[];
 }
 
 /** Stops stacks idle longer than the limit and lists workspaces whose branches were merged or deleted on the remote. */
 export async function housekeep(p: Project, opts: { stopIdle?: boolean } = { stopIdle: true }): Promise<Housekeeping> {
-  const out: Housekeeping = { stopped: [], merged: [] };
+  const out: Housekeeping = { stopped: [], merged: [], evicted: [] };
   if (!p.loaded) return out;
   const idle = limits(p.loaded.config).idleStopMinutes;
   for (const w of await p.list({ git: false })) {
@@ -301,6 +347,7 @@ export async function housekeep(p: Project, opts: { stopIdle?: boolean } = { sto
     }
   }
   for (const w of await p.records()) if (await p.mergedState(w)) out.merged.push(w.key);
+  if (opts.stopIdle) out.evicted = await evictCaches(p).catch(() => []);
   return out;
 }
 

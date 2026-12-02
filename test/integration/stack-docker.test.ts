@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:net';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { Project } from '../../src/core/project.js';
-import { orphans, pruneOrphan } from '../../src/core/machine.js';
+import { caches, evictCaches, orphans, pruneOrphan } from '../../src/core/machine.js';
 import { fixture, hasDocker, REPO, uniqueName } from '../helpers.js';
 
 const docker = hasDocker();
@@ -21,6 +21,9 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
   afterAll(async () => {
     for (const h of holders) h.close();
     for (const k of ['DOCK-1', 'DOCK-2', 'DOCK-3']) await p?.remove(k).catch(() => {});
+    for (const k of ['SNAP-1', 'SNAP-2']) await p?.remove(k).catch(() => {});
+    const vols = dockerLines('volume', 'ls', '-q', '--filter', `label=dev.treeyard.project=${name}`);
+    if (vols.length) execFileSync('docker', ['volume', 'rm', ...vols]);
     const imgs = dockerLines('images', '--filter', `label=dev.treeyard.project=${name}`, '--format', '{{.Repository}}:{{.Tag}}');
     if (imgs.length) execFileSync('docker', ['image', 'rm', ...imgs]);
   });
@@ -38,6 +41,7 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     expect([api, web]).toEqual([st.block!.lo + 1, st.block!.lo + 30]);
     const visits = (await (await fetch(`http://127.0.0.1:${web}/api/visits`)).json()) as { greeting: string };
     expect(visits.greeting).toBe('hello from the seeded test data');
+    expect((await p.record('DOCK-1')).snapshots?.cache.restored).toBe(false);
 
     // Every published port binds 127.0.0.1 only.
     const published = dockerLines('ps', '--filter', `label=com.docker.compose.project=${st.stack}`, '--format', '{{.Ports}}').join(',');
@@ -135,6 +139,41 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     expect(Date.now() - t0).toBeLessThan(20_000);
     const ps = execFileSync('docker', ['exec', `ty-${name}-dock-2-cache-1`, 'ps']).toString();
     expect(ps).not.toContain('sleep 45');
+  });
+
+  it('snapshots seeded data, restores it into new stacks with the same inputs, and resets to seed', async () => {
+    const redis = async (k: string, ...cmd: string[]) => execFileSync('docker', ['exec', `ty-${name}-${k.toLowerCase()}-cache-1`, 'redis-cli', ...cmd]).toString().trim();
+    // DOCK-1, the first stack of this project, seeded and saved the snapshot; later stacks restore it.
+    await p.create({ key: 'SNAP-1', repos: [{ name: 'api' }] });
+    const first = await p.record('SNAP-1');
+    expect(first.snapshots?.cache.restored).toBe(true);
+    const snapRows = (await caches(p)).filter((x) => x.kind === 'snapshot');
+    expect(snapRows.map((x) => [x.key, x.base])).toEqual([[first.snapshots!.cache.key, true]]);
+    expect(snapRows[0].usedBy).toContain('SNAP-1');
+    expect(snapRows[0].size).toBeGreaterThan(0);
+
+    await p.create({ key: 'SNAP-2', repos: [{ name: 'api' }] });
+    const second = await p.record('SNAP-2');
+    expect(second.snapshots?.cache).toEqual({ key: first.snapshots!.cache.key, restored: true });
+    expect(await redis('SNAP-2', 'GET', 'greeting')).toBe('hello from the seeded test data');
+
+    await redis('SNAP-2', 'SET', 'greeting', 'changed');
+    expect(await p.seed('SNAP-2', () => {})).toBe('restored');
+    expect(await redis('SNAP-2', 'GET', 'greeting')).toBe('hello from the seeded test data');
+
+    await redis('SNAP-2', 'SET', 'greeting', 'mine');
+    await p.saveSnapshot('SNAP-2', 'before-change');
+    await redis('SNAP-2', 'SET', 'greeting', 'later');
+    expect((await p.listSnapshots('SNAP-2')).map((x) => [x.name, x.volumes])).toEqual([['before-change', ['cache-data']]]);
+    await p.restoreSnapshot('SNAP-2', 'before-change');
+    expect(await redis('SNAP-2', 'GET', 'greeting')).toBe('mine');
+
+    await p.remove('SNAP-2');
+    expect(dockerLines('volume', 'ls', '-q', '--filter', `label=dev.treeyard.key=SNAP-2`)).toEqual([]);
+    await p.remove('SNAP-1');
+    // The base snapshot stays for the next stack, even unused.
+    expect((await caches(p)).filter((x) => x.kind === 'snapshot').map((x) => x.base)).toEqual([true]);
+    expect(await evictCaches(p)).toEqual([]);
   });
 
   it('lists a stack whose workspace folder vanished as orphaned, prunes only it, and still removes the workspace', async () => {

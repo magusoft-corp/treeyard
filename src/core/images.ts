@@ -70,6 +70,7 @@ export interface OwnedImage {
   tag: string;
   size: number;
   created: string;
+  createdAt: string;
   project: string;
   key?: string;
 }
@@ -81,10 +82,10 @@ export async function ownedImages(): Promise<OwnedImage[]> {
   const out: OwnedImage[] = [];
   for (const i of rows) {
     const tag = `${i.Repository}:${i.Tag}`;
-    const ins = await run(['docker', 'image', 'inspect', '--format', '{{json .Config.Labels}}|{{.Size}}', String(i.ID)]);
-    const [labelsJson, size] = ins.stdout.trim().split('|');
+    const ins = await run(['docker', 'image', 'inspect', '--format', '{{json .Config.Labels}}|{{.Size}}|{{.Created}}', String(i.ID)]);
+    const [labelsJson, size, createdAt] = ins.stdout.trim().split('|');
     const labels = (JSON.parse(labelsJson || '{}') ?? {}) as Record<string, string>;
-    out.push({ id: String(i.ID), tag, size: Number(size) || 0, created: String(i.CreatedSince ?? ''), project: labels[LABEL.project] ?? '', key: labels[LABEL.key] });
+    out.push({ id: String(i.ID), tag, size: Number(size) || 0, created: String(i.CreatedSince ?? ''), createdAt: createdAt ?? '', project: labels[LABEL.project] ?? '', key: labels[LABEL.key] });
   }
   return out;
 }

@@ -426,12 +426,54 @@ program
 
 program
   .command('seed')
-  .description('re-seed the test data with the configured seed commands')
+  .description('reset the test data: restore the cached seeded snapshot, or run the seed command')
   .argument('<key>')
-  .action(async (key: string) => {
+  .option('--fresh', 'run the seed command even when a cached snapshot matches')
+  .action(async (key: string, o) => {
     const p = await project();
-    await p.seed(normalizeKey(key), (l) => console.log(c.dim(l))).catch(fail);
-    console.log(`${ok} Seeded ${normalizeKey(key)}`);
+    const how = await p.seed(normalizeKey(key), (l) => console.log(c.dim(l)), { fresh: o.fresh }).catch(fail);
+    console.log(`${ok} ${how === 'restored' ? 'Reset to seed from the cached snapshot' : 'Seeded'}: ${normalizeKey(key)}`);
+  });
+
+const snapshot = program.command('snapshot').description('named snapshots of a workspace’s volumes');
+snapshot
+  .command('save')
+  .argument('<key>')
+  .argument('<name>')
+  .description('save every volume of the stack under a name (the stack pauses meanwhile)')
+  .action(async (key: string, name: string) => {
+    const p = await project();
+    await p.saveSnapshot(normalizeKey(key), name, (l) => console.log(c.dim(l))).catch(fail);
+    console.log(`${ok} Saved snapshot ${name}`);
+  });
+snapshot
+  .command('ls')
+  .argument('<key>')
+  .option('--json')
+  .action(async (key: string, o) => {
+    const p = await project();
+    const list = await p.listSnapshots(normalizeKey(key)).catch(fail);
+    if (o.json) return console.log(JSON.stringify(list, null, 2));
+    if (!list.length) return console.log('No snapshots yet.');
+    for (const x of list) console.log(`${x.name.padEnd(24)} ${c.dim(new Date(x.created).toLocaleString())}  ${x.volumes.join(', ')}`);
+  });
+snapshot
+  .command('restore')
+  .argument('<key>')
+  .argument('<name>')
+  .action(async (key: string, name: string) => {
+    const p = await project();
+    await p.restoreSnapshot(normalizeKey(key), name, (l) => console.log(c.dim(l))).catch(fail);
+    console.log(`${ok} Restored ${name}`);
+  });
+snapshot
+  .command('rm')
+  .argument('<key>')
+  .argument('<name>')
+  .action(async (key: string, name: string) => {
+    const p = await project();
+    await p.removeSnapshot(normalizeKey(key), name).catch(fail);
+    console.log(`${ok} Removed snapshot ${name}`);
   });
 
 program
@@ -576,7 +618,7 @@ cache
     const rows = await caches(p).catch(fail);
     if (o.json) return console.log(JSON.stringify(rows, null, 2));
     if (!rows.length) return console.log('No caches yet.');
-    for (const r of rows) console.log(`${r.name.padEnd(24)} ${r.key.padEnd(30)} ${(r.size / 1e9).toFixed(2)} GB  ${r.usedBy.length ? r.usedBy.join(', ') : c.yellow('unused')}`);
+    for (const r of rows) console.log(`${r.kind.padEnd(9)} ${r.name.padEnd(20)} ${r.key.padEnd(24)} ${(r.size / 1e9).toFixed(2)} GB  ${r.usedBy.length ? r.usedBy.join(', ') : r.base ? c.dim('base, kept') : c.yellow('unused')}`);
   });
 cache
   .command('prune')
@@ -584,7 +626,7 @@ cache
   .option('-y, --yes')
   .action(async (o) => {
     const p = await project();
-    const unused = (await caches(p)).filter((r) => !r.usedBy.length);
+    const unused = (await caches(p)).filter((r) => !r.usedBy.length && !r.base);
     if (!unused.length) return console.log('No unused caches.');
     for (const r of unused) console.log(`${r.id} ${(r.size / 1e9).toFixed(2)} GB`);
     if (!o.yes && !['y', 'yes'].includes(await ask('Remove? [y/N] '))) process.exit(1);
@@ -676,7 +718,8 @@ program
     const r = await housekeep(p).catch(fail);
     if (r.stopped.length) console.log(`Stopped idle stacks: ${r.stopped.join(', ')}`);
     if (r.merged.length) console.log(`Merged or deleted on origin, ready to remove: ${r.merged.join(', ')}  (ty rm <KEY>)`);
-    if (!r.stopped.length && !r.merged.length) console.log('Nothing to do.');
+    if (r.evicted.length) console.log(`Evicted old caches: ${r.evicted.join(', ')}`);
+    if (!r.stopped.length && !r.merged.length && !r.evicted.length) console.log('Nothing to do.');
   });
 
 program

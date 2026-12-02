@@ -11,6 +11,8 @@ import { dropWorkspace, findWorkspace, patchWorkspace, readRegistry, reserveWork
 import { clearJournal, journalAlive, makeLogger, newJournal, readJournal, rollbackSteps, runSteps, saveJournal, type Journal, type Logger, type Progress, type StepDef } from './journal.js';
 import { renderTemplate } from './templates.js';
 import { isOurs, startHost, stopHost, tailFile } from './host.js';
+import { copyVolume, createVolume, removeVolume, sharedSnapshotVolume, SNAP_LABEL, snapshotKey, snapshotVolumes, volumeExists, workspaceSnapshotVolume } from './snapshots.js';
+import { LABEL } from './compose.js';
 import { buildImage, imageExists, imageHash, imageTag } from './images.js';
 import { configTrusted, fsReader, review, trust, trustedFiles, type Reader, type TrustReview } from './trust.js';
 import { run, type RunResult, quote } from './exec.js';
@@ -117,6 +119,7 @@ export interface WorkspaceStatus {
   services: ServiceStatus[];
   cache: boolean;
   images: Record<string, string>;
+  snapshots?: Record<string, { key: string; restored: boolean }>;
   memory?: number;
   idleStopAt?: string;
   journal?: { op: string; failedStep?: string; error?: string; alive: boolean };
@@ -409,7 +412,7 @@ export class Project {
       if (!info.ok) problems.push(`Docker isn’t running (${info.error}). Start Docker Desktop, OrbStack or Colima, or create without starting the stack`);
     }
     const blk = slot ? block(slot) : null;
-    const steps = this.createSteps({ hasStack, start: input.start !== false, block: blk, root, repos, services: svc.compose }).map((s) => s.label);
+    const steps = this.createSteps({ hasStack, start: input.start !== false, block: blk, root, repos, services: svc.compose, cache: input.cache ?? c.cache ?? true }).map((s) => s.label);
     let trusted = true;
     if (root.start && !root.error && this.loaded) {
       trusted = (await this.trustReview({ ref: root.start })).trusted;
@@ -418,7 +421,7 @@ export class Project {
     return { key, title, folder, stack, slot, block: blk, root, repos, services: svc.compose, hostServices: svc.host, steps, problems, keyError, memoryNeeded, trusted, trustRef: root.start };
   }
 
-  private createSteps(p: { hasStack: boolean; start: boolean; block: Block | null; root: PlannedRepo; repos: PlannedRepo[]; services: string[] }): Array<{ id: string; label: string }> {
+  private createSteps(p: { hasStack: boolean; start: boolean; block: Block | null; root: PlannedRepo; repos: PlannedRepo[]; services: string[]; cache?: boolean }): Array<{ id: string; label: string }> {
     const c = this.config;
     const s: Array<{ id: string; label: string }> = [];
     s.push({ id: 'reserve', label: p.block ? `Reserve ports ${p.block.lo}–${p.block.hi} in the registry` : 'Register the workspace (internal only, no host ports)' });
@@ -430,8 +433,11 @@ export class Project {
       s.push({ id: 'check', label: 'Check the resolved compose config' });
       if (p.start && p.services.length) {
         if (Object.keys(c.images ?? {}).length) s.push({ id: 'images', label: 'Build or reuse service images' });
+        const snaps = Object.keys(c.snapshots ?? {});
+        if (snaps.length && p.cache !== false) s.push({ id: 'restore', label: `Restore cached snapshots (${snaps.join(', ')}) when their inputs match` });
         s.push({ id: 'start', label: `Start ${p.services.join(', ')}` });
-        if (c.commands?.seed) s.push({ id: 'seed', label: 'Seed the test data' });
+        if (c.commands?.seed) s.push({ id: 'seed', label: snaps.length ? 'Seed the test data, unless restored' : 'Seed the test data' });
+        if (snaps.length && p.cache !== false) s.push({ id: 'snapshot', label: 'Save snapshots of the seeded data for reuse' });
         if (c.hooks?.postCreate?.length) s.push({ id: 'postCreate', label: 'Run postCreate hooks' });
       }
     }
@@ -507,6 +513,7 @@ export class Project {
       root: p.root,
       repos: p.repos,
       services: p.services,
+      cache: rec.cache,
     });
     const j = newJournal('create', this.config.name, p.key, steps, { start: input.start !== false });
     await saveJournal(j);
@@ -713,9 +720,21 @@ export class Project {
         label: '',
         run: async (ctx, log) => {
           const w = await rec(ctx.key);
-          const c = (await self.trustedConfig(w));
+          const c = await self.trustedConfig(w);
+          const active = self.activeSnapshots(w, c);
+          if (active.length && active.every((n) => w.snapshots?.[n]?.restored)) return log('the seeded data was restored from snapshots; seeding skipped');
           if (c.commands?.seed) await self.runStepOk(w, c, 'seed', log);
         },
+      },
+      {
+        id: 'restore',
+        label: '',
+        run: async (ctx, log) => self.restoreShared(await rec(ctx.key), await self.trustedConfig(await rec(ctx.key)), log, false),
+      },
+      {
+        id: 'snapshot',
+        label: '',
+        run: async (ctx, log) => self.saveShared(await rec(ctx.key), await self.trustedConfig(await rec(ctx.key)), log),
       },
       {
         id: 'postCreate',
@@ -931,6 +950,10 @@ export class Project {
       if (r.code !== 0) throw new Error(`docker compose down failed: ${r.stderr.trim().split('\n').pop()}`);
     }
     for (const tag of Object.values(w.images)) if (tag.includes(`:${w.key.toLowerCase()}-`)) await run(['docker', 'image', 'rm', tag]);
+    for (const v of await snapshotVolumes({ [LABEL.project]: c.name, [LABEL.key]: w.key, [SNAP_LABEL.kind]: 'workspace-snapshot' })) {
+      await removeVolume(v.volume);
+      log(`removed snapshot volume ${v.volume}`);
+    }
   }
 
   private async assertCapacity(w: WorkspaceRecord): Promise<void> {
@@ -1371,16 +1394,175 @@ export class Project {
     }
   }
 
-  async seed(key: string, onLine: (l: string) => void): Promise<void> {
+  /**
+   * Resets the test data: restores the cached snapshot of the seeded data when its inputs still match
+   * ("reset to seed"), otherwise runs the seed command and saves a snapshot for next time.
+   */
+  async seed(key: string, onLine: (l: string) => void, opts: { fresh?: boolean } = {}): Promise<'restored' | 'seeded'> {
     const w = await this.record(key);
     const c = await this.trustedConfig(w);
-    if (!c.commands?.seed) throw new Error('No seed command in treeyard.config.ts (set `commands: { seed: … }`)');
+    if (!c.commands?.seed && !this.activeSnapshots(w, c).length) throw new Error('No seed command in treeyard.config.ts (set `commands: { seed: … }`)');
     claim(key, 'seed');
     try {
-      await this.runStepOk(w, c, 'seed', onLine);
+      if (!opts.fresh && w.cache && this.activeSnapshots(w, c).length) {
+        await this.restoreShared(w, c, onLine, true);
+        const after = await this.record(key);
+        if (this.activeSnapshots(after, c).every((n) => after.snapshots?.[n]?.restored)) return 'restored';
+      }
+      if (c.commands?.seed) await this.runStepOk(w, c, 'seed', onLine);
+      if (w.cache) await this.saveShared(await this.record(key), c, onLine);
+      return 'seeded';
     } finally {
       busyOps.delete(key);
     }
+  }
+
+  // ---------- snapshots ----------
+
+  /** Snapshots whose service runs in this workspace. */
+  activeSnapshots(w: WorkspaceRecord, c: TreeyardConfig): string[] {
+    return Object.entries(c.snapshots ?? {})
+      .filter(([, s]) => this.serviceActive(w, c, s.service))
+      .map(([n]) => n);
+  }
+
+  private async snapshotKeyOf(w: WorkspaceRecord, c: TreeyardConfig, name: string): Promise<string> {
+    const snap = c.snapshots![name];
+    const cfg = await C.resolvedConfig(this.stackRef(w, c));
+    const seedName = snap.after ?? 'seed';
+    const seed = c.commands?.[seedName] ? this.expandStep(c, seedName) : null;
+    return snapshotKey(w.path, { image: cfg.services[snap.service]?.image ?? snap.service, inputs: snap.inputs ?? [], seed });
+  }
+
+  private stackVolume(w: WorkspaceRecord, volume: string): string {
+    return `${this.stackName(w.key)}_${volume}`;
+  }
+
+  /** Restores each active snapshot whose key matches into the stack's volume; with `running`, stops and restarts its service. */
+  async restoreShared(w: WorkspaceRecord, c: TreeyardConfig, log: Logger | ((l: string) => void), running: boolean): Promise<void> {
+    const ref = this.stackRef(w, c);
+    const state: NonNullable<WorkspaceRecord['snapshots']> = {};
+    for (const name of this.activeSnapshots(w, c)) {
+      const snap = c.snapshots![name];
+      const key = await this.snapshotKeyOf(w, c, name);
+      const from = sharedSnapshotVolume(c.name, name, key);
+      if (!w.cache || !(await volumeExists(from))) {
+        log(`no cached ${name} snapshot for key ${key}; it will be seeded`);
+        state[name] = { key, restored: false };
+        continue;
+      }
+      const to = this.stackVolume(w, snap.volume);
+      if (running) await C.composeOk(ref, ['stop', snap.service]);
+      if (!(await volumeExists(to)))
+        await createVolume(to, { 'com.docker.compose.project': ref.name, 'com.docker.compose.volume': snap.volume, [LABEL.owned]: 'true', [LABEL.project]: c.name, [LABEL.key]: w.key, [LABEL.root]: w.path });
+      await copyVolume(from, to);
+      if (running) await C.composeOk(ref, ['up', '-d', '--wait', snap.service]);
+      log(`restored ${name} from snapshot ${key}`);
+      state[name] = { key, restored: true };
+    }
+    await patchWorkspace(this.root, w.key, (x) => {
+      x.snapshots = { ...x.snapshots, ...state };
+    });
+  }
+
+  /** Saves the seeded data of each active snapshot that wasn't restored, so the next stack with the same inputs reuses it. */
+  async saveShared(w: WorkspaceRecord, c: TreeyardConfig, log: Logger | ((l: string) => void)): Promise<void> {
+    if (!w.cache) return;
+    const ref = this.stackRef(w, c);
+    for (const name of this.activeSnapshots(w, c)) {
+      const snap = c.snapshots![name];
+      const key = w.snapshots?.[name]?.key ?? (await this.snapshotKeyOf(w, c, name));
+      const to = sharedSnapshotVolume(c.name, name, key);
+      if (await volumeExists(to)) continue;
+      log(`saving ${name} snapshot ${key}`);
+      await C.composeOk(ref, ['stop', snap.service]);
+      try {
+        await createVolume(to, { [LABEL.owned]: 'true', [LABEL.project]: c.name, [SNAP_LABEL.kind]: 'snapshot', [SNAP_LABEL.name]: name, [SNAP_LABEL.key]: key, [SNAP_LABEL.created]: new Date().toISOString() });
+        await copyVolume(this.stackVolume(w, snap.volume), to);
+      } catch (e) {
+        await removeVolume(to).catch(() => {});
+        throw e;
+      } finally {
+        await C.composeOk(ref, ['up', '-d', '--wait', snap.service]);
+      }
+      await patchWorkspace(this.root, w.key, (x) => {
+        x.snapshots = { ...x.snapshots, [name]: { key, restored: false } };
+      });
+    }
+  }
+
+  /** Saves every volume of the stack under a name, pausing the stack while it copies. */
+  async saveSnapshot(key: string, name: string, onLine: (l: string) => void = () => {}): Promise<void> {
+    if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) throw new Error('Use a lowercase snapshot name of letters, digits and dashes');
+    const w = await this.record(key);
+    const c = await this.trustedConfig(w);
+    const ref = this.stackRef(w, c);
+    const vols = await this.stackVolumes(w);
+    if (!vols.length) throw new Error(`${key} has no volumes to snapshot; start its stack first`);
+    claim(key, 'snapshot');
+    try {
+      const wasRunning = (await C.ps(ref)).filter((x) => x.state === 'running').map((x) => x.service);
+      await C.composeOk(ref, ['stop']);
+      try {
+        for (const v of vols) {
+          const short = v.slice(ref.name.length + 1);
+          const to = workspaceSnapshotVolume(ref.name, name, short);
+          if (await volumeExists(to)) await removeVolume(to);
+          await createVolume(to, { [LABEL.owned]: 'true', [LABEL.project]: c.name, [LABEL.key]: w.key, [SNAP_LABEL.kind]: 'workspace-snapshot', [SNAP_LABEL.name]: name, [SNAP_LABEL.volume]: short, [SNAP_LABEL.created]: new Date().toISOString() });
+          await copyVolume(v, to);
+          onLine(`saved ${short}`);
+        }
+      } finally {
+        if (wasRunning.length) await C.composeOk(ref, ['up', '-d', '--wait', ...wasRunning]);
+      }
+    } finally {
+      busyOps.delete(key);
+    }
+  }
+
+  async listSnapshots(key: string): Promise<Array<{ name: string; volumes: string[]; created: string }>> {
+    const w = await this.record(key);
+    const vols = await snapshotVolumes({ [LABEL.project]: this.config.name, [LABEL.key]: w.key, [SNAP_LABEL.kind]: 'workspace-snapshot' });
+    const by = new Map<string, { name: string; volumes: string[]; created: string }>();
+    for (const v of vols) {
+      const e = by.get(v.name) ?? { name: v.name, volumes: [], created: v.created };
+      e.volumes.push(v.sourceVolume ?? v.volume);
+      by.set(v.name, e);
+    }
+    return [...by.values()].sort((a, b) => a.created.localeCompare(b.created));
+  }
+
+  async restoreSnapshot(key: string, name: string, onLine: (l: string) => void = () => {}): Promise<void> {
+    const w = await this.record(key);
+    const c = await this.trustedConfig(w);
+    const ref = this.stackRef(w, c);
+    const vols = (await snapshotVolumes({ [LABEL.project]: c.name, [LABEL.key]: w.key, [SNAP_LABEL.kind]: 'workspace-snapshot', [SNAP_LABEL.name]: name })).filter((v) => v.name === name);
+    if (!vols.length) throw new Error(`${key} has no snapshot "${name}"`);
+    claim(key, 'restore');
+    try {
+      const wasRunning = (await C.ps(ref)).filter((x) => x.state === 'running').map((x) => x.service);
+      await C.composeOk(ref, ['stop']);
+      try {
+        for (const v of vols) {
+          const to = this.stackVolume(w, v.sourceVolume!);
+          if (!(await volumeExists(to)))
+            await createVolume(to, { 'com.docker.compose.project': ref.name, 'com.docker.compose.volume': v.sourceVolume!, [LABEL.owned]: 'true', [LABEL.project]: c.name, [LABEL.key]: w.key, [LABEL.root]: w.path });
+          await copyVolume(v.volume, to);
+          onLine(`restored ${v.sourceVolume}`);
+        }
+      } finally {
+        if (wasRunning.length) await C.composeOk(ref, ['up', '-d', '--wait', ...wasRunning]);
+      }
+    } finally {
+      busyOps.delete(key);
+    }
+  }
+
+  async removeSnapshot(key: string, name: string): Promise<void> {
+    const w = await this.record(key);
+    const vols = (await snapshotVolumes({ [LABEL.project]: this.config.name, [LABEL.key]: w.key, [SNAP_LABEL.kind]: 'workspace-snapshot' })).filter((v) => v.name === name);
+    if (!vols.length) throw new Error(`${key} has no snapshot "${name}"`);
+    for (const v of vols) await removeVolume(v.volume);
   }
 
   async logs(key: string, service: string | undefined, opts: { follow?: boolean; tail?: number }, onLine: (l: string) => void, signal?: AbortSignal): Promise<number> {
@@ -1578,6 +1760,7 @@ export class Project {
       services,
       cache: w.cache,
       images: w.images,
+      snapshots: w.snapshots,
       idleStopAt: state === 'running' && lim.idleStopMinutes ? new Date(Date.parse(w.lastActivity) + lim.idleStopMinutes * 60_000).toISOString() : undefined,
       journal: j ? { op: j.op, failedStep: j.steps.find((s) => s.status === 'failed')?.label, error: j.steps.find((s) => s.status === 'failed')?.error, alive: journalAlive(j) && j.pid !== process.pid } : undefined,
     };
