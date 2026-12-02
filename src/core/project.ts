@@ -377,7 +377,7 @@ export class Project {
 
   // ---------- create ----------
 
-  async create(input: CreateInput, progress?: Progress): Promise<WorkspaceRecord> {
+  async create(input: CreateInput, progress?: Progress, signal?: AbortSignal): Promise<WorkspaceRecord> {
     if (!this.loaded) throw new ConfigError(this.configError ?? 'Config did not load');
     await this.assertTrusted();
     const p = await this.plan(input);
@@ -418,14 +418,14 @@ export class Project {
     });
     const j = newJournal('create', this.config.name, p.key, steps, { start: input.start !== false });
     await saveJournal(j);
-    return this.runCreate(j, progress);
+    return this.runCreate(j, progress, signal);
   }
 
-  private async runCreate(j: Journal, progress?: Progress): Promise<WorkspaceRecord> {
+  private async runCreate(j: Journal, progress?: Progress, signal?: AbortSignal): Promise<WorkspaceRecord> {
     const log = await makeLogger(this.config.name, j.key, 'create', progress);
     busyOps.set(j.key, 'create');
     try {
-      await runSteps(j, this.createDefs(), { key: j.key }, log, progress);
+      await runSteps(j, this.createDefs(), { key: j.key }, log, progress, signal);
       const w = await patchWorkspace(this.root, j.key, (w) => {
         w.status = 'ready';
       });
@@ -443,12 +443,12 @@ export class Project {
     }
   }
 
-  async resumeCreate(key: string, progress?: Progress): Promise<WorkspaceRecord> {
+  async resumeCreate(key: string, progress?: Progress, signal?: AbortSignal): Promise<WorkspaceRecord> {
     const j = await this.pendingJournal(key, 'create');
     await patchWorkspace(this.root, key, (w) => {
       w.status = 'creating';
     });
-    return this.runCreate(j, progress);
+    return this.runCreate(j, progress, signal);
   }
 
   async rollbackCreate(key: string, progress?: Progress): Promise<void> {
@@ -1163,6 +1163,30 @@ export class Project {
       if (runtime === 'docker') delete x.runtimes[service];
       else x.runtimes[service] = runtime;
     });
+  }
+
+  /** A repo can join a workspace only when its main checkout exists (an initialised submodule or nested repo). */
+  async repoAvailable(name: string): Promise<boolean> {
+    const cwd = join(this.root, this.repoConf(name).path);
+    if (!(await G.isGitRepo(cwd))) return false;
+    const top = await G.git(cwd, ['rev-parse', '--show-toplevel']);
+    return top.code === 0 && top.stdout.trim() === realpathSync(cwd);
+  }
+
+  async setCache(key: string, cache: boolean): Promise<WorkspaceRecord> {
+    return patchWorkspace(this.root, key, (x) => {
+      x.cache = cache;
+    });
+  }
+
+  /** Bases worth offering: the configured one plus common long-lived branches that exist on origin. */
+  async bases(repo: string): Promise<string[]> {
+    const cwd = repo === ROOT ? this.root : join(this.root, this.repoConf(repo).path);
+    const def = repo === ROOT ? (this.config.base ?? 'main') : (this.repoConf(repo).base ?? this.config.base ?? 'main');
+    const r = await G.git(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin', 'refs/heads']);
+    const names = new Set(r.stdout.split('\n').map((x) => x.replace(/^origin\//, '')).filter(Boolean));
+    const common = [...names].filter((n) => /^(main|master|develop|development|dev|staging|release(\/.*)?|next)$/.test(n));
+    return [def, ...common.filter((n) => n !== def).sort()];
   }
 
   async fetch(key: string): Promise<Array<{ repo: string; behind: number; base: string }>> {

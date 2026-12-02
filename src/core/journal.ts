@@ -91,7 +91,7 @@ export class StepFailed extends Error {
  * Runs the steps in order from the first one not done, saving the journal after every change,
  * so a failed or interrupted run can be resumed or rolled back.
  */
-export async function runSteps<C>(journal: Journal, defs: StepDef<C>[], ctx: C, log: Logger, progress?: Progress): Promise<void> {
+export async function runSteps<C>(journal: Journal, defs: StepDef<C>[], ctx: C, log: Logger, progress?: Progress, signal?: AbortSignal): Promise<void> {
   const file = paths.journal(journal.project, journal.key);
   journal.pid = process.pid;
   const save = () => writeJsonAtomic(file, journal);
@@ -99,6 +99,13 @@ export async function runSteps<C>(journal: Journal, defs: StepDef<C>[], ctx: C, 
   for (let i = 0; i < journal.steps.length; i++) {
     const st = journal.steps[i];
     if (st.status === 'done') continue;
+    if (signal?.aborted) {
+      st.status = 'failed';
+      st.error = 'Cancelled before this step';
+      await save();
+      progress?.({ type: 'step', index: i, id: st.id, status: 'failed', error: st.error });
+      throw new StepFailed(st, i, log.file);
+    }
     const def = defs.find((d) => d.id === st.id);
     if (!def) throw new Error(`Unknown step ${st.id} in journal`);
     st.status = 'running';
