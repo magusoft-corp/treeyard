@@ -931,7 +931,9 @@ service
     }
     const roots = (await P.listProjects()).map((x) => x.root);
     const log = (l: string) => console.log(c.dim(l));
-    const prep = await S.prepareUpdate(target ?? '', { source: o.from }, log, roots).catch(fail);
+    const { updateSource } = await import('./core/machine.js');
+    const source = o.from ?? (await updateSource()) ?? undefined;
+    const prep = await S.prepareUpdate(target ?? '', { source }, log, roots).catch(fail);
     if (prep.breaking) console.log(c.yellow(`! ${prep.version} has breaking changes for configs written for ${prep.current}.`));
     for (const ch of prep.changes) {
       console.log(`\n${c.bold(`${ch.name}: treeyard.config.ts`)} ${c.dim(ch.root)}`);

@@ -4,7 +4,7 @@ import { arch, platform } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import * as C from './compose.js';
 import { limits, portOffsets } from './config.js';
-import { run, which } from './exec.js';
+import { run, runOk, which } from './exec.js';
 import { exists, readJson, writeJsonAtomic } from './fsutil.js';
 import { gitVersion, versionAtLeast } from './git.js';
 import { ownedImages } from './images.js';
@@ -28,6 +28,19 @@ export interface Settings {
   channel: 'stable' | 'beta';
   /** Machine service only: install patch releases at least 3 days old by itself. */
   autoUpdate?: boolean;
+  /** Take updates from this package file instead of the npm registry (offline or air-gapped machines). */
+  updateFrom?: string;
+}
+
+/** A package file to update from, set by TREEYARD_UPDATE_FROM or `updateFrom` in ~/.treeyard/config.json. */
+export async function updateSource(): Promise<string | null> {
+  return process.env.TREEYARD_UPDATE_FROM || (await readSettings()).updateFrom || null;
+}
+
+/** The version inside a package file, read without unpacking it. */
+export async function packageFileVersion(file: string): Promise<string> {
+  const out = await runOk(['tar', '-xzOf', file, 'package/package.json']);
+  return JSON.parse(out).version;
 }
 
 export async function readSettings(): Promise<Settings> {
@@ -298,6 +311,8 @@ export interface UpdateInfo {
   command?: string;
   breaking?: boolean;
   notes?: string;
+  /** Package file the update comes from, when not the registry. */
+  source?: string;
 }
 
 function semverGt(a: string, b: string): boolean {
@@ -315,7 +330,14 @@ export async function checkUpdate(p: Project | null, force = false, mode: 'proje
   const cache = await readJson<{ at: number; latest: string; channel: string } | null>(paths.updateCache(), null);
   let latest: string | null = null;
   let error: string | undefined;
-  if (!force && cache && cache.channel === s.channel && Date.now() - cache.at < 12 * 3600_000) latest = cache.latest;
+  const from = await updateSource();
+  if (from) {
+    try {
+      latest = await packageFileVersion(from);
+    } catch (e) {
+      error = `Can’t read the update file ${from}: ${(e as Error).message.split('\n')[0]}`;
+    }
+  } else if (!force && cache && cache.channel === s.channel && Date.now() - cache.at < 12 * 3600_000) latest = cache.latest;
   else {
     const tag = s.channel === 'beta' ? 'beta' : 'latest';
     const r = await run(['npm', 'view', `treeyard@${tag}`, 'version', '--json'], { cwd: p?.root, timeoutMs: 10_000 }).catch((e: Error) => ({ code: 1, stdout: '', stderr: e.message }));
@@ -327,13 +349,14 @@ export async function checkUpdate(p: Project | null, force = false, mode: 'proje
   }
   const newer = !!latest && semverGt(latest, current);
   let command: string | undefined;
-  if (newer && mode === 'machine') command = `ty service update ${latest}`;
+  if (newer && mode === 'machine') command = from ? `ty service update --from ${from}` : `ty service update ${latest}`;
+  else if (newer && from) command = `npm install -D ${from}`;
   else if (newer && p) {
     const ty = await p.ty();
     command = ty.startsWith('pnpm') ? `pnpm add -D treeyard@${latest}` : ty.startsWith('yarn') ? `yarn add -D treeyard@${latest}` : ty.startsWith('bun') ? `bun add -d treeyard@${latest}` : `npm install -D treeyard@${latest}`;
   }
   const brk = !!latest && newer && !(Number(current.split('.')[0]) === Number(latest.split('.')[0]) && (Number(current.split('.')[0]) > 0 || current.split('.')[1] === latest.split('.')[1]));
-  return { current, latest, newer, channel: s.channel, checked: true, error, command, breaking: brk, notes: latest ? `https://github.com/magusoft-corp/treeyard/releases/tag/v${latest}` : undefined };
+  return { current, latest, newer, channel: s.channel, checked: true, error, command, breaking: brk, notes: latest ? `https://github.com/magusoft-corp/treeyard/releases/tag/v${latest}` : undefined, source: from ?? undefined };
 }
 
 /**

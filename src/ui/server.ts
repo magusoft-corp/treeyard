@@ -232,7 +232,8 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       const busy = [...ops.values()].some((x) => !x.done);
       if (busy) return send(res, 409, { error: 'Waiting for running operations to finish' });
       const roots = [...projects.values()].map((x) => x.root);
-      const fn = path.endsWith('prepare') ? (line: (l: string) => void) => prepareUpdate(String(body.version), {}, line, roots) : (line: (l: string) => void) => machineUpdate(String(body.version), { ack: !!body.ack }, line, roots);
+      const source = (await M.updateSource()) ?? undefined;
+      const fn = path.endsWith('prepare') ? (line: (l: string) => void) => prepareUpdate(String(body.version), { source }, line, roots) : (line: (l: string) => void) => machineUpdate(String(body.version), { ack: !!body.ack, source }, line, roots);
       return send(res, 202, { op: newOp('update', undefined, (emit) => fn((l) => emit({ type: 'line', line: l }))).id });
     }
     if (path === '/api/machine/rollback' && m === 'POST') {
