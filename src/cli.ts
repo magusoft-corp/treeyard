@@ -376,6 +376,37 @@ program
   });
 
 program
+  .command('run')
+  .description('run a named command from treeyard.config.ts; without a name, list them')
+  .argument('<key>')
+  .argument('[name]')
+  .argument('[args...]', 'passed to the command (after -- if they start with -)')
+  .option('--json', 'list commands as JSON')
+  .allowUnknownOption()
+  .action(async (key: string, name: string | undefined, args: string[], o) => {
+    const p = await project();
+    key = normalizeKey(key);
+    try {
+      if (!name) {
+        const list = await p.commandsOf(key);
+        if (o.json) return console.log(JSON.stringify(list, null, 2));
+        if (!list.length) return console.log(c.dim('No commands in treeyard.config.ts; add them under `commands`.'));
+        const w = Math.max(...list.map((x) => x.name.length));
+        for (const x of list) console.log(`${x.available ? ' ' : c.dim('·')} ${x.name.padEnd(w)}  ${x.description ?? c.dim(x.steps.join(' → '))}${x.available ? '' : c.dim(`  (${x.reason})`)}`);
+        return;
+      }
+      await ensureTrusted(p, key);
+      const ac = abortOnSigint();
+      const r = await p.runCommand(key, name, args, (l) => console.log(l), ac.signal);
+      if (r.summary) console.log(`\n${r.ok ? ok : no} ${key}: ${r.summary}`);
+      else if (!r.ok) console.error(`\n${no} ${name} exited with ${r.code}`);
+      process.exit(r.ok ? 0 : r.code || 1);
+    } catch (e) {
+      fail(e);
+    }
+  });
+
+program
   .command('check')
   .description('run lint, typecheck and tests for the root and every repo, as configured')
   .argument('<key>')

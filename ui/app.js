@@ -72,6 +72,7 @@ const S = {
   vsc: { mode: 'workspace', reuse: false },
   views: {},
   pat: {},
+  cmdOut: {},
   sig: '',
 };
 const ws = () => S.st?.workspaces ?? [];
@@ -335,7 +336,8 @@ function renderDetail() {
   const running = isRunning(w);
   const stack = hasStack(w);
   const unfinished = w.state === 'failed' || w.state === 'removing';
-  const tabs = stack ? ['services', 'tests', 'logs', 'caches', 'changes'] : ['services', 'changes'];
+  const hasCommands = (det.env?.run ?? []).length > 0;
+  const tabs = stack ? ['services', 'tests', 'commands', 'logs', 'caches', 'changes'] : ['services', ...(hasCommands ? ['commands'] : []), 'changes'];
   if (!tabs.includes(S.tab)) S.tab = 'services';
   const run = S.runs[w.key];
   const testable = !!S.meta && w.services.some((s) => s.runtime === 'docker');
@@ -488,7 +490,7 @@ async function runOp(promise, key, done, onLine) {
       if (e.type === 'line' && onLine) onLine(e.line);
     });
     delete S.runs[key];
-    done?.(r.done?.ok, r.done?.error);
+    done?.(r.done?.ok, r.done?.error, r.result);
   } catch (e) {
     delete S.runs[key];
     fail(e);
@@ -543,6 +545,34 @@ function pushOut(key, line) {
     delete t.dataset.empty;
     t.scrollTop = 1e9;
   }
+}
+
+function splitArgs(raw) {
+  return [...raw.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
+}
+
+function runCommand(w, name, args) {
+  const k = encodeURIComponent(w.key);
+  S.tab = 'commands';
+  S.cmdOut[w.key] = [`$ ${ty()} run ${w.key} ${name} ${args.join(' ')}`.trim()];
+  renderDetail();
+  const push = (l) => {
+    S.cmdOut[w.key].push(l);
+    const t = $('#cmdTerm');
+    if (t && S.selected === w.key) {
+      t.insertAdjacentHTML('beforeend', '\n' + colorLine(l));
+      t.scrollTop = 1e9;
+    }
+  };
+  runOp(
+    post(`/api/workspaces/${k}/run`, { name, args }),
+    w.key,
+    (ok, e, res) => {
+      const good = ok && res?.ok !== false;
+      toast(good ? `${ICON.ok} ${esc(w.key)}: ${esc(name)} finished` : `${ICON.fail} ${esc(w.key)}: ${esc(name)} ${esc(e ?? (res?.summary || `exited with ${res?.code}`))}`, { error: !good });
+    },
+    push,
+  );
 }
 
 function runTests(w, pattern, check = false) {
@@ -712,6 +742,37 @@ function renderTab(w, det) {
       $('#follow').onchange = show;
       show();
     } else $('#logTerm').innerHTML = '<span class="d">No services run in Docker.</span>';
+  } else if (S.tab === 'commands') {
+    const cmds = det.env?.run ?? [];
+    const run = S.runs[w.key];
+    const lines = S.cmdOut[w.key];
+    b.innerHTML = cmds.length
+      ? `<div class="tablewrap"><table class="table"><thead><tr><th>Command</th><th>Runs</th><th></th></tr></thead><tbody>
+      ${cmds
+        .map(
+          (x, i) => `<tr class="${x.available ? '' : 'offrow'}"><td><span class="mono">${esc(x.name)}</span>${x.description ? `<div class="note">${esc(x.description)}</div>` : ''}${x.available ? '' : `<div class="note">${esc(x.reason)}</div>`}</td>
+        <td class="mono muted" style="font-size:11.5px">${x.steps.map(esc).join('<br>')}</td>
+        <td style="white-space:nowrap"><span class="inline" style="flex-wrap:nowrap"><input class="portin" style="width:140px" data-cargs="${i}" aria-label="Arguments for ${esc(x.name)}" placeholder="arguments" spellcheck="false">
+          <button class="btn sm" type="button" data-crun="${i}" ${x.available && !run ? '' : 'disabled'}>Run</button></span></td></tr>`,
+        )
+        .join('')}</tbody></table></div>
+      <div class="term" id="cmdTerm">${lines?.length ? lines.map(colorLine).join('\n') : '<span class="d">Output appears here.</span>'}</div>
+      ${run ? '<div class="inline"><button class="btn" type="button" id="cmdCancel">Cancel run</button></div>' : ''}
+      <div class="cli">CLI <code>${esc(ty())} run ${esc(w.key)} &lt;name&gt; [arguments]</code> · define them under <span class="mono">commands</span> in treeyard.config.ts</div>`
+      : `<div class="empty" style="height:auto">No commands yet. Add them under <span class="mono">commands</span> in treeyard.config.ts; they show up here, in <span class="mono">${esc(ty())} run</span> and in <span class="mono">ty env --json</span>.</div>`;
+    const t = $('#cmdTerm');
+    if (t) t.scrollTop = 1e9;
+    b.querySelectorAll('[data-cargs]').forEach((x) => (x.onkeydown = (e) => e.key === 'Enter' && b.querySelector(`[data-crun="${x.dataset.cargs}"]`)?.click()));
+    b.querySelectorAll('[data-crun]').forEach(
+      (x) =>
+        (x.onclick = () => {
+          const cmd = cmds[+x.dataset.crun];
+          const raw = b.querySelector(`[data-cargs="${x.dataset.crun}"]`).value;
+          runCommand(w, cmd.name, splitArgs(raw));
+        }),
+    );
+    const cc = $('#cmdCancel');
+    if (cc) cc.onclick = () => act(w, 'cancelrun');
   } else if (S.tab === 'caches') {
     const images = Object.entries(w.images ?? {});
     b.innerHTML = `<div class="callout"><div class="grow"><b>Reuse caches for this stack</b><div class="note">Off is the same as <span class="mono">--no-cache</span>: images are built for this workspace only. Applies on the next start.</div></div>
@@ -1507,6 +1568,7 @@ function palItems(q) {
     if (running) items.push({ g, label: 'Run tests', kbd: 'T', run: () => act(w, 'test') });
     items.push({ g, label: 'Open in VS Code', kbd: 'E', run: () => setTimeout(() => openVsc($('#vscBtn'), w)) });
     if (hasStack(w)) items.push({ g, label: 'Re-seed test data', run: () => act(w, 'seed') });
+    for (const x of S.details[w.key]?.env?.run ?? []) if (x.available) items.push({ g, label: `Run ${x.name}${x.description ? ` · ${x.description}` : ''}`, run: () => runCommand(w, x.name, []) });
     items.push({ g, label: 'Copy environment as JSON', run: () => openEnv(w) });
     items.push({ g, label: 'Add a repo…', run: () => openAddRepo(w) });
     items.push({ g, label: 'Remove workspace…', run: () => openRemove(w.key) });

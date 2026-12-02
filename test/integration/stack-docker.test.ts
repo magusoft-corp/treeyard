@@ -55,6 +55,17 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     expect(checks.ok).toBe(true);
     expect(checks.results.map((r) => `${r.repo} · ${r.name}`)).toEqual(['root · compose config check', 'api · lint', 'api · test', 'web · lint']);
 
+    const cmds = await p.commandsOf('DOCK-1');
+    expect(cmds.map((x) => [x.name, x.available])).toEqual([['test', true], ['seed', true], ['visits', true], ['verify', true]]);
+    const out: string[] = [];
+    expect((await p.runCommand('DOCK-1', 'visits', [], (l) => out.push(l))).ok).toBe(true);
+    expect(out.join('\n')).toMatch(/"greeting":"hello from the seeded test data"/);
+    expect(out.join('\n')).toContain(`http://127.0.0.1:${web}/api/visits`);
+    const verify: string[] = [];
+    expect((await p.runCommand('DOCK-1', 'verify', [], (l) => verify.push(l))).ok).toBe(true);
+    expect(verify.join('\n')).toMatch(/seeded[\s\S]*# pass 3/);
+    expect((await p.env('DOCK-1')).run.find((x) => x.name === 'verify')?.description).toBe('Seed, then run every test');
+
     const logs: string[] = [];
     await p.logs('DOCK-1', 'api', { tail: 20 }, (l) => logs.push(l));
     expect(logs.join('\n')).toContain('api listening on 3000');

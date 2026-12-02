@@ -16,6 +16,39 @@ export interface RunSpec {
   env?: Record<string, string>;
 }
 
+/** A step: an inline command, or the name of another command in `commands`. */
+export type Step = RunSpec | string;
+
+export interface CommandConfig extends RunSpec {
+  /** Shown in `ty run`, the web UI and `ty env --json`. */
+  description?: string;
+}
+
+/** A named command: one command, or steps run in order. Arguments after the name go to the last step. */
+export type CommandDef = CommandConfig | { description?: string; steps: Step[] } | Step[];
+
+export interface SnapshotConfig {
+  /** Compose service that owns the data; it is stopped while the snapshot is taken. */
+  service: string;
+  /** Compose volume holding the data, as named in the compose file. */
+  volume: string;
+  /** Files and folders that change the data (migrations, seeders, mappings), relative to the root worktree. */
+  inputs?: string[];
+  /** Command that produces the data after a fresh start. Default: seed. */
+  after?: string;
+}
+
+export interface DebugConfig {
+  /** Name in VS Code's Run and Debug list. */
+  name: string;
+  /** Port env var the debugger listens on. */
+  port: string;
+  /** VS Code debugger type, e.g. node, python (debugpy), go. */
+  type: string;
+  /** Extra launch.json fields, e.g. { localRoot: '${workspaceFolder:api}', remoteRoot: '/app' }. */
+  extra?: Record<string, unknown>;
+}
+
 export interface RepoConfig {
   /** Path inside the root repo: a submodule, or a nested repo with its own main checkout. */
   path: string;
@@ -24,7 +57,7 @@ export interface RepoConfig {
   /** Compose services this repo turns on when it is part of a workspace. */
   services?: string[];
   /** Checks run by `ty check`, in order, e.g. { lint: {...}, typecheck: {...}, test: {...} }. */
-  checks?: Record<string, RunSpec>;
+  checks?: Record<string, Step>;
 }
 
 export interface ServiceConfig {
@@ -83,15 +116,28 @@ export interface TreeyardConfig {
   };
   images?: Record<string, ImageConfig>;
   files?: FileConfig[];
+  /**
+   * Named commands, run with `ty run <KEY> <name> [args…]`. Three names also drive built-in behaviour:
+   * `test` (`ty test`, pattern argument, last result recorded), `seed` (runs on create and `ty seed`).
+   */
+  commands?: Record<string, CommandDef>;
+  /** @deprecated Use commands.test. */
   test?: RunSpec;
+  /** @deprecated Use commands.seed. */
   seed?: RunSpec[];
   /** Checks for the root repo, run before each repo's checks. */
-  checks?: Record<string, RunSpec>;
+  checks?: Record<string, Step>;
   hooks?: {
-    postCreate?: RunSpec[];
-    postStart?: RunSpec[];
-    preRemove?: RunSpec[];
+    postCreate?: Step[];
+    postStart?: Step[];
+    preRemove?: Step[];
   };
+  /** Volumes snapshotted after seeding and restored into new stacks with the same inputs. */
+  snapshots?: Record<string, SnapshotConfig>;
+  /** Debugger attach configurations written into the workspace's VS Code file. */
+  debug?: DebugConfig[];
+  /** Terminal for "Open terminal here"; {{TY_ROOT}} is the root worktree. Default: the system terminal. */
+  terminal?: { run: Argv };
   limits?: {
     /** GB per stack when services declare no memory. Default 2. */
     memoryPerStack?: number;
@@ -99,6 +145,10 @@ export interface TreeyardConfig {
     maxRunning?: number;
     /** Stop stacks idle this long. Default 120; 0 turns it off. */
     idleStopMinutes?: number;
+    /** Evict unused caches older than this. Default 30. */
+    cacheMaxAgeDays?: number;
+    /** Evict the oldest unused caches above this total. Default 20. */
+    cacheMaxGb?: number;
   };
   /** Reuse shared caches (images). Default true; `--no-cache` turns it off per command. */
   cache?: boolean;
@@ -174,6 +224,15 @@ export function validateConfig(raw: unknown): TreeyardConfig {
     if (r.repo !== undefined && (typeof r.repo !== 'string' || !repos.has(r.repo))) at(`${p}.repo`, `unknown repo "${String(r.repo)}"`);
   };
 
+  const commands: Record<string, CommandDef> = { ...(c.commands ?? {}) };
+  if (c.test && !commands.test) commands.test = c.test;
+  if (c.seed && !commands.seed) commands.seed = c.seed;
+  const checkStep = (p: string, st: unknown) => {
+    if (typeof st === 'string') {
+      if (!commands[st]) at(p, `unknown command "${st}"`);
+    } else checkRun(p, st, services, repos);
+  };
+
   const repos = new Set<string>();
   if (c.repos !== undefined) {
     if (!isObj(c.repos)) at('repos', 'expected an object');
@@ -212,7 +271,7 @@ export function validateConfig(raw: unknown): TreeyardConfig {
   }
   for (const [n, r] of Object.entries(c.repos ?? {})) {
     for (const s of (r as RepoConfig).services ?? []) if (!services.has(s)) at(`repos.${n}.services`, `"${s}" is not in compose.services`);
-    for (const [k, v] of Object.entries((r as RepoConfig).checks ?? {})) checkRun(`repos.${n}.checks.${k}`, v, services, repos);
+    for (const [k, v] of Object.entries((r as RepoConfig).checks ?? {})) checkStep(`repos.${n}.checks.${k}`, v);
   }
   for (const [n, img] of Object.entries(c.images ?? {})) {
     if (!isObj(img) || typeof img.dockerfile !== 'string') at(`images.${n}.dockerfile`, 'expected a path');
@@ -224,8 +283,42 @@ export function validateConfig(raw: unknown): TreeyardConfig {
   }
   if (c.test !== undefined) checkRun('test', c.test, services, repos);
   for (const [i, s] of (c.seed ?? []).entries()) checkRun(`seed[${i}]`, s, services, repos);
-  for (const [k, v] of Object.entries(c.checks ?? {})) checkRun(`checks.${k}`, v, services, repos);
-  for (const h of ['postCreate', 'postStart', 'preRemove'] as const) for (const [i, s] of (c.hooks?.[h] ?? []).entries()) checkRun(`hooks.${h}[${i}]`, s, services, repos);
+  if (c.test !== undefined && c.commands?.test) at('test', 'set either test or commands.test, not both');
+  if (c.seed !== undefined && c.commands?.seed) at('seed', 'set either seed or commands.seed, not both');
+  for (const [name, def] of Object.entries(commands)) {
+    if (!/^[a-z][a-z0-9:_-]{0,40}$/.test(name)) at(`commands.${name}`, 'expected a lowercase name (letters, digits, - _ :)');
+    const steps = commandSteps(def) ?? (isObj(def) && 'run' in def ? [def as unknown as Step] : null);
+    if (!steps) {
+      at(`commands.${name}`, 'expected { run: [...] }, { steps: [...] } or a list of steps');
+      continue;
+    }
+    if (!steps.length) at(`commands.${name}`, 'has no steps');
+    steps.forEach((st, i) => checkStep(`commands.${name}${Array.isArray(def) || 'steps' in (def as object) ? `.steps[${i}]` : ''}`, st));
+  }
+  for (const name of Object.keys(commands)) {
+    const seen: string[] = [];
+    const walk = (n: string): boolean => {
+      if (seen.includes(n)) return true;
+      seen.push(n);
+      const st = commandSteps(commands[n]) ?? [];
+      const cyc = st.some((x) => typeof x === 'string' && commands[x] && walk(x));
+      seen.pop();
+      return cyc;
+    };
+    if (walk(name)) at(`commands.${name}`, 'refers to itself through its steps');
+  }
+  for (const [k, v] of Object.entries(c.checks ?? {})) checkStep(`checks.${k}`, v);
+  for (const h of ['postCreate', 'postStart', 'preRemove'] as const) for (const [i, s] of (c.hooks?.[h] ?? []).entries()) checkStep(`hooks.${h}[${i}]`, s);
+  for (const [n, snap] of Object.entries(c.snapshots ?? {})) {
+    if (!isObj(snap) || typeof snap.service !== 'string' || !services.has(snap.service)) at(`snapshots.${n}.service`, 'expected a service from compose.services');
+    if (!isObj(snap) || typeof snap.volume !== 'string' || !snap.volume) at(`snapshots.${n}.volume`, 'expected a compose volume name');
+    if (isObj(snap) && snap.after !== undefined && !commands[String(snap.after)]) at(`snapshots.${n}.after`, `unknown command "${String(snap.after)}"`);
+  }
+  for (const [i, d] of (c.debug ?? []).entries()) {
+    if (!isObj(d) || typeof d.name !== 'string' || typeof d.type !== 'string') at(`debug[${i}]`, 'expected { name, type, port }');
+    else if (!usedEnv.has(d.port)) at(`debug[${i}].port`, `"${d.port}" is not a port from compose.services.*.ports`);
+  }
+  if (c.terminal !== undefined && !isArgv(c.terminal.run)) at('terminal.run', 'expected a list of strings');
   if (c.agent !== undefined && !isArgv(c.agent.run)) at('agent.run', 'expected a list of strings');
   if (c.workspaces?.keyPattern !== undefined) {
     try {
@@ -235,7 +328,19 @@ export function validateConfig(raw: unknown): TreeyardConfig {
     }
   }
   if (errs.length) throw new ConfigError(errs.join('\n'));
-  return c;
+  return { ...c, commands };
+}
+
+/** The steps of a command definition, or null when it has no recognisable shape. */
+export function commandSteps(def: unknown): Step[] | null {
+  if (Array.isArray(def)) return def as Step[];
+  if (isObj(def) && Array.isArray(def.steps)) return def.steps as Step[];
+  if (isObj(def) && Array.isArray(def.run)) return [def as unknown as RunSpec];
+  return null;
+}
+
+export function commandDescription(def: CommandDef | undefined): string | undefined {
+  return def && !Array.isArray(def) && typeof def.description === 'string' ? def.description : undefined;
 }
 
 export const DEFAULT_KEY_PATTERN = '^(?:[A-Z][A-Z0-9]*-\\d+|[a-z0-9][a-z0-9-]{0,40})$';

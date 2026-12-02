@@ -5,7 +5,8 @@ services:
     init: true
     environment:
       REDIS_URL: redis://cache:6379
-    ports: ["127.0.0.1:${API_PORT}:3000"]
+    command: ["node", "--inspect=0.0.0.0:9229", "server.js"]
+    ports: ["127.0.0.1:${API_PORT}:3000", "127.0.0.1:${API_DEBUG_PORT}:9229"]
     depends_on: [cache]
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]

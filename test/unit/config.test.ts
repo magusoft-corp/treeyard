@@ -8,7 +8,7 @@ describe('config', () => {
     const l = await loadConfig(join(REPO, 'examples/shop/root'));
     expect(l.config.name).toBe('shop');
     expect(Object.keys(l.config.repos!)).toEqual(['api', 'web']);
-    expect(portOffsets(l.config)).toEqual({ API_PORT: 1, WEB_PORT: 30, CACHE_PORT: 79 });
+    expect(portOffsets(l.config)).toEqual({ API_PORT: 1, API_DEBUG_PORT: 29, WEB_PORT: 30, CACHE_PORT: 79 });
   });
 
   it('accepts a minimal config', () => {
@@ -43,6 +43,26 @@ describe('config', () => {
       expect(m).toMatch(/test\.run: expected a non-empty list of strings \(no shell strings\)/);
       expect(m).toMatch(/hooks\.postCreate\[0\]\.service: unknown service "ghost"/);
     }
+  });
+
+  it('normalises the old test and seed keys into commands', () => {
+    const c = validateConfig({ name: 'x', test: { run: ['npm', 'test'] }, seed: [{ run: ['npm', 'run', 'seed'] }] });
+    expect(c.commands).toEqual({ test: { run: ['npm', 'test'] }, seed: [{ run: ['npm', 'run', 'seed'] }] });
+  });
+
+  it('checks commands, steps, references and cycles', () => {
+    const ok = validateConfig({
+      name: 'x',
+      commands: { a: { run: ['a'], description: 'A' }, b: ['a', { run: ['b'] }], c: { steps: ['b'] } },
+      hooks: { postCreate: ['c'] },
+      checks: { lint: 'a' },
+    });
+    expect(Object.keys(ok.commands!)).toEqual(['a', 'b', 'c']);
+    expect(() => validateConfig({ name: 'x', commands: { a: ['b'], b: ['a'] } })).toThrow(/commands\.a: refers to itself/);
+    expect(() => validateConfig({ name: 'x', hooks: { postStart: ['ghost'] } })).toThrow(/hooks\.postStart\[0\]: unknown command "ghost"/);
+    expect(() => validateConfig({ name: 'x', commands: { Bad: { run: ['x'] } } })).toThrow(/commands\.Bad: expected a lowercase name/);
+    expect(() => validateConfig({ name: 'x', commands: { a: { run: 'npm test' } } })).toThrow(/commands\.a\.run: expected a non-empty list/);
+    expect(() => validateConfig({ name: 'x', test: { run: ['a'] }, commands: { test: { run: ['b'] } } })).toThrow(/either test or commands\.test/);
   });
 
   it('accepts ticket keys and slugs by default', () => {

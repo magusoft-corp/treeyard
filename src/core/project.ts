@@ -2,7 +2,7 @@ import { copyFile, mkdir, readFile, rm, writeFile, readdir } from 'node:fs/promi
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { ConfigError, keyPattern, limits, loadConfig, portOffsets, workspacesDir, type LoadedConfig, type RunSpec, type TreeyardConfig } from './config.js';
+import { commandDescription, commandSteps, ConfigError, keyPattern, type Step, limits, loadConfig, portOffsets, workspacesDir, type LoadedConfig, type RunSpec, type TreeyardConfig } from './config.js';
 import { exists } from './fsutil.js';
 import * as G from './git.js';
 import * as C from './compose.js';
@@ -66,6 +66,15 @@ export interface CreatePlan {
   trusted: boolean;
   trustRef?: string;
   memoryNeeded: number;
+}
+
+export interface CommandInfo {
+  name: string;
+  description?: string;
+  steps: string[];
+  available: boolean;
+  reason?: string;
+  command: string;
 }
 
 export type WorkspaceState = 'running' | 'busy' | 'stopped' | 'none' | 'creating' | 'failed' | 'removing';
@@ -421,7 +430,7 @@ export class Project {
       if (p.start && p.services.length) {
         if (Object.keys(c.images ?? {}).length) s.push({ id: 'images', label: 'Build or reuse service images' });
         s.push({ id: 'start', label: `Start ${p.services.join(', ')}` });
-        if (c.seed?.length) s.push({ id: 'seed', label: 'Seed the test data' });
+        if (c.commands?.seed) s.push({ id: 'seed', label: 'Seed the test data' });
         if (c.hooks?.postCreate?.length) s.push({ id: 'postCreate', label: 'Run postCreate hooks' });
       }
     }
@@ -704,7 +713,7 @@ export class Project {
         run: async (ctx, log) => {
           const w = await rec(ctx.key);
           const c = (await self.trustedConfig(w));
-          for (const s of c.seed ?? []) await self.runSpecOk(w, c, s, log);
+          if (c.commands?.seed) await self.runStepOk(w, c, 'seed', log);
         },
       },
       {
@@ -713,7 +722,7 @@ export class Project {
         run: async (ctx, log) => {
           const w = await rec(ctx.key);
           const c = (await self.trustedConfig(w));
-          for (const s of c.hooks?.postCreate ?? []) await self.runSpecOk(w, c, s, log);
+          for (const s of c.hooks?.postCreate ?? []) await self.runStepOk(w, c, s, log);
         },
       },
     ];
@@ -858,7 +867,7 @@ export class Project {
         await C.compose(ref, ['rm', '--stop', '--force', ...extra]);
       }
       await this.touch(w.key);
-      for (const h of c.hooks?.postStart ?? []) await this.runSpecOk(w, c, h, log);
+      for (const h of c.hooks?.postStart ?? []) await this.runStepOk(w, c, h, log);
       return services;
     }
     throw new Error('Could not find free ports for the stack');
@@ -1051,7 +1060,7 @@ export class Project {
           const c = await self.trustedConfig(w).catch(() => null);
           if (!c) return log('skipped preRemove hooks: they aren’t trusted');
           for (const h of c.hooks?.preRemove ?? []) {
-            const r = await self.runSpec(w, c, h, log).catch((e: Error) => ({ code: 1, stdout: '', stderr: e.message }));
+            const r = await self.runStep(w, c, h, log).catch((e: Error) => ({ code: 1, stdout: '', stderr: e.message }));
             if (r.code !== 0) log(`preRemove hook failed (continuing): ${r.stderr.trim().split('\n').pop()}`);
           }
         },
@@ -1149,16 +1158,18 @@ export class Project {
   /** Runs a command spec: in a service with `docker compose exec`, or on the host in the repo's worktree. */
   async runSpec(w: WorkspaceRecord, c: TreeyardConfig, s: RunSpec, log: Logger | ((l: string) => void), extraArgs: string[] = [], signal?: AbortSignal): Promise<RunResult> {
     const env = { ...this.envFor(w, c), ...s.env };
+    // {{VAR}} in arguments is filled from the workspace environment, since no shell expands $VAR.
+    const argv = [...s.run.map((a, i) => renderTemplate(a, env, `argument ${i + 1} of ${s.run[0]}`)), ...extraArgs];
     const onLine = (l: string) => log(l);
     if (s.service) {
       if (!this.serviceActive(w, c, s.service)) return { code: 0, stdout: '', stderr: `skipped: ${s.service} doesn't run in Docker in this workspace` };
       const ref = this.stackRef(w, c);
       const envArgs = Object.entries(s.env ?? {}).flatMap(([k, v]) => ['-e', `${k}=${v}`]);
-      log(`$ docker compose exec ${s.service} ${quote([...s.run, ...extraArgs])}`);
-      if (!signal) return C.compose(ref, ['exec', '-T', ...envArgs, s.service, ...s.run, ...extraArgs], { onLine });
+      log(`$ docker compose exec ${s.service} ${quote(argv)}`);
+      if (!signal) return C.compose(ref, ['exec', '-T', ...envArgs, s.service, ...argv], { onLine });
       // Killing the docker client leaves the process running in the container, so record its pid and signal it on cancel.
       const pidFile = `/tmp/.treeyard-${randomBytes(6).toString('hex')}.pid`;
-      const wrapped = ['sh', '-c', 'echo $$ > "$0"; exec "$@"', pidFile, ...s.run, ...extraArgs];
+      const wrapped = ['sh', '-c', 'echo $$ > "$0"; exec "$@"', pidFile, ...argv];
       const svc = s.service;
       const onAbort = () => {
         void C.compose(ref, ['exec', '-T', svc, 'sh', '-c', 'kill -TERM "$(cat "$0")" 2>/dev/null; rm -f "$0"', pidFile]);
@@ -1173,8 +1184,37 @@ export class Project {
     const repo = s.repo ? w.repos.find((r) => r.name === s.repo) : null;
     if (s.repo && !repo) return { code: 0, stdout: '', stderr: `skipped: ${s.repo} isn't in this workspace` };
     const cwd = repo ? join(w.path, repo.path) : w.path;
-    log(`$ ${quote([...s.run, ...extraArgs])}${repo ? `  (in ${repo.name})` : ''}`);
-    return run([...s.run, ...extraArgs], { cwd, env, onLine, signal });
+    log(`$ ${quote(argv)}${repo ? `  (in ${repo.name})` : ''}`);
+    return run(argv, { cwd, env, onLine, signal });
+  }
+
+  /** Expands a step (inline or a command name) into the commands it runs, in order. */
+  expandStep(c: TreeyardConfig, step: Step, seen: string[] = []): RunSpec[] {
+    if (typeof step !== 'string') return [step];
+    const def = c.commands?.[step];
+    if (!def) throw new Error(`Unknown command "${step}"; commands in treeyard.config.ts: ${Object.keys(c.commands ?? {}).join(', ') || 'none'}`);
+    if (seen.includes(step)) throw new Error(`Command "${step}" refers to itself`);
+    return (commandSteps(def) ?? []).flatMap((x) => this.expandStep(c, x, [...seen, step]));
+  }
+
+  /** Runs a step's commands in order and stops at the first failure; extra arguments go to the last command. */
+  async runStep(w: WorkspaceRecord, c: TreeyardConfig, step: Step, log: Logger | ((l: string) => void), extraArgs: string[] = [], signal?: AbortSignal, defaults: Partial<RunSpec> = {}): Promise<RunResult> {
+    const specs = this.expandStep(c, step).map((x) => (typeof step === 'string' ? x : { ...defaults, ...x }));
+    let last: RunResult = { code: 0, stdout: '', stderr: '' };
+    let out = '';
+    for (const [i, spec] of specs.entries()) {
+      if (signal?.aborted) return { ...last, code: last.code || 130 };
+      last = await this.runSpec(w, c, spec, log, i === specs.length - 1 ? extraArgs : [], signal);
+      if (last.code === 0 && last.stderr.startsWith('skipped:')) log(last.stderr);
+      out += last.stdout;
+      if (last.code !== 0) break;
+    }
+    return { ...last, stdout: out };
+  }
+
+  async runStepOk(w: WorkspaceRecord, c: TreeyardConfig, step: Step, log: Logger | ((l: string) => void)): Promise<void> {
+    const r = await this.runStep(w, c, step, log);
+    if (r.code !== 0) throw new Error(`${typeof step === 'string' ? step : quote(step.run)} exited with ${r.code}: ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' ')}`);
   }
 
   /** Whether a compose service runs in this workspace's stack (app services by repo, optional ones by choice, infrastructure when any app runs). */
@@ -1187,20 +1227,63 @@ export class Project {
     return !isApp && sv.compose.length + sv.host.length > 0;
   }
 
-  async runSpecOk(w: WorkspaceRecord, c: TreeyardConfig, s: RunSpec, log: Logger | ((l: string) => void)): Promise<void> {
-    const r = await this.runSpec(w, c, s, log);
-    if (r.code === 0 && r.stderr.startsWith('skipped:')) log(r.stderr);
-    if (r.code !== 0) throw new Error(`${quote(s.run)} exited with ${r.code}: ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' ')}`);
+  /** Why a command can't run in this workspace, or null when it can. */
+  commandBlocker(w: WorkspaceRecord, c: TreeyardConfig, name: string): string | null {
+    let specs: RunSpec[];
+    try {
+      specs = this.expandStep(c, name);
+    } catch (e) {
+      return (e as Error).message;
+    }
+    for (const s of specs) {
+      if (s.service && !this.serviceActive(w, c, s.service)) return `runs in ${s.service}, which isn't part of this workspace`;
+      if (s.repo && !w.repos.some((r) => r.name === s.repo)) return `runs in ${s.repo}, which isn't part of this workspace`;
+    }
+    return null;
   }
 
-  async test(key: string, pattern: string, onLine: (l: string) => void, signal?: AbortSignal): Promise<{ ok: boolean; code: number; summary: string }> {
+  /** Every named command with what it runs and whether it can run in this workspace. */
+  async commandsOf(key: string): Promise<CommandInfo[]> {
+    const w = await this.record(key);
+    const c = (await this.configOf(w, false)).config;
+    const ty = await this.ty();
+    return Object.entries(c.commands ?? {}).map(([name, def]) => {
+      const blocker = this.commandBlocker(w, c, name);
+      let steps: string[] = [];
+      try {
+        steps = this.expandStep(c, name).map((x) => `${x.service ? `[${x.service}] ` : x.repo ? `[${x.repo}] ` : ''}${quote(x.run)}`);
+      } catch {}
+      return { name, description: commandDescription(def), steps, available: !blocker, reason: blocker ?? undefined, command: `${ty} run ${w.key} ${name}` };
+    });
+  }
+
+  /** Runs a named command from `commands`; `test` also records the result, like `ty test`. */
+  async runCommand(key: string, name: string, args: string[], onLine: (l: string) => void, signal?: AbortSignal): Promise<{ ok: boolean; code: number; summary?: string }> {
+    if (name === 'test') return this.test(key, args.join(' '), onLine, signal, args);
     const w = await this.record(key);
     const c = await this.trustedConfig(w);
-    if (!c.test) throw new Error('No test command in treeyard.config.ts (set `test: { run: [...] }`)');
-    if (c.test.service && !this.serviceActive(w, c, c.test.service)) throw new Error(`Tests run in ${c.test.service}, which isn't part of ${key}; add its repo with ty add-repo`);
+    if (!c.commands?.[name]) throw new Error(`No command "${name}" in treeyard.config.ts; commands: ${Object.keys(c.commands ?? {}).join(', ') || 'none'}`);
+    const blocker = this.commandBlocker(w, c, name);
+    if (blocker) throw new Error(`${name} ${blocker}`);
+    claim(key, name);
+    try {
+      const r = await this.runStep(w, c, name, onLine, args, signal);
+      await this.touch(key);
+      return { ok: r.code === 0 && !signal?.aborted, code: r.code };
+    } finally {
+      busyOps.delete(key);
+    }
+  }
+
+  async test(key: string, pattern: string, onLine: (l: string) => void, signal?: AbortSignal, args?: string[]): Promise<{ ok: boolean; code: number; summary: string }> {
+    const w = await this.record(key);
+    const c = await this.trustedConfig(w);
+    if (!c.commands?.test) throw new Error('No test command in treeyard.config.ts (set `commands: { test: { run: [...] } }`)');
+    const blocker = this.commandBlocker(w, c, 'test');
+    if (blocker) throw new Error(`Tests ${blocker}; add its repo with ty add-repo`);
     claim(key, 'test');
     try {
-      const r = await this.runSpec(w, c, c.test, onLine, pattern ? [pattern] : [], signal);
+      const r = await this.runStep(w, c, 'test', onLine, args ?? (pattern ? [pattern] : []), signal);
       const cancelled = signal?.aborted ?? false;
       const summary = cancelled ? 'cancelled' : summarizeTests(r.stdout + '\n' + r.stderr, r.code === 0);
       if (!cancelled)
@@ -1232,12 +1315,12 @@ export class Project {
           onLine(`root · compose config check  ✕ ${(e as Error).message}`);
         }
       }
-      const groups: Array<[string, Record<string, RunSpec>]> = [[ROOT, c.checks ?? {}], ...w.repos.map((r): [string, Record<string, RunSpec>] => [r.name, Object.fromEntries(Object.entries(c.repos?.[r.name]?.checks ?? {}).map(([k, v]) => [k, { repo: r.name, ...v }]))])];
+      const groups: Array<[string, Record<string, Step>]> = [[ROOT, c.checks ?? {}], ...w.repos.map((r): [string, Record<string, Step>] => [r.name, c.repos?.[r.name]?.checks ?? {}])];
       for (const [repo, checks] of groups) {
-        for (const [name, spec] of Object.entries(checks)) {
+        for (const [name, step] of Object.entries(checks)) {
           if (signal?.aborted) break;
           const t0 = Date.now();
-          const r = await this.runSpec(w, c, spec, (l) => onLine(`  ${l}`), [], signal);
+          const r = await this.runStep(w, c, step, (l) => onLine(`  ${l}`), [], signal, repo === ROOT ? {} : { repo });
           const ok = r.code === 0;
           results.push({ repo, name, ok, ms: Date.now() - t0 });
           onLine(`${repo} · ${name}  ${ok ? '✓' : '✕'}  ${Math.round((Date.now() - t0) / 1000)} s`);
@@ -1253,10 +1336,10 @@ export class Project {
   async seed(key: string, onLine: (l: string) => void): Promise<void> {
     const w = await this.record(key);
     const c = await this.trustedConfig(w);
-    if (!c.seed?.length) throw new Error('No seed commands in treeyard.config.ts');
+    if (!c.commands?.seed) throw new Error('No seed command in treeyard.config.ts (set `commands: { seed: … }`)');
     claim(key, 'seed');
     try {
-      for (const s of c.seed) await this.runSpecOk(w, c, s, onLine);
+      await this.runStepOk(w, c, 'seed', onLine);
     } finally {
       busyOps.delete(key);
     }
@@ -1453,6 +1536,7 @@ export class Project {
       ports,
       urls,
       env: Object.fromEntries(Object.entries(this.envFor(w, c)).filter(([k]) => !k.startsWith('COMPOSE_FILE'))),
+      run: await this.commandsOf(key),
       commands: {
         test: `${ty} test ${w.key} <pattern>`,
         check: `${ty} check ${w.key}`,

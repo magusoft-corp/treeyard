@@ -242,6 +242,7 @@ export async function serve(initial: Project, o: ServeOptions) {
       }
       if (action === 'remove-plan' && m === 'GET') return send(res, 200, await p.removePlan(key));
       if (action === 'env' && m === 'GET') return send(res, 200, await p.env(key));
+      if (action === 'commands' && m === 'GET') return send(res, 200, await p.commandsOf(key));
       if (action === 'journal' && m === 'GET') return send(res, 200, await readJournal(p.config.name, key));
       if (action === 'logs' && m === 'GET') {
         const write = sse(res);
@@ -262,6 +263,10 @@ export async function serve(initial: Project, o: ServeOptions) {
           return send(res, 202, { op: lineOp('seed', key, (line) => p.seed(key, line)).id });
         case 'test':
           return send(res, 202, { op: lineOp('test', key, (line, signal) => p.test(key, String(body.pattern ?? ''), line, signal)).id });
+        case 'run': {
+          const args = Array.isArray(body.args) ? (body.args as unknown[]).map(String) : [];
+          return send(res, 202, { op: lineOp('run', key, (line, signal) => p.runCommand(key, String(body.name), args, line, signal)).id });
+        }
         case 'check':
           return send(res, 202, { op: lineOp('check', key, (line, signal) => p.check(key, line, signal)).id });
         case 'fetch':
