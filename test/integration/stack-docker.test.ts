@@ -103,6 +103,19 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     await expect(p.setRuntime('DOCK-2', 'web', 'host')).rejects.toThrow(/Unknown service|no host command/);
   });
 
+  it('cancels a run inside the container, not just the docker client', async () => {
+    const w = await p.record('DOCK-2');
+    const c = (await p.configOf(w)).config;
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 1500);
+    const t0 = Date.now();
+    const r = await p.runSpec(w, c, { service: 'cache', run: ['sleep', '45'] }, () => {}, [], ac.signal);
+    expect(r.code).not.toBe(0);
+    expect(Date.now() - t0).toBeLessThan(20_000);
+    const ps = execFileSync('docker', ['exec', `ty-${name}-dock-2-cache-1`, 'ps']).toString();
+    expect(ps).not.toContain('sleep 45');
+  });
+
   it('lists a stack whose workspace folder vanished as orphaned, prunes only it, and still removes the workspace', async () => {
     const w = await p.create({ key: 'DOCK-3' , repos: [{ name: 'web' }] });
     rmSync(w.path, { recursive: true, force: true });

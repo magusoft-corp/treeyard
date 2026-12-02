@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Project, normalizeKey, TrustError, type CreateInput, type RepoChoice, type WorkspaceStatus } from './core/project.js';
 import { StepFailed, type Progress } from './core/journal.js';
 import { readJournal } from './core/journal.js';
-import { caches, checkUpdate, doctor, housekeep, orphans, portsOverview, pruneOrphan, removeCache, treeyardVersion, writeSettings } from './core/machine.js';
+import { caches, checkUpdate, doctor, housekeep, memory, orphans, portsOverview, pruneOrphan, removeCache, treeyardVersion, writeSettings } from './core/machine.js';
 import { start as spawnProc, which } from './core/exec.js';
 import { exists } from './core/fsutil.js';
 import type { Runtime } from './core/registry.js';
@@ -36,14 +36,22 @@ async function ask(q: string): Promise<string> {
 
 function progressPrinter(verbose: boolean): Progress {
   let steps: string[] = [];
+  const inPlace = tty && !verbose;
+  let open = false;
+  const line = (text: string, final: boolean) => {
+    if (inPlace) {
+      process.stdout.write(`${open ? '\r\x1b[2K' : ''}${text}${final ? '\n' : ''}`);
+      open = !final;
+    } else process.stdout.write(`${text}\n`);
+  };
   return (e) => {
     if (e.type === 'plan') steps = e.steps.map((s) => s.label);
     else if (e.type === 'step') {
       const n = `${c.dim(`${e.index + 1}/${steps.length}`)}`;
-      if (e.status === 'running') process.stdout.write(`${n} ${steps[e.index]} …\n`);
-      else if (e.status === 'done') process.stdout.write(`${n} ${steps[e.index]} ${ok}\n`);
-      else if (e.status === 'undone') process.stdout.write(`${n} ${steps[e.index]} ${c.dim('rolled back')}\n`);
-      else if (e.status === 'failed') process.stdout.write(`${n} ${steps[e.index]} ${no}\n`);
+      if (e.status === 'running') line(`${n} ${steps[e.index]} …`, false);
+      else if (e.status === 'done') line(`${n} ${steps[e.index]} ${ok}`, true);
+      else if (e.status === 'undone') line(`${n} ${steps[e.index]} ${c.dim('rolled back')}`, true);
+      else if (e.status === 'failed') line(`${n} ${steps[e.index]} ${no}`, true);
     } else if (e.type === 'log' && verbose) process.stdout.write(c.dim(`    ${e.line}\n`));
   };
 }
@@ -234,6 +242,11 @@ program
         console.log(`  ${'stack'.padEnd(12)} ${plan.stack}${plan.block ? ` · ports ${plan.block.lo}–${plan.block.hi} on 127.0.0.1` : ' · internal only'}${plan.memoryNeeded ? c.dim(` · about ${plan.memoryNeeded} GB`) : ''}`);
       else console.log(c.dim('  Root only: no stack starts; add a repo later with ty add-repo.'));
       if (plan.problems.length) fail(`Can’t create yet:\n  ${plan.problems.join('\n  ')}`);
+      if (plan.memoryNeeded && input.start !== false) {
+        const m = await memory();
+        const free = (m.limit - m.used) / 1024 ** 3;
+        if (m.limit && plan.memoryNeeded > free) console.log(c.yellow(`! Needs about ${plan.memoryNeeded.toFixed(1)} GB of Docker memory; ${free.toFixed(1)} GB free. Stop another stack first, or it may not start.`));
+      }
       if (o.dryRun) {
         console.log(c.dim('\nSteps:'));
         plan.steps.forEach((s, i) => console.log(c.dim(`  ${i + 1}. ${s}`)));

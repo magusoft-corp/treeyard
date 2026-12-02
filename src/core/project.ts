@@ -1,6 +1,7 @@
 import { copyFile, mkdir, readFile, rm, writeFile, readdir } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { realpathSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { ConfigError, keyPattern, limits, loadConfig, portOffsets, workspacesDir, type LoadedConfig, type RunSpec, type TreeyardConfig } from './config.js';
 import { exists } from './fsutil.js';
 import * as G from './git.js';
@@ -322,6 +323,10 @@ export class Project {
     );
     const hasStack = svc.compose.length > 0 || svc.host.length > 0;
     const memoryNeeded = svc.compose.reduce((a, s) => a + (c.compose?.services?.[s]?.memory ?? 0), 0) || (hasStack ? limits(c).memoryPerStack : 0);
+    if (hasStack && input.start !== false) {
+      const info = await C.dockerInfo();
+      if (!info.ok) problems.push(`Docker isn’t running (${info.error}). Start Docker Desktop, OrbStack or Colima, or create without starting the stack`);
+    }
     const blk = slot ? block(slot) : null;
     const steps = this.createSteps({ hasStack, start: input.start !== false, block: blk, root, repos, services: svc.compose }).map((s) => s.label);
     return { key, title, folder, stack, slot, block: blk, root, repos, services: svc.compose, hostServices: svc.host, steps, problems, keyError, memoryNeeded };
@@ -1047,7 +1052,20 @@ export class Project {
       const ref = this.stackRef(w, c);
       const envArgs = Object.entries(s.env ?? {}).flatMap(([k, v]) => ['-e', `${k}=${v}`]);
       log(`$ docker compose exec ${s.service} ${quote([...s.run, ...extraArgs])}`);
-      return C.compose(ref, ['exec', '-T', ...envArgs, s.service, ...s.run, ...extraArgs], { onLine, signal });
+      if (!signal) return C.compose(ref, ['exec', '-T', ...envArgs, s.service, ...s.run, ...extraArgs], { onLine });
+      // Killing the docker client leaves the process running in the container, so record its pid and signal it on cancel.
+      const pidFile = `/tmp/.treeyard-${randomBytes(6).toString('hex')}.pid`;
+      const wrapped = ['sh', '-c', 'echo $$ > "$0"; exec "$@"', pidFile, ...s.run, ...extraArgs];
+      const svc = s.service;
+      const onAbort = () => {
+        void C.compose(ref, ['exec', '-T', svc, 'sh', '-c', 'kill -TERM "$(cat "$0")" 2>/dev/null; rm -f "$0"', pidFile]);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      const r = await C.compose(ref, ['exec', '-T', ...envArgs, s.service, ...wrapped], { onLine });
+      signal.removeEventListener('abort', onAbort);
+      if (signal.aborted) return { ...r, code: r.code || 130 };
+      await C.compose(ref, ['exec', '-T', s.service, 'rm', '-f', pidFile]);
+      return r;
     }
     const repo = s.repo ? w.repos.find((r) => r.name === s.repo) : null;
     if (s.repo && !repo) return { code: 0, stdout: '', stderr: `skipped: ${s.repo} isn't in this workspace` };
