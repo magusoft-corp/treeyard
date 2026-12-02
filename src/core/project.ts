@@ -10,7 +10,7 @@ import { assignPorts, block, canBind, nextFreeInBlock, portHolder, slotOfPort, t
 import { dropWorkspace, findWorkspace, patchWorkspace, readRegistry, reserveWorkspace, usedSlots, type RepoRecord, type Runtime, type WorkspaceRecord } from './registry.js';
 import { clearJournal, journalAlive, makeLogger, newJournal, readJournal, rollbackSteps, runSteps, saveJournal, type Journal, type Logger, type Progress, type StepDef } from './journal.js';
 import { renderTemplate } from './templates.js';
-import { isOurs, startHost, stopHost, tailFile } from './host.js';
+import { isOurs, startHost, stopHost, tailFile, waitForPort } from './host.js';
 import { copyVolume, createVolume, removeVolume, sharedSnapshotVolume, SNAP_LABEL, snapshotKey, snapshotVolumes, volumeExists, workspaceSnapshotVolume } from './snapshots.js';
 import { LABEL } from './compose.js';
 import { addProject } from './projects.js';
@@ -918,6 +918,14 @@ export class Project {
       const proc = await startHost(argv, cwd, { ...env, ...extra }, join(paths.logs(c.name, w.key), `${svc}.host.log`));
       log(`started ${svc} on the host: ${quote(argv)} (pid ${proc.pid})`);
       hosts[svc] = proc;
+      await patchWorkspace(this.root, w.key, (x) => {
+        x.hosts = { ...hosts };
+      });
+      const port = Number(env[sc.http ?? Object.keys(sc.ports ?? {})[0] ?? '']);
+      if (port) {
+        await waitForPort(proc, port);
+        log(`${svc} answers on ${port}`);
+      }
     }
     await patchWorkspace(this.root, w.key, (x) => {
       x.hosts = hosts;

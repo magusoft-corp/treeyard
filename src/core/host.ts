@@ -48,6 +48,30 @@ export async function startHost(argv: string[], cwd: string, env: Record<string,
   }
 }
 
+/** Waits until a host process accepts connections on one of its ports; fails early when it exits. */
+export async function waitForPort(p: HostProc, port: number, timeoutMs = 60_000): Promise<void> {
+  const { connect } = await import('node:net');
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    const up = await new Promise<boolean>((resolve) => {
+      const s = connect({ port, host: '127.0.0.1' });
+      s.once('connect', () => {
+        s.destroy();
+        resolve(true);
+      });
+      s.once('error', () => resolve(false));
+    });
+    if (up) return;
+    if (!(await isOurs(p))) {
+      let tail = '';
+      await tailFile(p.log, { tail: 5 }, (l) => (tail += `\n  ${l}`));
+      throw new Error(`${p.argv[0]} exited before listening on ${port}:${tail}`);
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`${p.argv[0]} didn’t listen on ${port} within ${Math.round(timeoutMs / 1000)} s; see ${p.log}`);
+}
+
 /** Stops a process Treeyard started (and its group); never touches a pid that now belongs to another program. */
 export async function stopHost(p: HostProc | undefined, timeoutMs = 10_000): Promise<boolean> {
   if (!p || !(await isOurs(p))) return false;
