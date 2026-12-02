@@ -268,6 +268,7 @@ The main checkout's config is loaded as your own code, like a script in `package
 After seeding, each volume in `snapshots` is copied into a shared snapshot keyed on the service image, its `inputs` (migrations, seeders, index mappings) and the seed command.
 A later stack with the same key gets that data restored into fresh storage and skips seeding; a branch that changes an input gets a fresh seed and its own snapshot.
 Databases are restored per stack, never shared live, and `--no-cache` turns snapshots off for a stack.
+Each stack's Caches tab shows the image and snapshot keys it runs now and the ones its next start would use, so a changed input is visible before it rebuilds.
 `ty seed` resets a stack to its snapshot, and `ty snapshot save` keeps named copies of every volume of one stack, removed with the workspace.
 
 **Services on the host.**

@@ -312,6 +312,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       if (action === 'snapshots' && m === 'GET') return send(res, 200, await p.listSnapshots(key));
       if (action === 'diff' && m === 'GET') return send(res, 200, await p.diff(key, { stat: url.searchParams.get('stat') === '1' }));
       if (action === 'prs' && m === 'GET') return send(res, 200, await p.pullRequests(key));
+      if (action === 'cache-keys' && m === 'GET') return send(res, 200, await p.cacheKeys(key));
       if (action === 'journal' && m === 'GET') return send(res, 200, await readJournal(p.config.name, key));
       if (action === 'logs' && m === 'GET') {
         const write = sse(res);

@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Project } from '../../src/core/project.js';
 import { caches, evictCaches, orphans, pruneOrphan } from '../../src/core/machine.js';
@@ -159,6 +159,18 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     const second = await p.record('SNAP-2');
     expect(second.snapshots?.cache).toEqual({ key: first.snapshots!.cache.key, restored: true });
     expect(await redis('SNAP-2', 'GET', 'greeting')).toBe('hello from the seeded test data');
+
+    const keys = await p.cacheKeys('SNAP-2');
+    expect(keys.map((x) => [x.kind, x.name, x.current === x.next || !!x.next?.endsWith(x.current ?? '')])).toEqual([
+      ['image', 'api', true],
+      ['snapshot', 'cache', true],
+    ]);
+    const seedFile = join((await p.record('SNAP-2')).path, 'services/api/seed.js');
+    const original = readFileSync(seedFile, 'utf8');
+    writeFileSync(seedFile, original + '\n// changed\n');
+    const changed = (await p.cacheKeys('SNAP-2')).find((x) => x.kind === 'snapshot')!;
+    expect(changed.next).not.toBe(changed.current);
+    writeFileSync(seedFile, original);
 
     await redis('SNAP-2', 'SET', 'greeting', 'changed');
     expect(await p.seed('SNAP-2', () => {})).toBe('restored');

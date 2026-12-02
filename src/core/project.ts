@@ -1498,6 +1498,21 @@ export class Project {
     }
   }
 
+  /** The image and snapshot keys this stack runs now and the ones its next start would use, so changed inputs show. */
+  async cacheKeys(key: string): Promise<Array<{ kind: 'image' | 'snapshot'; name: string; current: string | null; next: string | null }>> {
+    const w = await this.record(key);
+    const c = (await this.configOf(w, false)).config;
+    const out: Array<{ kind: 'image' | 'snapshot'; name: string; current: string | null; next: string | null }> = [];
+    const quiet = Object.assign(() => {}, { file: '' }) as Logger;
+    for (const [name, img] of Object.entries(c.images ?? {})) {
+      if (!(await exists(join(w.path, img.dockerfile)))) continue;
+      const hash = await imageHash(w.path, img, quiet).catch(() => null);
+      out.push({ kind: 'image', name, current: w.images[name]?.split(':')[1]?.split('-').pop() ?? null, next: hash });
+    }
+    for (const name of this.activeSnapshots(w, c)) out.push({ kind: 'snapshot', name, current: w.snapshots?.[name]?.key ?? null, next: await this.snapshotKeyOf(w, c, name).catch(() => null) });
+    return out;
+  }
+
   /** Saves every volume of the stack under a name, pausing the stack while it copies. */
   async saveSnapshot(key: string, name: string, onLine: (l: string) => void = () => {}): Promise<void> {
     if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) throw new Error('Use a lowercase snapshot name of letters, digits and dashes');

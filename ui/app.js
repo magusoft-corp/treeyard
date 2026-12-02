@@ -939,12 +939,22 @@ function renderTab(w, det) {
     const images = Object.entries(w.images ?? {});
     b.innerHTML = `<div class="callout"><div class="grow"><b>Reuse caches for this stack</b><div class="note">Off is the same as <span class="mono">--no-cache</span>: images are built for this workspace only. Applies on the next start.</div></div>
         <button class="switch" type="button" role="switch" id="shAll" aria-checked="${w.cache}" aria-label="Reuse caches for this stack"></button></div>
-      <div class="tablewrap"><table class="table wrap"><thead><tr><th>Item</th><th>Comes from</th><th>Active key</th></tr></thead><tbody>
-      ${images.length ? images.map(([n, tag]) => `<tr><td>${esc(n)} image<div class="note">Read-only: containers start from it. Never the main stack’s own image tag</div></td><td class="muted">${w.cache ? 'Built by Treeyard; shared by workspaces with the same hash' : 'This workspace only'}</td><td class="mono muted">${esc(tag.split(':')[1] ?? tag)}</td></tr>`).join('') : '<tr><td colspan="3" class="muted">No images built for this workspace.</td></tr>'}
-      ${Object.entries(w.snapshots ?? {}).map(([n, x]) => `<tr><td>${esc(n)} snapshot<div class="note">${x.restored ? 'Restored from the cached snapshot into fresh storage for this stack' : 'Seeded in this stack; saved for stacks with the same inputs'}</div></td><td class="muted">${w.cache ? 'Snapshot after seeding, keyed on image, inputs and seed command' : 'This workspace only'}</td><td class="mono muted">${esc(x.key)}</td></tr>`).join('')}
-      <tr><td>Package manager cache<div class="note">Your package manager’s own cache; hooks see <span class="mono">TY_NO_CACHE=1</span> when caches are off</div></td><td class="muted">Shared by every project on this machine</td><td class="mono muted">content-addressed</td></tr>
+      <div class="tablewrap"><table class="table wrap"><thead><tr><th>Item</th><th>Comes from</th><th>Active key</th><th>Next start</th></tr></thead><tbody>
+      ${images.length ? images.map(([n, tag]) => `<tr><td>${esc(n)} image<div class="note">Read-only: containers start from it. Never the main stack’s own image tag</div></td><td class="muted">${w.cache ? 'Built by Treeyard; shared by workspaces with the same hash' : 'This workspace only'}</td><td class="mono muted">${esc(tag.split(':')[1] ?? tag)}</td><td class="mono muted" data-next="image:${esc(n)}">…</td></tr>`).join('') : '<tr><td colspan="4" class="muted">No images built for this workspace.</td></tr>'}
+      ${Object.entries(w.snapshots ?? {}).map(([n, x]) => `<tr><td>${esc(n)} snapshot<div class="note">${x.restored ? 'Restored from the cached snapshot into fresh storage for this stack' : 'Seeded in this stack; saved for stacks with the same inputs'}</div></td><td class="muted">${w.cache ? 'Snapshot after seeding, keyed on image, inputs and seed command' : 'This workspace only'}</td><td class="mono muted">${esc(x.key)}</td><td class="mono muted" data-next="snapshot:${esc(n)}">…</td></tr>`).join('')}
+      <tr><td>Package manager cache<div class="note">Your package manager’s own cache; hooks see <span class="mono">TY_NO_CACHE=1</span> when caches are off</div></td><td class="muted">Shared by every project on this machine</td><td class="mono muted">content-addressed</td><td></td></tr>
       </tbody></table></div>
       <div class="cli">CLI <code>${esc(ty())} start ${esc(w.key)} --no-cache</code> · <code>${esc(ty())} cache ls</code></div>`;
+    get(`/api/workspaces/${k}/cache-keys`)
+      .then((keys) => {
+        for (const x of keys) {
+          const el = b.querySelector(`[data-next="${CSS.escape(`${x.kind}:${x.name}`)}"]`);
+          if (!el) continue;
+          el.innerHTML = !x.next ? '—' : x.next.startsWith(x.current ?? '\0') || x.next === x.current ? 'same' : `<span style="color:var(--yellow)">${esc(x.next.slice(0, 16))}</span><div class="note">${x.kind === 'image' ? 'Dockerfile, inputs or base image changed: builds again' : 'image, inputs or seed command changed: seeds again'}</div>`;
+        }
+        b.querySelectorAll('[data-next]').forEach((el) => el.textContent === '…' && (el.textContent = '—'));
+      })
+      .catch(() => {});
     $('#shAll').onclick = async () => {
       try {
         await post(`/api/workspaces/${k}/cache`, { cache: !w.cache });
