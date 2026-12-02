@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Treeyard</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="mtop"><button class="ibtn" type="button" id="navBtn" aria-label="Open navigation" aria-expanded="false">☰</button><b>Treeyard</b><span class="muted" id="mProj"></span><span style="flex:1"></span><button class="ibtn" type="button" id="mNew" aria-label="New workspace">＋</button></div>
+<div class="app" id="app">
+  <aside class="side" aria-label="Navigation">
+    <div class="ws" id="projBtn"><span class="logo" id="projLogo">T</span><span id="projName">Treeyard</span></div>
+    <button class="search" type="button" id="openPal"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>Search or run…<span class="kbd" style="margin-left:auto" id="palKbd">⌘K</span></button>
+    <button class="btn sm" type="button" id="keysBtn" style="align-self:flex-start;margin:-2px 0 6px" aria-keyshortcuts="?">Shortcuts <span class="kbd">?</span></button>
+    <button class="nav" type="button" data-view="worktrees"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4" cy="3.5" r="1.5"/><circle cx="4" cy="12.5" r="1.5"/><circle cx="12" cy="6" r="1.5"/><path d="M4 5v6M12 7.5c0 2.5-3 2-7 3.5"/></svg>Workspaces<span class="count" id="cWt"></span></button>
+    <button class="nav" type="button" data-view="ports" aria-keyshortcuts="P"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M5 7v2M8 7v2M11 7v2"/></svg>Ports<span class="count" id="cPorts"></span></button>
+    <div class="group">Stacks</div>
+    <button class="nav" type="button" data-view="main"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2 14 5 8 8 2 5z"/><path d="m2 8 6 3 6-3M2 11l6 3 6-3"/></svg>Main stack</button>
+    <button class="nav" type="button" data-view="orphans"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M8 5v3.5M8 11h0"/></svg>Orphaned<span class="count" id="cOrph"></span></button>
+    <button class="nav" type="button" data-view="caches"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="8" cy="4" rx="5.5" ry="2"/><path d="M2.5 4v8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V4M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/></svg>Caches<span class="count" id="cCache"></span></button>
+    <button class="nav" type="button" data-view="updates"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 13V3M4 7l4-4 4 4"/><path d="M3 13.5h10"/></svg>Updates<span class="count" id="cUpd"></span></button>
+    <div class="foot">
+      <div style="display:flex;justify-content:space-between"><span>Docker memory</span><span id="memTxt" class="mono"></span></div>
+      <div class="membar"><i id="memBar"></i></div>
+      <span id="memNote"></span>
+      <button type="button" class="btn sm" id="docBtn" style="justify-self:start">Run doctor</button>
+      <div id="svcLine" style="display:flex;align-items:center;gap:6px;border-top:1px solid var(--line);padding:8px 0 0;font-size:12px"></div>
+    </div>
+  </aside>
+
+  <section class="pane-list" id="paneList" aria-label="List"></section>
+  <main class="pane-detail" id="paneDetail" aria-label="Details"></main>
+</div>
+
+<div class="scrim" id="newScrim" hidden>
+  <form class="modal nw" id="newForm" role="dialog" aria-modal="true" aria-label="New workspace" novalidate>
+    <div class="mh"><span class="chip" id="nProj"></span><span>›</span><span>New workspace</span><span style="flex:1"></span><button class="ibtn" type="button" id="nX" aria-label="Close">✕</button></div>
+    <div class="mb">
+      <fieldset id="nFields" class="nwf">
+        <input class="mt" id="nTitle" aria-label="Title" placeholder="Title (optional, defaults to the ticket key)">
+        <div class="nw-key"><label for="nKey">Ticket</label><input id="nKey" class="nw-in mono" autocomplete="off" spellcheck="false" placeholder="ABC-123"><span class="note" id="nKeyMsg"></span></div>
+        <div class="nw-sec">Repos and branches</div>
+        <div class="nw-rows" id="nRepos"></div>
+        <details class="nw-run" id="nRunBox"><summary><span class="muted">Run</span> <span id="nRunSum"></span> <span class="link" style="margin-left:auto">Change</span></summary>
+          <div class="nw-opts" id="nOpts"></div>
+          <div class="note" id="nOptNote"></div>
+        </details>
+      </fieldset>
+      <div class="nw-sum" id="nPreview" aria-live="polite"></div>
+      <div class="nw-cli"><span class="muted">CLI</span><code id="nCli"></code></div>
+      <div class="nw-prog" id="nProg" hidden><div style="display:flex;gap:8px"><b id="nProgTxt"></b><span class="muted" id="nProgEta"></span></div><div class="membar" role="progressbar" id="nProgRole" aria-label="Create progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="nProgBar" style="width:0"></i></div></div>
+      <ol class="steps" id="nSteps" hidden></ol>
+      <div id="nFail" hidden></div>
+    </div>
+    <div class="mf">
+      <span class="sp"></span>
+      <button class="btn" type="button" id="nCancel">Cancel</button>
+      <button class="btn primary" type="submit" id="nCreate">Create workspace</button>
+    </div>
+  </form>
+</div>
+
+<div class="scrim" id="rmScrim" hidden><div class="modal" role="dialog" aria-modal="true" aria-label="Dialog" id="rmBox"></div></div>
+
+<div class="scrim" id="palScrim" hidden>
+  <div class="pal" role="dialog" aria-label="Command menu">
+    <input id="palIn" placeholder="Type a command or workspace…" autocomplete="off" aria-label="Command">
+    <div class="list" id="palList" role="listbox"></div>
+  </div>
+</div>
+
+<div class="menu" id="menu" hidden></div>
+<div class="menu vsc" id="vsc" role="dialog" aria-label="Open in VS Code" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<script src="app.js" type="module"></script>
+</body>
+</html>

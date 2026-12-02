@@ -1,0 +1,1746 @@
+/* Treeyard web UI: talks only to the local ty ui server (same origin, session cookie). */
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const GB = (b) => (b / 1024 ** 3).toFixed(1);
+const MEM = (b) => (b >= 1024 ** 3 ? `${GB(b)} GB` : `${Math.max(1, Math.round(b / 1024 ** 2))} MB`);
+
+async function api(path, body, method) {
+  const r = await fetch(path, body === undefined && !method ? {} : { method: method ?? 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error ?? `${r.status} ${r.statusText}`);
+  return j;
+}
+const get = (p) => api(p);
+const post = (p, b) => api(p, b ?? {});
+
+function stream(opId, onEvent) {
+  const es = new EventSource(`/api/ops/${opId}/events`);
+  return new Promise((resolve) => {
+    let result = null;
+    let done = null;
+    es.onmessage = (m) => {
+      const e = JSON.parse(m.data);
+      onEvent(e);
+      if (e.type === 'done') done = e;
+      if (e.type === 'result') {
+        result = e.data;
+        es.close();
+        resolve({ done, result });
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      resolve({ done: done ?? { ok: false, error: 'Lost the connection to ty ui' }, result });
+    };
+  });
+}
+
+const ICON = {
+  running: '<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="none" stroke="var(--green)" stroke-width="1.5"/><circle cx="7" cy="7" r="3" fill="var(--green)"/></svg>',
+  busy: '<svg class="spin" width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="none" stroke="var(--yellow)" stroke-width="1.5" stroke-dasharray="20 18"/></svg>',
+  stopped: '<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="none" stroke="var(--grey)" stroke-width="1.5"/><rect x="5" y="5" width="4" height="4" rx=".5" fill="var(--grey)"/></svg>',
+  none: '<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="none" stroke="var(--grey)" stroke-width="1.5" stroke-dasharray="2 2.2"/></svg>',
+  orphan: '<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="none" stroke="var(--red)" stroke-width="1.5"/><path d="M7 4v3.5M7 9.8v.1" stroke="var(--red)" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  ok: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="m2.5 6.3 2.3 2.2 4.7-5" fill="none" stroke="var(--green)" stroke-width="1.6"/></svg>',
+  fail: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="m3 3 6 6M9 3 3 9" fill="none" stroke="var(--red)" stroke-width="1.6"/></svg>',
+  more: '<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><circle cx="3" cy="7" r="1.2"/><circle cx="7" cy="7" r="1.2"/><circle cx="11" cy="7" r="1.2"/></svg>',
+  ext: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M5 2H2v8h8V7M7 2h3v3M10 2 5.5 6.5"/></svg>',
+  plus: '<svg width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.6"><path d="M6 1.5v9M1.5 6h9"/></svg>',
+  vsc: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="var(--blue)" stroke-width="1.6" stroke-linejoin="round"><path d="M11.5 1.8 14 3v10l-2.5 1.2L4.5 8z"/><path d="M11.5 1.8v12.4M4.5 8 2 6l1-1 8.5 6.5M2 10l1 1 8.5-6.5"/></svg>',
+};
+for (const k in ICON) ICON[k] = ICON[k].replace('<svg ', '<svg aria-hidden="true" focusable="false" ');
+ICON.failed = ICON.orphan;
+ICON.removing = ICON.orphan;
+ICON.creating = ICON.busy;
+const WARN = ICON.orphan.replaceAll('var(--red)', 'var(--yellow)');
+const LABEL = { running: 'Running', busy: 'Working', stopped: 'Stopped', none: 'No stack', failed: 'Create unfinished', removing: 'Removal unfinished', creating: 'Creating' };
+const REPO_COLORS = ['var(--blue)', 'var(--accent)', 'var(--green)', 'var(--yellow)', 'var(--red)'];
+
+const S = {
+  st: null,
+  meta: null,
+  view: 'worktrees',
+  selected: null,
+  tab: 'services',
+  details: {},
+  out: {},
+  runs: {},
+  justCreated: null,
+  infraOpen: false,
+  optOpen: false,
+  logES: null,
+  vsc: { mode: 'workspace', reuse: false },
+  views: {},
+  pat: {},
+  sig: '',
+};
+const ws = () => S.st?.workspaces ?? [];
+const cur = () => ws().find((w) => w.key === S.selected);
+const ty = () => S.st?.project.ty ?? 'npx ty';
+const repoNames = () => (S.meta?.repos ?? []).map((r) => r.name);
+const repoColor = (name) => (name === 'root' ? 'var(--grey)' : REPO_COLORS[Math.max(0, repoNames().indexOf(name)) % REPO_COLORS.length]);
+const repoChip = (r) => `<span class="chip"><span class="sq" style="background:${repoColor(r)}"></span>${esc(r)}</span>`;
+const isRunning = (w) => w.state === 'running' || w.state === 'busy';
+const hasStack = (w) => !!w.stack;
+const when = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const today = new Date();
+  return d.toDateString() === today.toDateString() ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+};
+const inMinutes = (iso) => {
+  const m = Math.round((Date.parse(iso) - Date.now()) / 60000);
+  if (m <= 0) return 'soon';
+  return m >= 60 ? `in ${Math.floor(m / 60)} h ${m % 60} min` : `in ${m} min`;
+};
+
+function toast(msg, opts = {}) {
+  const t = $('#toast');
+  const text = String(msg).replace(/<[^>]+>/g, '');
+  const err = opts.error ?? /fail|can’t|cannot|error|refused|blocked|isn’t|not /i.test(text);
+  t.innerHTML = `<span>${msg}</span>${err ? '<button class="ibtn" type="button" aria-label="Dismiss">✕</button>' : ''}`;
+  t.hidden = false;
+  t.setAttribute('role', err ? 'alert' : 'status');
+  clearTimeout(toast.t);
+  if (err) t.querySelector('button').onclick = () => (t.hidden = true);
+  else toast.t = setTimeout(() => (t.hidden = true), Math.min(8000, Math.max(2600, text.split(/\s+/).length * 320)));
+}
+const fail = (e) => toast(`${ICON.fail} ${esc(e.message ?? e)}`, { error: true });
+
+async function copy(text, okMsg = 'Copied') {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(okMsg);
+  } catch {
+    toast('Select the text and copy it');
+  }
+}
+
+// ---------- data ----------
+
+async function refresh() {
+  try {
+    S.st = await get('/api/state');
+  } catch (e) {
+    S.st = S.st ?? null;
+    return renderOffline(e);
+  }
+  if (!S.meta && !S.st.project.configError) S.meta = await get('/api/new').catch(() => null);
+  if (S.selected && !ws().some((w) => w.key === S.selected)) S.selected = null;
+  if (!S.selected && !narrow() && ws().length) S.selected = ws()[0].key;
+  render(false);
+  if (S.view === 'worktrees' && S.selected) loadDetail(S.selected);
+}
+
+function detailSig() {
+  const w = cur();
+  return JSON.stringify([S.view, S.tab, w, w && S.details[w.key], w && S.runs[w.key], S.justCreated, S.views[S.view]]);
+}
+
+async function loadDetail(key) {
+  try {
+    S.details[key] = await get(`/api/workspaces/${encodeURIComponent(key)}`);
+    if (S.selected === key && S.view === 'worktrees' && detailSig() !== S.sig) renderDetail();
+  } catch {}
+}
+
+async function loadView(v) {
+  try {
+    if (v === 'ports') S.views.ports = await get('/api/ports');
+    if (v === 'main') S.views.main = await get('/api/main');
+    if (v === 'orphans') S.views.orphans = await get('/api/orphans');
+    if (v === 'caches') S.views.caches = await get('/api/caches');
+    if (v === 'updates') S.views.updates = await get('/api/updates');
+    if (S.view === v) render();
+  } catch (e) {
+    fail(e);
+  }
+}
+
+function renderOffline(e) {
+  $('#paneList').innerHTML = `<div class="bar"><h1>Treeyard</h1></div><div class="callout err" style="margin:12px 16px">${ICON.orphan}<div class="grow"><b>Can’t reach ty ui.</b> ${esc(e.message)}. Start it again with <span class="mono">ty ui</span>.</div></div>`;
+}
+
+// ---------- sidebar ----------
+
+function renderSide() {
+  const st = S.st;
+  document.querySelectorAll('.nav[data-view]').forEach((b) => b.setAttribute('aria-current', b.dataset.view === S.view ? 'page' : 'false'));
+  $('#projName').textContent = st.project.name;
+  $('#projLogo').textContent = st.project.name[0]?.toUpperCase() ?? 'T';
+  $('#mProj').textContent = st.project.name;
+  $('#nProj').textContent = st.project.name;
+  $('#cWt').textContent = ws().length;
+  $('#cOrph').textContent = st.orphans || '';
+  $('#cUpd').textContent = st.update?.newer ? '1 new' : '';
+  $('#cPorts').textContent = ws().filter((w) => w.block).length ? `${ws().filter((w) => w.block).length} blocks` : '';
+  const caches = S.views.caches?.rows;
+  $('#cCache').textContent = caches ? `${GB(caches.reduce((a, c) => a + c.size, 0))} GB` : '';
+  const m = st.memory;
+  const lim = st.limits;
+  if (m.limit) {
+    $('#memTxt').textContent = `${GB(m.used)} / ${GB(m.limit)} GB`;
+    $('#memBar').style.width = Math.min(100, (m.used / m.limit) * 100) + '%';
+    $('#memBar').className = m.used / m.limit > 0.75 ? 'hot' : '';
+    const per = lim?.memoryPerStack ?? 2;
+    const room = Math.max(0, Math.floor((m.limit - m.used) / 1024 ** 3 / per));
+    const running = ws().filter(isRunning).length;
+    $('#memNote').textContent = `Room for about ${room} more stack${room === 1 ? '' : 's'} · ${running} of ${lim?.maxRunning ?? 3} stacks running`;
+  } else {
+    $('#memTxt').textContent = '—';
+    $('#memBar').style.width = '0';
+    $('#memNote').textContent = 'Docker memory unknown';
+  }
+  const line = !st.docker.ok ? ['var(--red)', 'Docker isn’t running'] : st.project.configError ? ['var(--red)', 'treeyard.config has an error'] : ['var(--green)', `Treeyard ${st.version} · project install`];
+  $('#svcLine').innerHTML = `<span style="width:6px;height:6px;border-radius:50%;background:${line[0]};flex:none"></span>${esc(line[1])}`;
+}
+
+// ---------- list pane ----------
+
+function banners() {
+  const st = S.st;
+  const items = [];
+  if (!st.docker.ok) items.push(['err', `<b>Docker isn’t running.</b> Stacks can’t start or report status. Start Docker Desktop, OrbStack or Colima; Treeyard reconnects on its own.`, '']);
+  if (st.project.configError) items.push(['err', `<b>treeyard.config.ts doesn’t load:</b> <span class="mono">${esc(st.project.configError)}</span>. Existing stacks keep running; creating workspaces is off until it’s fixed.`, '<button class="btn" type="button" id="reloadCfg">Reload</button>']);
+  return items;
+}
+
+function renderList() {
+  const p = $('#paneList');
+  p.classList.toggle('has-detail', !!S.selected && S.view === 'worktrees');
+  if (S.view === 'worktrees') {
+    const groups = [['running', 'Running'], ['busy', 'Working'], ['stopped', 'Stopped'], ['none', 'No stack'], ['failed', 'Unfinished'], ['removing', 'Removal unfinished']];
+    const rows = groups
+      .map(([st, lab]) => {
+        const items = ws().filter((w) => w.state === st);
+        if (!items.length) return '';
+        return (
+          `<div class="ghead">${ICON[st]} ${lab} <span class="n">${items.length}</span></div>` +
+          items
+            .map(
+              (w) => `
+          <button class="row row2" type="button" data-key="${esc(w.key)}" aria-current="${w.key === S.selected}" title="${esc(w.title)}"
+            aria-label="${esc(w.key)}: ${esc(w.title)}. ${LABEL[w.state]}${w.lastTest ? '. Last test ' + esc(w.lastTest.summary) : ''}. Repos: ${esc(w.repos.map((r) => r.name).join(', ') || 'root only')}">
+            <span class="si">${ICON[w.state]}</span>
+            <span class="l1"><span class="id">${esc(w.key)}</span>${w.repos.map((r) => `<span class="rb"><span class="dot" style="background:${repoColor(r.name)}"></span>${esc(r.name)}</span>`).join('')}<span style="flex:1"></span>${w.lastTest ? `<span class="lt">${w.lastTest.ok ? ICON.ok : ICON.fail}</span>` : ''}</span>
+            <span class="t">${esc(w.title)}</span>
+          </button>`,
+            )
+            .join('')
+        );
+      })
+      .join('');
+    p.innerHTML = `<div class="bar"><h1>Workspaces</h1><span class="sp"></span>
+      <button class="ibtn" type="button" id="newBtn" title="New workspace (C)" aria-label="New workspace" aria-keyshortcuts="C" ${S.st.project.configError ? 'disabled' : ''}>${ICON.plus}<span class="kbd">C</span></button></div>
+      <div class="scroll">${rows || `<div class="empty" style="height:auto;padding:40px 24px">No workspaces yet.<br><button class="btn primary" type="button" id="emptyNew" style="margin-top:12px">New workspace</button><div class="cli" style="justify-content:center;margin-top:10px">CLI <code>${esc(ty())} add &lt;KEY&gt; &lt;repo&gt;=&lt;branch&gt;</code></div></div>`}</div>`;
+    p.querySelectorAll('.row').forEach((b) => (b.onclick = () => select(b.dataset.key)));
+    $('#newBtn').onclick = openNew;
+    const en = $('#emptyNew');
+    if (en) en.onclick = openNew;
+    const sc = $('.scroll', p);
+    const items = banners();
+    const t = S.st.trust;
+    if (t && !t.trusted) items.push(['warn', `<b>${t.firstTime ? 'Review the project’s hooks and compose files' : 'Hooks or compose files changed'}.</b> They won’t run until you review them.`, '<button class="btn" type="button" id="trustBtn">Review</button>']);
+    if (S.st.merged.length) items.push(['ok', `<b>${esc(S.st.merged.join(', '))}</b>: branches merged or deleted on origin.`, '<button class="btn" type="button" id="mergedRm">Remove…</button>']);
+    for (const k of S.st.failed) items.push(['err', `<b>${esc(k)}</b> didn’t finish. Retry or roll back.`, `<button class="btn" type="button" data-goto="${esc(k)}">Show</button>`]);
+    if (items.length)
+      sc.insertAdjacentHTML(
+        'afterbegin',
+        `<section class="attn" aria-label="Needs attention"><div class="attn-h">Needs attention <span class="muted">${items.length}</span></div>
+      ${items.map(([k, t, a]) => `<div class="attn-i">${k === 'ok' ? ICON.ok : k === 'warn' ? WARN : ICON.orphan}<div>${t}</div>${a}</div>`).join('')}</section>`,
+      );
+    const mr = $('#mergedRm');
+    if (mr) mr.onclick = () => openRemove(S.st.merged[0]);
+    const tb = $('#trustBtn');
+    if (tb) tb.onclick = () => openTrust();
+    const rc = $('#reloadCfg');
+    if (rc) rc.onclick = reloadConfig;
+    sc.querySelectorAll('[data-goto]').forEach((b) => (b.onclick = () => select(b.dataset.goto)));
+    return;
+  }
+  const head = (t) => `<div class="bar"><h1>${t}</h1></div>`;
+  const banner = banners()
+    .map(([k, t]) => `<div class="callout ${k === 'warn' ? 'warn' : 'err'}" style="margin:12px 16px">${ICON.orphan}<div class="grow">${t}</div></div>`)
+    .join('');
+  if (S.view === 'ports') {
+    const v = S.views.ports;
+    p.innerHTML = `${head('Ports')}<div class="scroll" style="padding:16px;display:grid;gap:12px;align-content:start">${banner}
+      <p class="muted" style="margin:0">Each workspace gets a block of 100 ports below 32768, outside Linux’s ephemeral range (32768–60999).</p><details class="more"><summary>How ports are assigned</summary><p class="muted">Blocks are reserved in a locked registry shared by every project on this machine; the real check is the bind when a service starts, and on failure Treeyard takes the next free port in the block.</p></details>
+      <div class="tablewrap"><table class="table"><thead><tr><th>Range</th><th>Owner</th></tr></thead><tbody>
+        ${v?.main.services.length ? `<tr><td class="mono">${esc(v.main.services.flatMap((s) => s.ports).sort((a, b) => a - b).join(', ') || '—')}</td><td>Main stack (fixed ports)</td></tr>` : ''}
+        ${(v?.blocks ?? []).map((b) => `<tr><td class="mono">${b.lo}–${b.hi}</td><td>${b.project === S.st.project.name ? esc(b.owner) : `<span class="muted">${esc(b.project)} · ${esc(b.owner)}</span>`}</td></tr>`).join('')}
+      </tbody></table></div>
+      <p class="muted" style="margin:0">Every published port binds 127.0.0.1, because test databases use known passwords.</p><details class="more"><summary>When a port is taken</summary><p class="muted">When a bind fails, Treeyard takes the next free port in the block, re-renders the generated config and restarts what uses it. <span class="mono">lsof</span> (macOS) and <span class="mono">ss</span> (Linux) show who holds a port; Treeyard never stops it.</p></details></div>`;
+  } else if (S.view === 'main') {
+    p.innerHTML = `${head('Main stack')}<div class="scroll" style="padding:16px">${banner}<p class="muted" style="margin:0">The main checkout runs on its own fixed ports and is still managed with <span class="mono">docker compose</span>. Treeyard only reads it, so it can show its ports and keep workspace ports away from them.</p></div>`;
+  } else if (S.view === 'updates') {
+    const s = S.st.settings;
+    p.innerHTML = `${head('Updates')}<div class="scroll" style="padding:16px;display:grid;gap:14px;align-content:start">${banner}
+      <p class="muted" style="margin:0">Treeyard is a dev dependency of this project, pinned in <span class="mono">package.json</span>, so everyone runs the same version. Updating changes the project files; you commit that like any other change.</p>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Check for updates<div class="note">Sends only the package name to your npm registry; never project names or paths</div></span><button class="switch" type="button" role="switch" id="uCheck" aria-checked="${s.updateCheck}" aria-label="Check for updates"></button></div>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Channel</span><span class="seg" role="group" aria-label="Channel"><button type="button" data-ch="stable" aria-pressed="${s.channel === 'stable'}">Stable</button><button type="button" data-ch="beta" aria-pressed="${s.channel === 'beta'}">Beta</button></span></div>
+      <p class="note" style="margin:0">Settings live in <span class="mono">~/.treeyard/config.json</span>.</p></div>`;
+    p.querySelectorAll('[data-ch]').forEach(
+      (b) =>
+        (b.onclick = async () => {
+          await post('/api/settings', { channel: b.dataset.ch }).catch(fail);
+          toast(b.dataset.ch === 'beta' ? 'Beta channel: you get pre-releases first' : 'Stable channel');
+          await refresh();
+          loadView('updates');
+        }),
+    );
+    $('#uCheck').onclick = async () => {
+      const on = !S.st.settings.updateCheck;
+      await post('/api/settings', { updateCheck: on }).catch(fail);
+      toast(on ? 'Update checks on' : `Update checks off; check by hand with <span class="mono">${esc(ty())} update --check</span>`);
+      refresh();
+    };
+  } else if (S.view === 'caches') {
+    const enabled = S.views.caches?.enabled ?? true;
+    p.innerHTML = `${head('Caches')}<div class="scroll" style="padding:16px;display:grid;gap:12px;align-content:start">${banner}
+      <p class="muted" style="margin:0">New stacks reuse service images built from the same inputs. Database and index snapshots come in a later version.</p><details class="more"><summary>How caches stay correct</summary><p class="muted">Each image is tagged by a hash of its Dockerfile, input files, base image digest and platform, so a branch that changes the lock file gets a fresh build instead of a stale image.</p></details>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Reuse caches for new stacks<div class="note">Set by <span class="mono">cache</span> in treeyard.config.ts</div></span><span class="chip">${enabled ? 'On' : 'Off'}</span></div>
+      <p class="muted" style="margin:0">Turn caches off for one stack in its Caches tab, for this project in <span class="mono">treeyard.config.ts</span>, or for one command with <span class="mono">--no-cache</span>.</p></div>`;
+  } else {
+    const list = S.views.orphans ?? [];
+    p.innerHTML = `${head('Orphaned')}<div class="scroll">${banner}${list.length ? list.map((o) => `<div class="row" style="grid-template-columns:16px minmax(0,1fr)">${ICON.orphan}<span class="t mono">${esc(o.composeProject)}</span></div>`).join('') : '<div class="empty">No orphaned stacks.</div>'}</div>`;
+  }
+}
+
+// ---------- detail ----------
+
+function renderDetail() {
+  S.sig = detailSig();
+  const d = $('#paneDetail');
+  if (S.view === 'ports') return renderPortsDetail();
+  if (S.view === 'main') {
+    const v = S.views.main;
+    d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Main stack</b> <span class="mono">${esc(v?.project ?? '')}</span></div></div><div class="content">${
+      v?.services.length
+        ? `<div class="tablewrap"><table class="table"><thead><tr><th>Service</th><th>Port</th><th>State</th></tr></thead><tbody>${v.services.map((s) => `<tr><td>${esc(s.service)}</td><td class="mono">${esc(s.ports.join(', ') || '—')}</td><td class="muted">${esc(s.state)}</td></tr>`).join('')}</tbody></table></div>`
+        : `<div class="empty" style="height:auto">No main stack is running under the compose project “${esc(v?.project ?? '')}”. Set <span class="mono">compose.mainProject</span> in treeyard.config.ts if it uses another name.</div>`
+    }</div></div>`;
+    return;
+  }
+  if (S.view === 'updates') return renderUpdatesDetail();
+  if (S.view === 'caches') return renderCachesDetail();
+  if (S.view === 'orphans') return renderOrphansDetail();
+  const w = cur();
+  if (!w) {
+    d.innerHTML = `<div class="empty">${ws().length ? 'Select a workspace' : 'Create a workspace to start'}</div>`;
+    return;
+  }
+  const det = S.details[w.key] ?? w;
+  const running = isRunning(w);
+  const stack = hasStack(w);
+  const unfinished = w.state === 'failed' || w.state === 'removing';
+  const tabs = stack ? ['services', 'tests', 'logs', 'caches', 'changes'] : ['services', 'changes'];
+  if (!tabs.includes(S.tab)) S.tab = 'services';
+  const run = S.runs[w.key];
+  const testable = !!S.meta && w.services.some((s) => s.runtime === 'docker');
+  const block = w.block ? `${w.block.lo}–${w.block.hi}` : 'internal only';
+  const memB = S.st.memory.perStack[w.stack] ?? 0;
+  d.innerHTML = `
+    <div class="main">
+      <div class="bar">
+        <button class="ibtn" type="button" id="backBtn" title="Back" aria-label="Back" style="display:none">←</button>
+        <div class="crumbs"><span>Workspaces</span><span>›</span><b>${esc(w.key)}</b></div><span class="sp"></span>
+        ${stack && !unfinished ? (running ? `<button class="btn" type="button" data-act="stop" ${w.state === 'busy' ? 'disabled' : ''}>Stop</button>` : `<button class="btn" type="button" data-act="start">Start</button>`) : ''}
+        ${stack && !unfinished ? (run ? '<button class="btn" type="button" data-act="cancelrun">Cancel run</button>' : `<button class="btn primary" type="button" data-act="test" title="Run tests (T)" aria-keyshortcuts="T" ${running && testable ? '' : 'disabled'}>Run tests</button>`) : ''}
+        <button class="btn" type="button" id="vscBtn" title="Open in VS Code (E)" aria-keyshortcuts="E" ${w.state === 'removing' ? 'disabled' : ''}>${ICON.vsc}VS Code</button>
+        <button class="ibtn" type="button" id="moreBtn" aria-label="More actions" aria-haspopup="menu">${ICON.more}</button>
+      </div>
+      <div class="content">
+        <div><h2 class="title">${esc(w.title)}</h2><div class="sub mono">${esc([w.root, ...w.repos].map((r) => r.branch ?? `${r.name} detached`).join(' · '))}</div></div>
+        ${unfinished ? unfinishedCallout(w, det) : ''}
+        ${S.justCreated?.k === w.key ? `<div class="callout ready">${ICON.ok}<div class="grow"><b>${esc(w.key)} is ready</b> <span class="muted">in ${S.justCreated.secs} s</span>. Where to next?
+          <div class="acts"><button class="btn primary" type="button" id="rdyCode">Open in VS Code</button>${stack && testable ? '<button class="btn" type="button" id="rdyTest">Run tests</button>' : ''}<button class="btn" type="button" id="rdyEnv">Copy environment</button></div></div>
+          <button class="ibtn" type="button" id="rdyX" aria-label="Dismiss">✕</button></div>` : ''}
+        <div class="tabs" role="tablist" aria-label="Workspace sections">${tabs.map((t) => `<button class="tab" role="tab" type="button" id="tab-${t}" data-tab="${t}" aria-controls="tabBody" aria-selected="${t === S.tab}" tabindex="${t === S.tab ? 0 : -1}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}</div>
+        <div id="tabBody" class="sect" role="tabpanel" aria-labelledby="tab-${S.tab}" style="gap:14px"></div>
+      </div>
+    </div>
+    <aside class="props" aria-label="Properties">
+      <div class="pgrp"><h4>Status</h4>
+        <div class="prop"><span class="k">State</span><span class="v">${ICON[w.state]} ${LABEL[w.state]}</span></div>
+        <div class="prop"><span class="k">Last test</span><span class="v">${w.lastTest ? `${w.lastTest.ok ? ICON.ok : ICON.fail} ${esc(w.lastTest.summary)} <span class="muted">${when(w.lastTest.at)}</span>` : '<span class="muted">Not run yet</span>'}</span></div>
+        ${w.idleStopAt ? `<div class="prop"><span class="k">Idle stop</span><span class="v muted" title="Stops after ${S.st.limits?.idleStopMinutes ?? 120} min without activity">${inMinutes(w.idleStopAt)}</span></div>` : ''}
+      </div>
+      ${stack ? `<div class="pgrp"><h4>Stack</h4>
+        <div class="prop"><span class="k">Name</span><span class="v mono">${esc(w.stack)}</span></div>
+        <div class="prop"><span class="k">Ports</span><span class="v mono">${block}</span></div>
+        <div class="prop"><span class="k">Memory</span><span class="v">${running && memB ? MEM(memB) : '—'}</span></div>
+        <div class="prop"><span class="k">Caches</span><span class="v"><button class="link" type="button" id="shLink">${w.cache ? 'Images reused' : 'Built for this workspace'}</button></span></div>
+      </div>` : ''}
+      <div class="pgrp"><h4>Branches<button class="btn sm" type="button" id="fetchBtn" style="margin-left:auto">Fetch</button></h4>
+        ${[det.root, ...det.repos]
+          .map(
+            (r) => `<div class="prop" style="align-items:start"><span class="k">${repoChip(r.name)}</span><span class="v muted" style="display:grid;gap:2px"><span class="mono" style="font-size:11.5px">${esc(r.branch ?? 'detached')}</span>
+          ${r.baseRef ? `<span title="ahead and behind its base">${r.ahead ?? 0}↑ ${r.behind ?? 0}↓ ${esc(r.baseRef.replace(/^origin\//, ''))}${r.behind ? ' <span class="chip" style="color:var(--yellow)">base moved</span>' : ''}${r.changes?.length ? ` <span style="color:var(--yellow);white-space:nowrap">· ${r.changes.length} changed</span>` : ''}</span>` : ''}</span></div>`,
+          )
+          .join('')}
+      </div>
+      <div class="pgrp"><h4>Links</h4>
+        ${w.services.filter((s) => s.runtime !== 'off').flatMap((s) => s.ports.filter((p) => p.http && p.port).map((p) => `<a class="link" style="text-align:left" href="http://localhost:${p.port}" target="_blank" rel="noopener">${esc(s.name)} · localhost:${p.port} ${ICON.ext}</a>`)).join('') || '<span class="muted">No exposed web ports</span>'}
+        ${det.tracker ? `<a class="link" style="text-align:left" href="${esc(det.tracker)}" target="_blank" rel="noopener">${esc(w.key)} in the tracker ${ICON.ext}</a>` : ''}
+        <span class="note" style="margin-top:6px">Created ${when(w.createdAt)}</span>
+      </div>
+    </aside>`;
+  d.querySelectorAll('.tab').forEach(
+    (b) =>
+      (b.onclick = () => {
+        S.tab = b.dataset.tab;
+        renderDetail();
+      }),
+  );
+  $('.tabs')?.addEventListener('keydown', (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const i = tabs.indexOf(S.tab);
+    const n = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+    S.tab = tabs[n];
+    renderDetail();
+    $('#tab-' + S.tab).focus();
+  });
+  d.querySelectorAll('[data-act]').forEach((b) => (b.onclick = () => act(w, b.dataset.act)));
+  $('#moreBtn').onclick = (e) => openMenu(e.currentTarget, w);
+  $('#vscBtn').onclick = (e) => openVsc(e.currentTarget, w);
+  if ($('#rdyX')) {
+    $('#rdyX').onclick = () => {
+      S.justCreated = null;
+      renderDetail();
+    };
+    $('#rdyCode').onclick = (e) => openVsc(e.currentTarget, w);
+    $('#rdyEnv').onclick = () => openEnv(w);
+    const rt = $('#rdyTest');
+    if (rt)
+      rt.onclick = () => {
+        S.justCreated = null;
+        act(w, 'test');
+      };
+  }
+  $('#fetchBtn').onclick = async () => {
+    $('#fetchBtn').disabled = true;
+    try {
+      const r = await post(`/api/workspaces/${encodeURIComponent(w.key)}/fetch`);
+      const behind = r.repos.filter((x) => x.behind);
+      toast(`Fetched origin for ${r.repos.map((x) => x.repo).join(', ')}. ${behind.map((x) => `${esc(x.repo)} is ${x.behind} behind ${esc(x.base)}; rebase when ready`).join('. ') || 'Everything is up to date with its base.'}`);
+      loadDetail(w.key);
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const sl = $('#shLink');
+  if (sl)
+    sl.onclick = () => {
+      S.tab = 'caches';
+      renderDetail();
+    };
+  bindUnfinished(w);
+  if (narrow()) {
+    const bb = $('#backBtn');
+    bb.style.display = '';
+    bb.onclick = () => {
+      S.selected = null;
+      render();
+    };
+  }
+  renderTab(w, det);
+}
+
+function unfinishedCallout(w, det) {
+  const j = det.journal;
+  if (w.state === 'removing')
+    return `<div class="callout err">${ICON.fail}<div class="grow"><b>Removal stopped${j?.failedStep ? ` at “${esc(j.failedStep)}”` : ''}.</b> ${j?.error ? `<span class="mono">${esc(j.error)}</span>` : ''}
+      <div class="note">The finished steps are saved; <span class="mono">${esc(ty())} rm ${esc(w.key)} --resume</span> continues here.</div>
+      <div class="acts"><button class="btn" type="button" id="uResumeRm">Continue removal</button></div></div></div>`;
+  return `<div class="callout err">${ICON.fail}<div class="grow"><b>${j?.failedStep ? `${esc(j.failedStep)} failed.` : 'Creating this workspace didn’t finish.'}</b> ${j?.error ? `<span class="mono">${esc(j.error)}</span>` : ''}
+    <div class="note">The finished steps are kept until you choose · <span class="mono">${esc(ty())} add ${esc(w.key)} --resume</span> or <span class="mono">--rollback</span></div>
+    <div class="acts"><button class="btn" type="button" id="uRetry">Retry from that step</button><button class="btn danger" type="button" id="uRollback">Roll back</button></div></div></div>`;
+}
+
+function bindUnfinished(w) {
+  const k = encodeURIComponent(w.key);
+  const r = $('#uRetry');
+  if (r)
+    r.onclick = () =>
+      runOp(post(`/api/workspaces/${k}/resume`), `${w.key}`, (ok) => {
+        toast(ok ? `${ICON.ok} ${esc(w.key)} is ready` : `${ICON.fail} ${esc(w.key)}: still failing; see the message above`);
+      });
+  const rb = $('#uRollback');
+  if (rb)
+    rb.onclick = () =>
+      confirmBox('Roll back', `<p style="margin:0">Removes what creating <b>${esc(w.key)}</b> made so far: its stack and volumes, worktrees, new branches without commits, and the port block.</p>`, 'Roll back', () =>
+        runOp(post(`/api/workspaces/${k}/rollback`), w.key, (ok, e) => toast(ok ? `Rolled back ${esc(w.key)}; nothing is left behind` : `${ICON.fail} Roll back failed: ${esc(e)}`)),
+      );
+  const rr = $('#uResumeRm');
+  if (rr) rr.onclick = () => openRemove(w.key, true);
+}
+
+async function runOp(promise, key, done, onLine) {
+  try {
+    const { op } = await promise;
+    S.runs[key] = op;
+    render();
+    const r = await stream(op, (e) => {
+      if (e.type === 'line' && onLine) onLine(e.line);
+    });
+    delete S.runs[key];
+    done?.(r.done?.ok, r.done?.error);
+  } catch (e) {
+    delete S.runs[key];
+    fail(e);
+  }
+  await refresh();
+}
+
+async function act(w, a) {
+  const k = encodeURIComponent(w.key);
+  if (a === 'cancelrun') {
+    const op = S.runs[w.key];
+    if (op) await post(`/api/ops/${op}/cancel`).catch(fail);
+    return;
+  }
+  if (a === 'stop') return runOp(post(`/api/workspaces/${k}/stop`), w.key, (ok, e) => toast(ok ? `Stopped ${esc(w.stack)}. Data and the port block are kept.` : `${ICON.fail} ${esc(e)}`));
+  if (a === 'start') {
+    toast(`${ICON.busy} Starting ${esc(w.stack)}…`);
+    return runOp(post(`/api/workspaces/${k}/start`), w.key, (ok, e) => toast(ok ? `${ICON.ok} ${esc(w.stack)} is up; all services answer` : `${ICON.fail} ${esc(e)}`), (l) => pushOut(w.key, l));
+  }
+  if (a === 'test') {
+    S.tab = 'tests';
+    renderDetail();
+    return runTests(w, (S.pat[w.key] ?? w.lastTest?.pattern ?? '').trim());
+  }
+  if (a === 'seed') {
+    toast(`${ICON.busy} Re-seeding ${esc(w.key)}…`);
+    return runOp(post(`/api/workspaces/${k}/seed`), w.key, (ok, e) => toast(ok ? `${ICON.ok} Re-seeded ${esc(w.key)}` : `${ICON.fail} Seeding failed: ${esc(e)}`), (l) => pushOut(w.key, l));
+  }
+}
+
+function colorLine(l) {
+  const e = esc(l);
+  if (/✕|\bnot ok\b|FAIL|failed|Error/i.test(l) && !/# fail 0/.test(l)) return `<span class="r">${e}</span>`;
+  if (/✓|\bok \d|PASS|passed|# pass/.test(l)) return `<span class="g">${e}</span>`;
+  if (/^\$ |^#/.test(l)) return `<span class="d">${e}</span>`;
+  return e;
+}
+function pushOut(key, line) {
+  (S.out[key] ??= []).push(line);
+  if (S.out[key].length > 4000) S.out[key].splice(0, S.out[key].length - 4000);
+  const t = $('#term');
+  if (t && S.selected === key && S.tab === 'tests') {
+    t.insertAdjacentHTML('beforeend', (t.dataset.empty ? '' : '\n') + colorLine(line));
+    delete t.dataset.empty;
+    t.scrollTop = 1e9;
+  }
+}
+
+function runTests(w, pattern, check = false) {
+  const k = encodeURIComponent(w.key);
+  S.out[w.key] = [check ? `$ ${ty()} check ${w.key}` : `$ ${ty()} test ${w.key} ${pattern}`.trim()];
+  renderDetail();
+  runOp(
+    post(`/api/workspaces/${k}/${check ? 'check' : 'test'}`, check ? {} : { pattern }),
+    w.key,
+    async (ok, e) => {
+      const st = await get(`/api/workspaces/${k}`).catch(() => null);
+      if (e && !/exited|failed/.test(e)) pushOut(w.key, `✕ ${e}`);
+      if (check) toast(ok ? `${ICON.ok} ${esc(w.key)}: all checks passed` : `${ICON.fail} ${esc(w.key)}: checks failed`);
+      else if (st?.lastTest) toast(`${st.lastTest.ok ? ICON.ok : ICON.fail} ${esc(w.key)}: ${esc(st.lastTest.summary)}`);
+      else toast('Test run cancelled');
+    },
+    (l) => pushOut(w.key, l),
+  );
+}
+
+function renderTab(w, det) {
+  const b = $('#tabBody');
+  const running = isRunning(w);
+  const k = encodeURIComponent(w.key);
+  if (S.logES && S.tab !== 'logs') {
+    S.logES.close();
+    S.logES = null;
+  }
+  if (S.tab === 'services') {
+    if (!w.services.length) {
+      b.innerHTML = `<div class="empty" style="height:auto">Root only: no services. Add a repo from the ⋯ menu.</div>`;
+      return;
+    }
+    const hostSvc = w.services.filter((s) => s.runtime === 'host');
+    const metaSvc = Object.fromEntries((S.meta?.services ?? []).map((s) => [s.name, s]));
+    const row = (s) => {
+      const off = s.runtime === 'off';
+      const canHost = !!metaSvc[s.name]?.host;
+      const canOff = s.role !== 'infra';
+      const seg =
+        s.role === 'infra'
+          ? `<span class="muted">Docker</span>`
+          : `<span class="seg" role="group" aria-label="${esc(s.name)} runtime">
+          <button type="button" data-rt="${esc(s.name)}:docker" aria-pressed="${s.runtime === 'docker'}">Docker</button>
+          ${canHost ? `<button type="button" data-rt="${esc(s.name)}:host" aria-pressed="${s.runtime === 'host'}">Host</button>` : ''}
+          ${canOff ? `<button type="button" data-rt="${esc(s.name)}:off" aria-pressed="${off}">Off</button>` : ''}</span>`;
+      const ports = s.ports.filter((p) => p.port);
+      const http = ports.find((p) => p.http);
+      return `<tr class="${off ? 'offrow' : ''}">
+        <td>${esc(s.name)}${s.optional ? `<div class="note">${esc(s.optional)} · opt-in</div>` : ''}${s.state && s.state !== 'running' && !off ? `<div class="note">${esc(s.state)}</div>` : ''}</td>
+        <td data-label="Runs">${seg}</td>
+        <td data-label="Host port">${off ? '<span class="muted">—</span>' : ports.length ? ports.map((p) => `<span class="mono">127.0.0.1:${p.port}</span>`).join('<br>') : `<span class="muted" style="white-space:nowrap">${w.block ? 'internal' : 'internal only'}</span>`}</td>
+        <td>${http && !off && running && s.runtime === 'docker' && s.state === 'running' ? `<a class="link" href="http://localhost:${http.port}" target="_blank" rel="noopener">Open ${ICON.ext}</a>` : ''}</td></tr>`;
+    };
+    const G = [
+      ['App', w.services.filter((s) => s.role === 'app')],
+      ['Infrastructure', w.services.filter((s) => s.role === 'infra')],
+      ['Optional', w.services.filter((s) => s.role === 'optional')],
+    ];
+    b.innerHTML = `
+      ${hostSvc.map((s) => `<div class="callout">${ICON.none}<div class="grow"><b>${esc(s.name)}</b> runs on your machine. Start it in a terminal:<div class="vsc" style="padding:0;width:auto;margin-top:6px"><div class="cmd"><code>${esc(s.hostCommand ?? '')}</code><button class="btn" type="button" data-copy="${esc(s.hostCommand ?? '')}">Copy</button></div></div></div></div>`).join('')}
+      <div class="tablewrap"><table class="table"><thead><tr><th>Service</th><th>Runs</th><th>Host port</th><th></th></tr></thead><tbody>
+      ${G.map(([g, list]) => {
+        if (!list.length) return '';
+        const infra = g === 'Infrastructure';
+        const optional = g === 'Optional';
+        const open = (!infra && !optional) || (infra ? S.infraOpen : optional ? S.optOpen || list.some((x) => x.runtime !== 'off') : true);
+        const note = infra ? ` · <span style="font-weight:400">${list.length} service${list.length > 1 ? 's' : ''} in Docker</span> <button class="link" type="button" id="infraTgl" aria-expanded="${open}" style="font-size:11.5px">${open ? 'Hide' : 'Show'}</button>` : optional ? ` · <span style="font-weight:400">${list.filter((x) => x.runtime !== 'off').length} of ${list.length} on</span> <button class="link" type="button" id="optTgl" aria-expanded="${open}" style="font-size:11.5px">${open ? 'Hide' : 'Show'}</button>` : '';
+        return `<tr class="grp"><td colspan="4">${g}${note}</td></tr>` + (open ? list.map(row).join('') : '');
+      }).join('')}</tbody></table></div>
+      <div class="cli">CLI <code>${esc(ty())} set ${esc(w.key)} &lt;service&gt; --run docker|host|off</code></div>`;
+    b.querySelectorAll('[data-copy]').forEach((x) => (x.onclick = () => copy(x.dataset.copy, 'Command copied')));
+    b.querySelectorAll('[data-rt]').forEach(
+      (x) =>
+        (x.onclick = async () => {
+          const [svc, rt] = x.dataset.rt.split(':');
+          try {
+            await post(`/api/workspaces/${k}/set`, { service: svc, runtime: rt });
+            const how = rt === 'off' ? 'off' : rt === 'host' ? 'runs on your machine' : 'runs in Docker';
+            if (running) {
+              toast(`${ICON.busy} ${esc(w.key)}: ${esc(svc)} now ${how}; applying…`);
+              runOp(post(`/api/workspaces/${k}/start`), w.key, (ok, e) => toast(ok ? `${ICON.ok} ${esc(w.key)}: ${esc(svc)} now ${how}` : `${ICON.fail} ${esc(e)}`));
+            } else {
+              toast(`${esc(w.key)}: ${esc(svc)} now ${how}; applies on the next start`);
+              refresh();
+            }
+          } catch (e) {
+            fail(e);
+          }
+        }),
+    );
+    const it = $('#infraTgl');
+    if (it)
+      it.onclick = () => {
+        S.infraOpen = !S.infraOpen;
+        renderTab(w, det);
+        $('#infraTgl')?.focus();
+      };
+    const ot = $('#optTgl');
+    if (ot)
+      ot.onclick = () => {
+        S.optOpen = !S.optOpen;
+        renderTab(w, det);
+        $('#optTgl')?.focus();
+      };
+  } else if (S.tab === 'tests') {
+    const pat = S.pat[w.key] ?? w.lastTest?.pattern ?? '';
+    const run = S.runs[w.key];
+    const lines = S.out[w.key];
+    b.innerHTML = `<div class="inline"><input class="text" id="pattern" value="${esc(pat)}" aria-label="Test pattern" placeholder="pattern (empty runs every test)" spellcheck="false">
+        ${run ? '<button class="btn" type="button" id="cancelRun">Cancel run</button>' : `<button class="btn primary" type="button" id="runBtn" ${running ? '' : 'disabled'}>${pat ? 'Run tests' : 'Run all tests'}</button>`}
+        <button class="btn" type="button" id="checkBtn" ${running && !run ? '' : 'disabled'} title="Lint, typecheck and tests for every repo">Run all checks</button>
+        <button class="btn" type="button" id="seedBtn" ${running && !run ? '' : 'disabled'}>Re-seed</button></div>
+      ${running ? '<span class="note">An empty pattern runs every test.</span>' : '<span class="muted">Start the stack to run tests.</span>'}
+      <div class="term" id="term" ${lines?.length ? '' : 'data-empty="1"'}>${lines?.length ? lines.map(colorLine).join('\n') : '<span class="d">No output yet. Run tests to see results here; leave the pattern empty to run every test.</span>'}</div>
+      <div class="cli">CLI <code id="tCli">${esc(ty())} test ${esc(w.key)} ${esc(pat)}</code> · <code>${esc(ty())} check ${esc(w.key)}</code></div>`;
+    $('#term').scrollTop = 1e9;
+    $('#pattern').oninput = (e) => {
+      S.pat[w.key] = e.target.value;
+      $('#tCli').textContent = `${ty()} test ${w.key} ${e.target.value}`;
+      const rb = $('#runBtn');
+      if (rb) rb.textContent = e.target.value ? 'Run tests' : 'Run all tests';
+    };
+    $('#pattern').onkeydown = (e) => {
+      if (e.key === 'Enter' && $('#runBtn') && !$('#runBtn').disabled) runTests(w, $('#pattern').value.trim());
+    };
+    const rb = $('#runBtn');
+    if (rb) rb.onclick = () => runTests(w, $('#pattern').value.trim());
+    const cr = $('#cancelRun');
+    if (cr) cr.onclick = () => act(w, 'cancelrun');
+    $('#checkBtn').onclick = () => runTests(w, '', true);
+    $('#seedBtn').onclick = () => act(w, 'seed');
+  } else if (S.tab === 'logs') {
+    const svcs = w.services.filter((s) => s.runtime === 'docker');
+    const sel = S.logSvc && svcs.some((s) => s.name === S.logSvc) ? S.logSvc : svcs[0]?.name;
+    b.innerHTML = `<div class="inline"><label class="pick">Service <select id="logSel">${svcs.map((s) => `<option ${s.name === sel ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
+      <label class="pick"><input type="checkbox" ${S.logFollow === false ? '' : 'checked'} id="follow"> Follow</label></div>
+      <div class="term" id="logTerm"></div><div class="cli">CLI <code id="lCli"></code></div>`;
+    const show = () => {
+      const n = $('#logSel').value;
+      S.logSvc = n;
+      S.logFollow = $('#follow').checked;
+      $('#lCli').textContent = `${ty()} logs ${w.key} ${n}${S.logFollow ? ' -f' : ''}`;
+      if (S.logES) S.logES.close();
+      const term = $('#logTerm');
+      term.innerHTML = '';
+      const es = new EventSource(`/api/workspaces/${k}/logs?service=${encodeURIComponent(n)}&follow=${S.logFollow ? 1 : 0}`);
+      S.logES = es;
+      let any = false;
+      es.onmessage = (m) => {
+        const e = JSON.parse(m.data);
+        if (e.end || e.error) {
+          es.close();
+          if (!any) term.innerHTML = `<span class="d">${esc(e.error ?? 'No output yet.')}</span>`;
+          return;
+        }
+        any = true;
+        const line = e.line.replace(/^(\S+\s+\|\s+)(\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)\S*)\s?/, '$3 ');
+        const stick = term.scrollTop + term.clientHeight >= term.scrollHeight - 8;
+        term.insertAdjacentHTML('beforeend', (term.childNodes.length ? '\n' : '') + `<span class="d">${esc(line.slice(0, 8))}</span>${esc(line.slice(8))}`);
+        if (stick) term.scrollTop = 1e9;
+      };
+      es.onerror = () => es.close();
+    };
+    if (svcs.length) {
+      $('#logSel').onchange = show;
+      $('#follow').onchange = show;
+      show();
+    } else $('#logTerm').innerHTML = '<span class="d">No services run in Docker.</span>';
+  } else if (S.tab === 'caches') {
+    const images = Object.entries(w.images ?? {});
+    b.innerHTML = `<div class="callout"><div class="grow"><b>Reuse caches for this stack</b><div class="note">Off is the same as <span class="mono">--no-cache</span>: images are built for this workspace only. Applies on the next start.</div></div>
+        <button class="switch" type="button" role="switch" id="shAll" aria-checked="${w.cache}" aria-label="Reuse caches for this stack"></button></div>
+      <div class="tablewrap"><table class="table wrap"><thead><tr><th>Item</th><th>Comes from</th><th>Active key</th></tr></thead><tbody>
+      ${images.length ? images.map(([n, tag]) => `<tr><td>${esc(n)} image<div class="note">Read-only: containers start from it. Never the main stack’s own image tag</div></td><td class="muted">${w.cache ? 'Built by Treeyard; shared by workspaces with the same hash' : 'This workspace only'}</td><td class="mono muted">${esc(tag.split(':')[1] ?? tag)}</td></tr>`).join('') : '<tr><td colspan="3" class="muted">No images built for this workspace.</td></tr>'}
+      <tr><td>Package manager cache<div class="note">Your package manager’s own cache; hooks see <span class="mono">TY_NO_CACHE=1</span> when caches are off</div></td><td class="muted">Shared by every project on this machine</td><td class="mono muted">content-addressed</td></tr>
+      </tbody></table></div>
+      <div class="cli">CLI <code>${esc(ty())} start ${esc(w.key)} --no-cache</code> · <code>${esc(ty())} cache ls</code></div>`;
+    $('#shAll').onclick = async () => {
+      try {
+        await post(`/api/workspaces/${k}/cache`, { cache: !w.cache });
+        toast(!w.cache ? `${esc(w.key)} reuses caches from the next start` : `${esc(w.key)} builds everything from the next start`);
+        refresh();
+      } catch (e) {
+        fail(e);
+      }
+    };
+  } else {
+    const files = (ch) => (ch?.length ? `<div class="files">${ch.map((c) => `<div><span class="m">${esc(c.code)}</span>${esc(c.file)}</div>`).join('')}</div>` : '<span class="muted">Clean</span>');
+    b.innerHTML =
+      `<div class="sect"><h3>root <span class="muted">· ${esc(det.root.branch ?? 'detached')}</span> <span class="note">submodule pointers ignored</span></h3>${files(det.root.changes)}</div>` +
+      det.repos.map((r) => `<div class="sect"><h3>${esc(r.name)} <span class="muted">· ${esc(r.branch ?? 'detached')}</span>${r.unpushed ? ` <span class="chip">${r.unpushed} unpushed</span>` : ''}</h3>${files(r.changes)}</div>`).join('') +
+      `<div class="cli">Commits, pushes and pull requests stay with you; Treeyard never writes to git beyond worktrees.</div>`;
+  }
+}
+
+// ---------- ports, caches, orphans, updates ----------
+
+function renderPortsDetail() {
+  const v = S.views.ports;
+  const d = $('#paneDetail');
+  if (!v) {
+    d.innerHTML = '<div class="empty">Scanning ports…</div>';
+    return;
+  }
+  const conflicts = v.rows.filter((r) => r.state === 'conflict');
+  const CHIP = {
+    listening: '<span class="chip"><span class="sq" style="background:var(--green)"></span>Listening</span>',
+    reserved: '<span class="chip"><span class="sq" style="background:var(--grey)"></span>Reserved</span>',
+    conflict: '<span class="chip" style="border-color:var(--red);color:var(--red)"><span class="sq" style="background:var(--red)"></span>In use by another process</span>',
+    orphan: '<span class="chip" style="color:var(--red)"><span class="sq" style="background:var(--red)"></span>Orphaned</span>',
+  };
+  d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>All ports</b></div><span class="sp"></span><button class="btn" type="button" id="scanBtn">Scan again</button></div>
+    <div class="content">
+      ${conflicts.map((c) => `<div class="callout err">${ICON.orphan}<div class="grow"><b>Port ${c.port} is taken.</b> ${esc(c.owner)} wants it for ${esc(c.service)}, but ${esc(c.holder?.process ?? 'another process')}${c.holder?.pid ? ` (pid ${c.holder.pid})` : ''} already listens on it and was not started by Treeyard, so Treeyard won’t stop it.
+        <div class="acts"><button class="btn" type="button" data-fix="${esc(c.owner)}">Start ${esc(c.owner)} on a free port</button></div></div></div>`).join('')}
+      <div class="tablewrap"><table class="table"><thead><tr><th>Port</th><th>Service</th><th>Owner</th><th>State</th><th></th></tr></thead><tbody>
+      ${v.rows.map((p) => `<tr><td class="mono">${p.owner === 'Main stack' ? '' : '127.0.0.1:'}${p.port}</td><td>${esc(p.service)}</td><td>${p.owner === 'Main stack' ? '<span class="muted">Main stack</span>' : esc(p.owner)}</td><td>${CHIP[p.state]}</td>
+        <td>${p.http && p.state === 'listening' ? `<a class="link" href="http://localhost:${p.port}" target="_blank" rel="noopener">localhost:${p.port} ${ICON.ext}</a>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No ports in use.</td></tr>'}
+      </tbody></table></div>
+      <div class="cli">CLI <code>${esc(ty())} ports</code></div>
+    </div></div>`;
+  $('#scanBtn').onclick = async () => {
+    await loadView('ports');
+    toast(`Scanned ${S.views.ports.rows.length} ports`);
+  };
+  d.querySelectorAll('[data-fix]').forEach(
+    (b) =>
+      (b.onclick = () => {
+        const key = b.dataset.fix;
+        toast(`${ICON.busy} ${esc(key)}: moving to a free port in its block and starting…`);
+        runOp(post(`/api/workspaces/${encodeURIComponent(key)}/start`), key, (ok, e) => {
+          toast(ok ? `${ICON.ok} ${esc(key)} is up on free ports` : `${ICON.fail} ${esc(e)}`);
+          loadView('ports');
+        });
+      }),
+  );
+}
+
+function renderCachesDetail() {
+  const d = $('#paneDetail');
+  const rows = S.views.caches?.rows ?? [];
+  const unused = rows.filter((c) => !c.usedBy.length);
+  d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Caches</b></div><span class="sp"></span>
+    ${unused.length ? `<button class="btn" type="button" id="clrUnused">Remove unused (${GB(unused.reduce((a, c) => a + c.size, 0))} GB)</button>` : ''}</div>
+    <div class="content"><div class="tablewrap"><table class="table"><thead><tr><th>Cache</th><th>Built from</th><th>Size</th><th>Used by</th><th>Created</th><th></th></tr></thead><tbody>
+    ${rows.map((c, i) => `<tr><td>${esc(c.name)} image${c.private ? ' <span class="note">private</span>' : ''}</td><td class="mono muted">${esc(c.key)}</td><td class="mono">${GB(c.size)} GB</td>
+      <td>${c.usedBy.length ? c.usedBy.map((k) => `<span class="chip">${esc(k)}</span>`).join(' ') : '<span class="chip" style="color:var(--yellow)">Unused</span>'}</td>
+      <td class="muted">${esc(c.created)}</td><td>${c.usedBy.length ? '' : `<button class="btn sm" type="button" data-clr="${i}">Remove</button>`}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No caches yet. Images appear here after the first start.</td></tr>'}
+    </tbody></table></div>
+    <p class="muted" style="margin:0">Workspaces with the same image hash share one image; a workspace with caches off builds its own, removed with the workspace.</p>
+    <div class="cli">CLI <code>${esc(ty())} cache ls</code> · <code>${esc(ty())} cache prune</code></div></div></div>`;
+  const rm = (list) =>
+    confirmBox('Remove unused caches', `<p style="margin:0">${list.map((c) => `${esc(c.name)} image <span class="mono">${esc(c.key)}</span>, ${GB(c.size)} GB`).join('<br>')}</p><p class="note" style="margin:0">No workspace uses these. A stack that needs one later builds it again.</p>`, 'Remove', async () => {
+      try {
+        await post('/api/caches/remove', { ids: list.map((c) => c.id) });
+        toast('Removed unused caches');
+      } catch (e) {
+        fail(e);
+      }
+      loadView('caches');
+    });
+  const cu = $('#clrUnused');
+  if (cu) cu.onclick = () => rm(unused);
+  d.querySelectorAll('[data-clr]').forEach((b) => (b.onclick = () => rm([rows[+b.dataset.clr]])));
+}
+
+function renderOrphansDetail() {
+  const d = $('#paneDetail');
+  const list = S.views.orphans ?? [];
+  d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Orphaned stacks</b></div></div><div class="content">${
+    list.length
+      ? list
+          .map(
+            (o, i) => `<div class="callout warn">${ICON.orphan}<div class="grow"><b>${esc(o.composeProject)}</b> is ${o.running ? 'still running' : 'stopped'}, but ${esc(o.reason)}. ${o.ports.length ? `It holds ports ${esc(o.ports.join(', '))}.` : ''}
+      <div class="acts"><button class="btn danger" type="button" data-prune="${i}">Remove stack and its data</button><span class="note">Labelled as owned by Treeyard; nothing else is touched.</span></div><div class="cli" style="margin-top:8px">CLI <code>${esc(ty())} prune</code></div></div></div>`,
+          )
+          .join('')
+      : '<div class="empty">Nothing to clean up.</div>'
+  }</div></div>`;
+  d.querySelectorAll('[data-prune]').forEach(
+    (b) =>
+      (b.onclick = () => {
+        const o = list[+b.dataset.prune];
+        confirmBox('Remove orphaned stack', `<p style="margin:0">Removes <span class="mono">${esc(o.composeProject)}</span>: its containers, volumes (test data) and network${o.ports.length ? `, freeing ports ${esc(o.ports.join(', '))}` : ''}.</p>`, 'Remove stack', async () => {
+          try {
+            await post('/api/orphans/prune', { project: o.composeProject });
+            toast(`Removed ${esc(o.composeProject)}`);
+          } catch (e) {
+            fail(e);
+          }
+          await loadView('orphans');
+          refresh();
+        });
+      }),
+  );
+}
+
+function renderUpdatesDetail() {
+  const d = $('#paneDetail');
+  const u = S.views.updates ?? S.st.update;
+  d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Updates</b></div><span class="sp"></span><button class="btn" type="button" id="uNow">Check now</button></div>
+    <div class="content">
+      <div class="prop"><span class="k">Running</span><span class="v mono">${esc(S.st.version)}</span></div>
+      ${
+        !u?.checked
+          ? '<div class="callout"><div class="grow">Update checks are off.</div></div>'
+          : u.error
+            ? `<div class="callout"><div class="grow">${esc(u.error)}. That’s not a failure; Treeyard keeps working.</div></div>`
+            : !u.newer
+              ? `<div class="callout"><div class="grow">${ICON.ok} You’re on the latest ${esc(u.channel)} version.</div></div>`
+              : `<div class="callout"><div class="grow"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">Treeyard ${esc(u.latest)}</b><span class="chip">${esc(u.channel)}</span></div>
+            <p style="margin:8px 0">Read the release notes on npm or GitHub before updating; a breaking change may need a config change.</p>
+            <div class="sect" style="margin-top:6px"><h3>Update this project</h3>
+              <div class="vsc" style="padding:0;width:auto"><div class="cmd"><code id="uCmd">${esc(u.command ?? '')}</code><button class="btn" type="button" id="uCopy">Copy</button></div></div>
+              <div class="note">Run it in the main checkout, then commit <span class="mono">package.json</span> and the lock file. Other root worktrees keep their own pinned version until they merge it.</div></div></div></div>`
+      }
+      <div class="cli">CLI <code>${esc(ty())} update --check</code></div>
+    </div></div>`;
+  $('#uNow').onclick = async () => {
+    try {
+      S.views.updates = await get('/api/updates?force=1');
+      const x = S.views.updates;
+      toast(!x.checked ? 'Update checks are off' : x.error ? x.error : x.newer ? `${esc(x.latest)} is available` : 'Checked npm: no newer version');
+      render();
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const cp = $('#uCopy');
+  if (cp) cp.onclick = () => copy(u.command, 'Command copied');
+}
+
+// ---------- menus and dialogs ----------
+
+let modalBusy = false;
+function modal(html) {
+  $('#rmBox').innerHTML = html;
+  $('#rmScrim').hidden = false;
+  const c = $('#mClose');
+  if (c) c.onclick = () => ($('#rmScrim').hidden = true);
+}
+$('#rmScrim').onclick = (e) => {
+  if (e.target.id === 'rmScrim' && !modalBusy) $('#rmScrim').hidden = true;
+};
+function confirmBox(title, body, okLabel, onOk) {
+  modal(`<div class="mh">${esc(title)}</div><div class="mb">${body}</div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Cancel</button><button class="btn danger solid" type="button" id="mOk">${esc(okLabel)}</button></div>`);
+  $('#mOk').onclick = () => {
+    $('#rmScrim').hidden = true;
+    onOk();
+  };
+}
+
+function openMenu(btn, w) {
+  const m = $('#menu');
+  const r = btn.getBoundingClientRect();
+  const stack = hasStack(w);
+  m.innerHTML = `<button type="button" data-m="editor">Open in VS Code…<span class="kbd">E</span></button>
+    <button type="button" data-m="agent">Open agent here</button><hr>
+    <button type="button" data-m="env">Copy environment as JSON</button>
+    <button type="button" data-m="copy">Copy folder path</button><hr>
+    ${stack && S.meta ? '<button type="button" data-m="seed">Re-seed test data</button>' : ''}
+    <button type="button" data-m="addrepo">Add a repo…</button><hr>
+    <button type="button" class="danger" data-m="rm">Remove workspace…</button>`;
+  m.hidden = false;
+  m.style.width = '';
+  m.style.top = r.bottom + 4 + 'px';
+  m.style.left = Math.max(8, r.right - 220) + 'px';
+  m.querySelectorAll('button').forEach(
+    (b) =>
+      (b.onclick = () => {
+        m.hidden = true;
+        const k = b.dataset.m;
+        if (k === 'editor') setTimeout(() => openVsc($('#vscBtn'), w));
+        if (k === 'agent') openAgent(w);
+        if (k === 'env') openEnv(w);
+        if (k === 'seed') act(w, 'seed');
+        if (k === 'addrepo') openAddRepo(w);
+        if (k === 'copy') copy(w.path, 'Copied folder path');
+        if (k === 'rm') openRemove(w.key);
+      }),
+  );
+}
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#menu') && !e.target.closest('#moreBtn')) $('#menu').hidden = true;
+  if (!e.target.closest('#vsc') && !e.target.closest('#vscBtn') && !e.target.closest('#rdyCode') && !e.target.closest('[data-m="editor"]')) $('#vsc').hidden = true;
+});
+
+async function openEnv(w) {
+  try {
+    const env = await get(`/api/workspaces/${encodeURIComponent(w.key)}/env`);
+    const text = JSON.stringify(env, null, 2);
+    modal(`<div class="mh">Environment for agents and scripts</div><div class="mb"><pre class="term" style="height:auto;max-height:50vh;margin:0">${esc(text)}</pre>
+      <div class="cli">CLI <code>${esc(ty())} env ${esc(w.key)} --json</code></div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button><button class="btn primary" type="button" id="envCopy">Copy</button></div>`);
+    $('#envCopy').onclick = () => copy(text);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function openAgent(w) {
+  try {
+    const a = await post(`/api/workspaces/${encodeURIComponent(w.key)}/agent`);
+    modal(`<div class="mh">Open agent here</div><div class="mb"><p style="margin:0">Start the agent in the root worktree, so this branch’s agent instructions, skills and hooks load. Run in a terminal:</p>
+      <div class="vsc" style="padding:0;width:auto"><div class="cmd"><code>${esc(a.command)}</code><button class="btn" type="button" id="agCopy">Copy</button></div></div>
+      <div class="note">Set the command with <span class="mono">agent.run</span> in treeyard.config.ts. CLI: <span class="mono">${esc(ty())} agent ${esc(w.key)}</span></div></div>
+      <div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
+    $('#agCopy').onclick = () => copy(a.command, 'Command copied');
+  } catch (e) {
+    fail(e);
+  }
+}
+
+function openAddRepo(w) {
+  const avail = (S.meta?.repos ?? []).filter((r) => !w.repos.some((x) => x.name === r.name));
+  if (!avail.length) return toast('Every repo from treeyard.config.ts is already in this workspace');
+  modal(`<div class="mh">Add a repo to ${esc(w.key)}</div><div class="mb">
+    <div class="nw-rows">${avail
+      .map(
+        (r, i) => `<div class="nw-row"><label class="nw-name"><input type="radio" name="arRepo" value="${esc(r.name)}" ${i ? '' : 'checked'} ${r.available ? '' : 'disabled'}><span class="mono">${esc(r.name)}</span></label>
+      <input class="nw-in mono" id="ar_b_${i}" aria-label="${esc(r.name)} branch" spellcheck="false" value="${esc(`feature/${w.key}`)}">
+      <select id="ar_x_${i}" aria-label="${esc(r.name)} base">${r.bases.map((b) => `<option value="${esc(b)}">from ${esc(b)}</option>`).join('')}<option value="@detached">detached, for review</option></select>
+      ${r.available ? '' : `<div class="nw-msg note">No checkout in the main project; run <span class="mono">git submodule update --init ${esc(r.path)}</span> there first.</div>`}</div>`,
+      )
+      .join('')}</div>
+    <div class="note">The stack restarts with the repo’s services on the next start.</div></div>
+    <div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Cancel</button><button class="btn primary" type="button" id="arGo">Add repo</button></div>`);
+  $('#arGo').onclick = async () => {
+    const sel = document.querySelector('input[name="arRepo"]:checked');
+    if (!sel) return;
+    const i = avail.findIndex((r) => r.name === sel.value);
+    const base = $(`#ar_x_${i}`).value;
+    const body = { name: sel.value, branch: $(`#ar_b_${i}`).value.trim(), ...(base === '@detached' ? { detached: true } : { base }) };
+    $('#rmScrim').hidden = true;
+    runOp(post(`/api/workspaces/${encodeURIComponent(w.key)}/add-repo`, body), w.key, (ok, e) => toast(ok ? `${ICON.ok} Added ${esc(body.name)} to ${esc(w.key)}${isRunning(w) ? '; start the stack again to run its services' : ''}` : `${ICON.fail} ${esc(e)}`));
+  };
+}
+
+function openKeys() {
+  const K = [['C', 'New workspace'], ['E', 'Open in VS Code'], ['T', 'Run tests'], ['J / K', 'Next / previous workspace'], ['P', 'Ports'], ['⌘K / Ctrl K', 'Command menu'], ['Esc', 'Close dialog or menu'], ['?', 'This list']];
+  modal(`<div class="mh">Keyboard shortcuts</div><div class="mb"><div class="files" style="font-family:var(--sans);font-size:13px;gap:8px">${K.map(([k, d]) => `<div><span class="kbd" style="min-width:70px;text-align:center">${k}</span><span>${d}</span></div>`).join('')}</div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
+}
+
+async function openDoctor() {
+  modal(`<div class="mh">Doctor</div><div class="mb"><div class="muted">${ICON.busy} Checking Docker, Git, memory, ports and the config…</div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
+  try {
+    const checks = await get('/api/doctor');
+    if ($('#rmScrim').hidden) return;
+    modal(`<div class="mh">Doctor</div><div class="mb"><div class="files" style="font-family:var(--sans);font-size:13px;gap:6px">${checks
+      .map((c) => `<div style="align-items:flex-start">${c.ok && !c.warn ? ICON.ok : c.ok ? WARN : ICON.fail}<b style="width:110px;flex:none">${esc(c.name)}</b><span class="muted">${esc(c.detail)}${c.fix && (!c.ok || c.warn) ? `<br><span class="note">${esc(c.fix)}</span>` : ''}</span>${c.name === 'Trust' && !c.ok ? ' <button class="link" type="button" id="docTrust">Review</button>' : ''}</div>`)
+      .join('')}</div>
+      <div class="cli">CLI <code>${esc(ty())} doctor</code></div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
+    const dt = $('#docTrust');
+    if (dt) dt.onclick = () => openTrust();
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function openTrust(key) {
+  try {
+    const r = key ? null : await get('/api/trust');
+    if (!r) return;
+    if (r.trusted) return toast('Already trusted');
+    modal(`<div class="mh">Review before Treeyard runs it</div><div class="mb">
+      <p style="margin:0">${r.firstTime ? 'Treeyard runs these files from the repo: hooks and commands in the config, compose files and templates.' : 'These files changed since you last trusted them.'} Treeyard won’t run them until you trust this version.</p>
+      ${r.changes.map((c) => `<div class="sect"><h3 class="mono">${esc(c.file)}</h3><pre class="term" style="height:auto;max-height:40vh;margin:0">${c.diff.map((l) => (l.t === '+' ? `<span class="g">+ ${esc(l.s)}</span>` : l.t === '-' ? `<span class="r">- ${esc(l.s)}</span>` : `<span class="d">  ${esc(l.s)}</span>`)).join('\n')}</pre></div>`).join('')}
+    </div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Not now</button><button class="btn primary" type="button" id="trustOk">Trust this version</button></div>`);
+    $('#trustOk').onclick = async () => {
+      try {
+        await post('/api/trust');
+        $('#rmScrim').hidden = true;
+        toast('Trusted; Treeyard asks again if these files change');
+        refresh();
+      } catch (e) {
+        fail(e);
+      }
+    };
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function openRemove(key, resume = false) {
+  const k = encodeURIComponent(key);
+  let plan;
+  try {
+    plan = await get(`/api/workspaces/${k}/remove-plan`);
+  } catch (e) {
+    return fail(e);
+  }
+  const dirty = resume ? [] : plan.dirty;
+  modal(`<div class="mh">Remove workspace</div><div class="mb">
+    <div style="font-size:16px;font-weight:600">${esc(plan.key)}${plan.title !== plan.key ? ` · ${esc(plan.title)}` : ''}</div>
+    ${plan.merged ? `<div class="callout">${ICON.ok}<div class="grow">Its branches were merged or deleted on origin.</div></div>` : ''}
+    ${dirty.length ? `<div class="callout err">${ICON.fail}<div class="grow"><b>Can’t remove: uncommitted changes.</b> Commit, stash or discard them first. Submodule pointers in the root are ignored.
+      <div class="files" style="margin-top:6px">${dirty.flatMap((d) => d.changes.map((c) => `<div><span class="m">${esc(c.code)}</span>${d.repo === 'root' ? '' : esc(d.repo) + '/'}${esc(c.file)}</div>`)).join('')}</div></div></div>` : ''}
+    ${plan.unpushed.length ? `<div class="callout warn">${ICON.orphan}<div class="grow"><b>Unpushed commits:</b> ${plan.unpushed.map((u) => `${esc(u.repo)} is ${u.count} ahead`).join(', ')}. Branches stay in git; only the folders go.</div></div>` : ''}
+    <div class="note mono">${esc(plan.path)}${plan.volumes.length ? ` · volumes ${esc(plan.volumes.join(', '))}` : ''}</div>
+    <div class="sect"><h3>Removes, in this order</h3><ol class="steps" id="rmSteps">${plan.steps.map((x) => `<li>${ICON.none}<span>${esc(x)}</span></li>`).join('')}</ol></div>
+    <div id="rmFail"></div>
+    <div class="cli">CLI <code>${esc(ty())} rm ${esc(plan.key)}${resume ? ' --resume' : ''}</code></div></div>
+    <div class="mf"><span class="sp"></span>
+      <button class="btn" type="button" id="mClose">Cancel</button><button class="btn danger solid" type="button" id="rmGo" ${dirty.length ? 'disabled' : ''}>${resume ? 'Continue removal' : 'Remove workspace'}</button></div>`);
+  const go = async (res) => {
+    modalBusy = true;
+    $('#rmGo').disabled = true;
+    $('#mClose').disabled = true;
+    $('#rmFail').innerHTML = '';
+    const lis = $('#rmSteps').querySelectorAll('li');
+    try {
+      const { op } = await post(`/api/workspaces/${k}/remove`, { resume: res });
+      const r = await stream(op, (e) => {
+        if (e.type === 'step') {
+          const li = lis[e.index];
+          if (!li) return;
+          li.className = e.status === 'running' ? 'doing' : e.status === 'done' ? 'done' : 'doing';
+          li.firstElementChild.outerHTML = e.status === 'running' ? ICON.busy : e.status === 'done' ? ICON.ok : ICON.fail;
+        }
+      });
+      modalBusy = false;
+      if (r.done?.ok) {
+        $('#rmScrim').hidden = true;
+        if (S.selected === key) S.selected = null;
+        toast(`Removed ${esc(key)}`);
+      } else {
+        $('#mClose').disabled = false;
+        $('#rmFail').innerHTML = `<div class="callout err">${ICON.fail}<div class="grow"><b>${esc(r.done?.error ?? 'Removal failed')}</b>
+          <div class="note">The finished steps are saved, so <span class="mono">${esc(ty())} rm ${esc(key)} --resume</span> continues here.${r.done?.logFile ? ` Log: ${esc(r.done.logFile)}` : ''}</div>
+          <div class="acts"><button class="btn" type="button" id="rmRetry">Retry from that step</button></div></div></div>`;
+        $('#rmRetry').onclick = () => go(true);
+      }
+    } catch (e) {
+      modalBusy = false;
+      $('#mClose').disabled = false;
+      fail(e);
+    }
+    refresh();
+  };
+  $('#rmGo').onclick = () => go(resume);
+}
+
+// ---------- VS Code ----------
+
+async function openVsc(btn, w) {
+  const p = $('#vsc');
+  const r = btn.getBoundingClientRect();
+  const k = encodeURIComponent(w.key);
+  const draw = async () => {
+    const info = await post(`/api/workspaces/${k}/code`, { mode: S.vsc.mode, reuse: S.vsc.reuse, open: false }).catch((e) => ({ error: e.message }));
+    const folders = w.repos.map((x) => `${w.key}/${x.name}`);
+    p.innerHTML = `<h5>Open ${esc(w.key)} in VS Code</h5>
+      <label class="opt"><input type="radio" name="vscMode" value="workspace" ${S.vsc.mode === 'workspace' ? 'checked' : ''}><span>Workspace</span>
+        <small>Root worktree${folders.length ? ' + ' + esc(folders.join(', ')) : ''}, so agent instructions and launch configs come from this branch. File: ${esc(w.key)}/${esc(w.key)}.code-workspace</small></label>
+      <label class="opt"><input type="radio" name="vscMode" value="folder" ${S.vsc.mode === 'folder' ? 'checked' : ''}><span>Worktree folder only</span>
+        <small>${esc(folders[0] ?? w.key)}${folders.length > 1 ? ` (the other ${folders.length - 1} repo${folders.length > 2 ? 's are' : ' is'} left out)` : ''}</small></label>
+      <label class="chk"><input type="checkbox" id="vscReuse" ${S.vsc.reuse ? 'checked' : ''}> Reuse the current window</label>
+      <div class="cmd"><code id="vscCmd">${esc(info.command ?? info.error ?? '')}</code><button class="btn" type="button" id="vscCopy">Copy</button></div>
+      ${
+        info.codePath
+          ? `<div class="status">${ICON.ok}<span><span class="mono">code</span> found at <span class="mono">${esc(info.codePath)}</span></span></div>`
+          : `<div class="status">${ICON.fail}<span><span class="mono">code</span> isn’t on your PATH, so Treeyard can’t start VS Code. Copy the command and run it after you install the CLI:<br>
+            <span class="muted">macOS: in VS Code run “Shell Command: Install ‘code’ command in PATH”.<br>Linux: the .deb, .rpm and snap packages add it; check with <span class="mono">which code</span>.</span></span></div>`
+      }
+      <div class="row2"><button class="btn primary" type="button" id="vscOpen" ${info.codePath ? '' : 'disabled'}>Open VS Code</button></div>`;
+    p.querySelectorAll('input[name="vscMode"]').forEach(
+      (i) =>
+        (i.onchange = async () => {
+          S.vsc.mode = i.value;
+          await draw();
+          p.querySelector(`input[name="vscMode"][value="${S.vsc.mode}"]`)?.focus();
+        }),
+    );
+    $('#vscReuse').onchange = async (e) => {
+      S.vsc.reuse = e.target.checked;
+      await draw();
+      $('#vscReuse').focus();
+    };
+    $('#vscCopy').onclick = () => copy(info.command ?? '', 'Command copied');
+    $('#vscOpen').onclick = async () => {
+      p.hidden = true;
+      try {
+        const x = await post(`/api/workspaces/${k}/code`, { mode: S.vsc.mode, reuse: S.vsc.reuse, open: true });
+        toast(x.opened ? `${ICON.ok} Opened ${S.vsc.mode === 'folder' ? esc(folders[0] ?? w.key) : esc(w.key) + '.code-workspace'} in VS Code` : 'Copy the command; code isn’t on your PATH');
+      } catch (e) {
+        fail(e);
+      }
+    };
+  };
+  await draw();
+  p.hidden = false;
+  const left = Math.min(Math.max(8, r.right - p.offsetWidth), innerWidth - p.offsetWidth - 8);
+  p.style.left = Math.max(8, left) + 'px';
+  p.style.top = Math.max(8, Math.min(r.bottom + 4, innerHeight - p.offsetHeight - 8)) + 'px';
+}
+
+// ---------- new workspace ----------
+
+const N = { op: null, opener: null, timer: null, plan: null, seq: 0, pref: {} };
+const normKey = () => {
+  const raw = $('#nKey').value.trim();
+  const m = raw.match(/([A-Za-z][A-Za-z0-9]*-\d+)(?!.*[A-Za-z][A-Za-z0-9]*-\d+)/);
+  const k = /[/\s]/.test(raw) && m ? m[1] : raw;
+  return /^[A-Za-z][A-Za-z0-9]*-\d+$/.test(k) ? k.toUpperCase() : k;
+};
+const slug = (t) =>
+  t
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .split('-')
+    .slice(0, 4)
+    .join('-');
+const normBranch = (b) => b.trim().replace(/^refs\/heads\//, '').replace(/^origin\//, '');
+
+function nRows() {
+  const meta = S.meta;
+  const rows = [{ id: 'root', name: 'root', fixed: true, bases: meta.rootBases, available: true }, ...meta.repos.map((r) => ({ id: r.name, ...r }))];
+  return rows;
+}
+
+function nBuild() {
+  const rows = nRows();
+  $('#nRepos').innerHTML = rows
+    .map((r, i) =>
+      !r.available
+        ? `<div class="nw-row off" data-r="${i}"><span class="nw-name"><input type="checkbox" disabled aria-label="${esc(r.name)} has no checkout"><span class="mono">${esc(r.name)}</span></span><div class="note" style="grid-column:2 / -1">No checkout in the main project; run <span class="mono">git submodule update --init ${esc(r.path)}</span> there to use it.</div></div>`
+        : `<div class="nw-row" data-r="${i}"><label class="nw-name"><input type="checkbox" id="r_${i}" ${r.fixed ? 'checked disabled' : ''} aria-label="Include ${esc(r.name)}"><span class="mono">${esc(r.name)}</span></label>
+       <input class="nw-in mono" id="b_${i}" aria-label="${esc(r.name)} branch" spellcheck="false" autocomplete="off">
+       <select id="x_${i}" aria-label="${esc(r.name)} base">${r.bases.map((b) => `<option value="${esc(b)}">${r.fixed ? 'new from' : 'from'} ${esc(b)}</option>`).join('')}<option value="@detached">${r.fixed ? `detached at ${esc(r.bases[0])}` : 'detached, for review'}</option></select>
+       <div class="nw-msg note" id="m_${i}"></div></div>`,
+    )
+    .join('');
+  rows.forEach((r, i) => {
+    if (!r.available) return;
+    $('#b_' + i).addEventListener('input', (e) => {
+      e.target.dataset.touched = '1';
+      nPreview();
+    });
+    $('#x_' + i).addEventListener('input', nPreview);
+    if (!r.fixed) $('#r_' + i).addEventListener('input', nPreview);
+  });
+  const svcs = S.meta.services;
+  const hostable = svcs.filter((s) => s.host);
+  const optional = svcs.filter((s) => s.optional);
+  $('#nOpts').innerHTML =
+    hostable.map((s) => `<label class="nw-opt"><span>${esc(s.name)}</span><select data-rt="${esc(s.name)}"><option value="docker">Docker</option><option value="host">Host (prints command)</option><option value="off">Off</option></select></label>`).join('') +
+    optional.map((s) => `<label class="nw-opt"><span>${esc(s.optional)}</span><select data-opt="${esc(s.name)}"><option value="off">Off</option><option value="on">On</option></select></label>`).join('') +
+    `<label class="nw-opt"><span>Ports</span><select id="nPorts"><option value="auto">Port block</option><option value="none">Internal only</option></select></label>
+     <label class="nw-opt"><span>Caches</span><select id="nShare"><option value="on">Reuse</option><option value="off">Build everything</option></select></label>`;
+  $('#nOpts').querySelectorAll('select').forEach((s) => s.addEventListener('input', nPreview));
+}
+
+function nState() {
+  const key = normKey();
+  const title = $('#nTitle').value.trim();
+  const rows = nRows().map((r, i) => {
+    if (!r.available) return { ...r, i, on: false };
+    const b = $('#b_' + i);
+    if (!b.dataset.touched) b.value = `feature/${key || 'KEY'}${title ? '-' + slug(title) : ''}`;
+    const base = $('#x_' + i).value;
+    return { ...r, i, on: !!r.fixed || $('#r_' + i).checked, branch: normBranch(b.value), base: base === '@detached' ? r.bases[0] : base, detached: base === '@detached' };
+  });
+  const root = rows[0];
+  const repos = rows.slice(1).filter((r) => r.on);
+  const runtimes = {};
+  $('#nOpts')
+    .querySelectorAll('[data-rt]')
+    .forEach((s) => {
+      if (s.value !== 'docker') runtimes[s.dataset.rt] = s.value;
+    });
+  const optional = [...$('#nOpts').querySelectorAll('[data-opt]')].filter((s) => s.value === 'on').map((s) => s.dataset.opt);
+  const input = {
+    key,
+    title: title || undefined,
+    root: root.detached ? { detached: true, base: root.base } : { branch: root.branch, base: root.base },
+    repos: repos.map((r) => (r.detached ? { name: r.name, branch: r.branch, detached: true } : { name: r.name, branch: r.branch, base: r.base })),
+    runtimes,
+    optional,
+    ports: $('#nPorts').value === 'auto',
+    cache: $('#nShare').value === 'on',
+  };
+  return { key, title, rows, root, repos, input };
+}
+
+function nCli(st) {
+  const def = (r) => r.bases[0];
+  return (
+    `${ty()} add ${st.key || '<KEY>'}` +
+    (st.title ? ` --title ${JSON.stringify(st.title)}` : '') +
+    ` root=${st.root.detached ? '@detached' : st.root.branch}${!st.root.detached && st.root.base !== def(st.root) ? '@' + st.root.base : ''}` +
+    st.repos.map((r) => ` ${r.name}=${r.branch}${r.detached ? '@detached' : r.base !== def(r) ? '@' + r.base : ''}`).join('') +
+    Object.entries(st.input.runtimes)
+      .map(([s, v]) => ` --run ${s}=${v}`)
+      .join('') +
+    (st.input.optional.length ? ` --with ${st.input.optional.join(',')}` : '') +
+    (st.input.ports ? '' : ' --no-ports') +
+    (st.input.cache ? '' : ' --no-cache')
+  );
+}
+
+function nPreview() {
+  const st = nState();
+  $('#nCli').textContent = nCli(st);
+  st.rows.forEach((r) => {
+    if (!r.available) return;
+    $(`.nw-row[data-r="${r.i}"]`).classList.toggle('off', !r.on);
+    $('#b_' + r.i).disabled = !r.on || (r.fixed && r.detached);
+    $('#x_' + r.i).disabled = !r.on;
+  });
+  const sum = [st.input.ports ? 'port block' : 'internal only', st.input.cache ? 'reuse caches' : 'build everything', ...Object.entries(st.input.runtimes).map(([s, v]) => `${s} ${v === 'host' ? 'on host' : 'off'}`), ...st.input.optional.map((o) => `${o} on`)];
+  $('#nRunSum').textContent = sum.join(' · ');
+  $('#nOptNote').textContent = st.input.ports ? '' : 'Internal only: no host ports; tests run inside the stack.';
+  clearTimeout(N.timer);
+  $('#nCreate').disabled = true;
+  N.timer = setTimeout(() => nPlan(st), 220);
+}
+
+async function nPlan(st) {
+  const seq = ++N.seq;
+  let plan;
+  try {
+    plan = await post('/api/plan', st.input);
+  } catch (e) {
+    plan = { problems: [e.message], root: {}, repos: [], services: [], hostServices: [], steps: [] };
+  }
+  if (seq !== N.seq || N.op) return;
+  N.plan = plan;
+  const typedKey = $('#nKey').value.trim() !== '';
+  $('#nKey').classList.toggle('bad', !!plan.keyError && typedKey);
+  $('#nKeyMsg').textContent = plan.keyError && typedKey ? plan.keyError : st.key ? `Folder ${plan.folder} · stack ${plan.stack}` : 'Enter a ticket key or a short slug';
+  $('#nKeyMsg').style.color = plan.keyError && typedKey ? 'var(--red)' : '';
+  const byName = Object.fromEntries([plan.root, ...plan.repos].filter((x) => x?.name).map((x) => [x.name, x]));
+  st.rows.forEach((r) => {
+    if (!r.available) return;
+    const p = byName[r.name];
+    const m = $('#m_' + r.i);
+    $('#b_' + r.i).classList.toggle('bad', !!p?.error);
+    m.innerHTML = !r.on ? 'Not in this workspace' : p?.error ? `<span style="color:var(--red)">${esc(p.error)}</span>` : esc(p?.describe ?? '');
+  });
+  const L = [];
+  L.push(`Root${st.repos.map((r) => ' + ' + esc(r.name)).join('')}${st.repos.length ? '.' : ' only: no stack starts; add a repo later from the workspace menu.'}`);
+  if (plan.services.length || plan.hostServices.length) {
+    L.push(plan.block ? `Ports ${plan.block.lo}–${plan.block.hi} on 127.0.0.1 · stack ${esc(plan.stack)}: ${esc(plan.services.join(', '))}.` : `Internal only: no host ports · stack ${esc(plan.stack)}: ${esc(plan.services.join(', '))}.`);
+    if (plan.hostServices.length) L.push(`${esc(plan.hostServices.join(', '))} run${plan.hostServices.length > 1 ? '' : 's'} on your machine; Treeyard prints the command.`);
+    L.push(st.input.cache ? 'Reuses images built from the same inputs.' : 'Builds images for this workspace only.');
+    const free = S.meta.memoryFree;
+    if (plan.memoryNeeded && free != null) {
+      const freeGb = free / 1024 ** 3;
+      L.push(`<span class="${plan.memoryNeeded > freeGb ? 'err' : ''}">Needs about ${plan.memoryNeeded.toFixed(1)} GB of Docker memory; ${freeGb.toFixed(1)} GB free.</span>`);
+    }
+  }
+  const probs = plan.problems.filter((x) => x !== plan.keyError || typedKey);
+  if (probs.length) L.push(`<span class="err"><b>Can’t create yet:</b> ${esc(probs[0])}${probs.length > 1 ? ` (and ${probs.length - 1} more, shown above)` : ''}</span>`);
+  $('#nPreview').innerHTML = L.map((x) => `<div>${x}</div>`).join('');
+  $('#nCreate').disabled = !!plan.problems.length || !!N.op;
+}
+
+function nFreeze(on) {
+  $('#nCreate').hidden = on;
+  $('#nFields').hidden = on;
+  $('#nPreview').hidden = on;
+  $('.nw-cli').hidden = on;
+  $('#nFields').disabled = on;
+  $('#nX').disabled = on;
+}
+function resetNew() {
+  nFreeze(false);
+  $('#nProg').hidden = true;
+  $('#nRunBox').open = false;
+  $('#nSteps').hidden = true;
+  $('#nSteps').innerHTML = '';
+  $('#nFail').hidden = true;
+  $('#nFail').innerHTML = '';
+  $('#nCancel').textContent = 'Cancel';
+  $('#nCancel').hidden = false;
+  $('#nCancel').disabled = false;
+}
+async function openNew() {
+  if (N.op) {
+    $('#newScrim').hidden = false;
+    return;
+  }
+  if (S.st?.project.configError) return toast('Fix treeyard.config.ts first; creating workspaces is off until it loads', { error: true });
+  if (S.st?.trust && !S.st.trust.trusted) return openTrust();
+  S.meta = await get('/api/new').catch((e) => (fail(e), null));
+  if (!S.meta) return;
+  N.opener = document.activeElement;
+  resetNew();
+  nBuild();
+  $('#nTitle').value = '';
+  $('#nKey').value = '';
+  $('#nShare').value = S.meta.cache ? 'on' : 'off';
+  $('#newScrim').hidden = false;
+  nPreview();
+  $('#nTitle').focus();
+}
+function closeNew(force) {
+  if (N.op && !force) return;
+  $('#newScrim').hidden = true;
+  if (N.opener && document.contains(N.opener)) N.opener.focus();
+}
+['#nTitle', '#nKey'].forEach((x) => $(x).addEventListener('input', nPreview));
+$('#nKey').addEventListener('blur', () => {
+  const k = normKey();
+  if (k && k !== $('#nKey').value) {
+    $('#nKey').value = k;
+    nPreview();
+  }
+});
+$('#nRepos').addEventListener('focusout', (e) => {
+  if (e.target.matches('.nw-in')) {
+    const v = normBranch(e.target.value);
+    if (v !== e.target.value) {
+      e.target.value = v;
+      nPreview();
+    }
+  }
+});
+$('#nX').onclick = () => closeNew();
+$('#nCancel').onclick = async () => {
+  if (!N.op) return closeNew();
+  $('#nCancel').disabled = true;
+  $('#nCancel').textContent = 'Cancelling…';
+  N.cancelled = true;
+  await post(`/api/ops/${N.op.id}/cancel`).catch(() => {});
+};
+$('#newScrim').onclick = (e) => {
+  if (e.target.id === 'newScrim') closeNew();
+};
+$('#newForm').addEventListener('keydown', (e) => trapTab($('#newForm'), e));
+
+function nSteps(steps) {
+  const ol = $('#nSteps');
+  ol.hidden = false;
+  ol.innerHTML = steps.map((x) => `<li class="${x.status === 'done' ? 'done' : ''}">${x.status === 'done' ? ICON.ok : ICON.none}<span>${esc(x.label)}</span></li>`).join('');
+}
+function nProgress(i, n, t0) {
+  $('#nProgTxt').textContent = `Step ${Math.min(i + 1, n)} of ${n}`;
+  const per = i > 0 ? (Date.now() - t0) / i : 0;
+  $('#nProgEta').textContent = i >= n || !per ? '' : `about ${Math.max(1, Math.round(((n - i) * per) / 1000))} s left`;
+  $('#nProgBar').style.width = (100 * i) / n + '%';
+  $('#nProgRole').setAttribute('aria-valuenow', Math.round((100 * i) / n));
+}
+
+async function nRun(opPromise, key) {
+  const t0 = Date.now();
+  let n = 0;
+  let done = 0;
+  nFreeze(true);
+  $('#nCancel').textContent = 'Cancel and roll back';
+  $('#nCancel').disabled = false;
+  $('#nCancel').hidden = false;
+  $('#nFail').hidden = true;
+  $('#nProg').hidden = false;
+  N.cancelled = false;
+  let res;
+  try {
+    const { op } = await opPromise;
+    N.op = { id: op, key };
+    res = await stream(op, (e) => {
+      if (e.type === 'plan') {
+        n = e.steps.length;
+        done = e.steps.filter((s) => s.status === 'done').length;
+        nSteps(e.steps);
+        nProgress(done, n, t0);
+      }
+      if (e.type === 'step') {
+        const li = $('#nSteps').children[e.index];
+        if (!li) return;
+        li.className = e.status === 'done' ? 'done' : 'doing';
+        li.firstElementChild.outerHTML = e.status === 'running' ? ICON.busy : e.status === 'done' ? ICON.ok : ICON.fail;
+        if (e.status === 'done') nProgress(++done, n, t0);
+        if (e.status === 'failed') {
+          $('#nProgTxt').textContent = `Stopped at step ${e.index + 1} of ${n}`;
+          $('#nProgEta').textContent = '';
+        }
+      }
+    });
+  } catch (e) {
+    res = { done: { ok: false, error: e.message } };
+  }
+  N.op = null;
+  if (res.done?.ok) {
+    S.justCreated = { k: key, secs: Math.max(1, Math.round((Date.now() - t0) / 1000)) };
+    resetNew();
+    closeNew(true);
+    S.selected = key;
+    S.view = 'worktrees';
+    S.tab = 'services';
+    await refresh();
+    $('#rdyCode')?.focus();
+    return;
+  }
+  if (N.cancelled) return nRollback(key, true);
+  const f = $('#nFail');
+  f.hidden = false;
+  const created = await get(`/api/workspaces/${encodeURIComponent(key)}`).catch(() => null);
+  f.innerHTML = `<div class="callout err">${ICON.fail}<div class="grow"><b>${esc(res.done?.error ?? 'Create failed')}</b>
+    ${res.done?.logFile ? `<div class="note">Log: ${esc(res.done.logFile)} · the finished steps are kept until you choose</div>` : ''}
+    <div class="acts">${created ? '<button class="btn" type="button" id="nRetry">Retry this step</button><button class="btn danger" type="button" id="nRollback">Roll back</button>' : '<button class="btn" type="button" id="nBack">Back to the form</button>'}</div></div></div>`;
+  $('#nCancel').hidden = true;
+  const rt = $('#nRetry');
+  if (rt) {
+    rt.onclick = () => nRun(post(`/api/workspaces/${encodeURIComponent(key)}/resume`), key);
+    $('#nRollback').onclick = () => nRollback(key);
+    rt.focus();
+  }
+  const bk = $('#nBack');
+  if (bk)
+    bk.onclick = () => {
+      resetNew();
+      nPreview();
+    };
+  refresh();
+}
+
+async function nRollback(key, cancelled) {
+  $('#nFail').hidden = true;
+  $('#nCancel').hidden = true;
+  $('#nProgTxt').textContent = 'Rolling back…';
+  $('#nProgEta').textContent = '';
+  let undone = 0;
+  const { done } = await post(`/api/workspaces/${encodeURIComponent(key)}/rollback`)
+    .then(({ op }) =>
+      stream(op, (e) => {
+        if (e.type === 'step' && e.status === 'undone') undone++;
+      }),
+    )
+    .catch((e) => ({ done: { ok: false, error: e.message } }));
+  resetNew();
+  closeNew(true);
+  toast(done?.ok ? (cancelled ? `Cancelled. Rolled back the steps that had run; nothing is left behind` : `Rolled back ${undone} steps: worktrees, port block and containers removed`) : `${ICON.fail} Roll back failed: ${esc(done?.error ?? '')}`);
+  refresh();
+}
+
+$('#newForm').onsubmit = (e) => {
+  e.preventDefault();
+  if (N.op || !N.plan || N.plan.problems.length) return;
+  const st = nState();
+  nRun(post('/api/workspaces', st.input), st.key);
+};
+
+// ---------- command palette ----------
+
+function palItems(q) {
+  const w = S.view === 'worktrees' ? cur() : null;
+  const items = [];
+  if (w) {
+    const g = `This workspace · ${w.key}`;
+    const running = isRunning(w);
+    if (hasStack(w)) items.push({ g, label: running ? 'Stop stack' : 'Start stack', run: () => act(w, running ? 'stop' : 'start') });
+    if (running) items.push({ g, label: 'Run tests', kbd: 'T', run: () => act(w, 'test') });
+    items.push({ g, label: 'Open in VS Code', kbd: 'E', run: () => setTimeout(() => openVsc($('#vscBtn'), w)) });
+    if (hasStack(w)) items.push({ g, label: 'Re-seed test data', run: () => act(w, 'seed') });
+    items.push({ g, label: 'Copy environment as JSON', run: () => openEnv(w) });
+    items.push({ g, label: 'Add a repo…', run: () => openAddRepo(w) });
+    items.push({ g, label: 'Remove workspace…', run: () => openRemove(w.key) });
+  }
+  const G = 'Treeyard';
+  items.push(
+    { g: G, label: 'New workspace', kbd: 'C', run: openNew },
+    { g: G, label: 'Go to Ports', kbd: 'P', run: () => go('ports') },
+    { g: G, label: 'Go to Caches', run: () => go('caches') },
+    { g: G, label: 'Check for Treeyard updates', run: () => go('updates') },
+    { g: G, label: 'Run doctor', run: openDoctor },
+    { g: G, label: 'Keyboard shortcuts', kbd: '?', run: openKeys },
+    { g: G, label: 'Review hooks and compose files', run: () => openTrust() },
+    { g: G, label: 'Remove orphaned stacks', run: () => go('orphans') },
+  );
+  ws().forEach((x) => items.push({ g: 'Go to workspace', label: `${x.key}  ${x.title}`, run: () => select(x.key) }));
+  const ql = q.toLowerCase();
+  return items.filter((x) => x.label.toLowerCase().includes(ql) || x.g.toLowerCase().includes(ql));
+}
+let palSel = 0;
+function renderPal() {
+  const items = palItems($('#palIn').value);
+  palSel = Math.min(palSel, Math.max(0, items.length - 1));
+  $('#palList').innerHTML =
+    items.map((x, i) => `${i === 0 || items[i - 1].g !== x.g ? `<div class="pal-group" role="presentation">${esc(x.g)}</div>` : ''}<button class="pal-item" role="option" type="button" data-i="${i}" aria-selected="${i === palSel}">${esc(x.label)}${x.kbd ? `<span class="kbd">${x.kbd}</span>` : ''}</button>`).join('') ||
+    '<div class="muted" style="padding:8px">No matches</div>';
+  $('#palList')
+    .querySelectorAll('.pal-item')
+    .forEach(
+      (b) =>
+        (b.onclick = () => {
+          closePal();
+          items[+b.dataset.i].run();
+        }),
+    );
+}
+function openPal() {
+  $('#palScrim').hidden = false;
+  $('#palIn').value = '';
+  palSel = 0;
+  renderPal();
+  $('#palIn').focus();
+}
+function closePal() {
+  $('#palScrim').hidden = true;
+}
+$('#openPal').onclick = openPal;
+$('#palIn').oninput = () => {
+  palSel = 0;
+  renderPal();
+};
+$('#palIn').onkeydown = (e) => {
+  const items = palItems($('#palIn').value);
+  if (e.key === 'ArrowDown') {
+    palSel = Math.min(items.length - 1, palSel + 1);
+    renderPal();
+    e.preventDefault();
+  }
+  if (e.key === 'ArrowUp') {
+    palSel = Math.max(0, palSel - 1);
+    renderPal();
+    e.preventDefault();
+  }
+  if (e.key === 'Enter' && items[palSel]) {
+    closePal();
+    items[palSel].run();
+  }
+};
+$('#palScrim').onclick = (e) => {
+  if (e.target.id === 'palScrim') closePal();
+};
+if (!/Mac/.test(navigator.platform)) $('#palKbd').textContent = 'Ctrl K';
+
+// ---------- navigation and keys ----------
+
+const narrow = () => matchMedia('(max-width: 1100px)').matches;
+function select(key) {
+  S.view = 'worktrees';
+  S.selected = key;
+  render();
+  loadDetail(key);
+}
+function go(view) {
+  S.view = view;
+  if (view === 'worktrees') S.selected = narrow() ? null : S.selected || ws()[0]?.key || null;
+  render();
+  if (view !== 'worktrees') loadView(view);
+}
+async function reloadConfig() {
+  try {
+    const r = await post('/api/reload');
+    S.meta = null;
+    toast(r.configError ? `Still broken: ${esc(r.configError)}` : 'Config loaded');
+    refresh();
+  } catch (e) {
+    fail(e);
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  const typing = /INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName ?? '');
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    openPal();
+    return;
+  }
+  if (e.key === 'Escape') {
+    document.body.classList.remove('navopen');
+    closePal();
+    closeNew();
+    if (!modalBusy) $('#rmScrim').hidden = true;
+    $('#menu').hidden = true;
+    $('#vsc').hidden = true;
+    return;
+  }
+  if (typing || e.metaKey || e.ctrlKey || e.altKey || !$('#newScrim').hidden || !$('#palScrim').hidden || !$('#rmScrim').hidden) return;
+  if (e.key === 'c') {
+    e.preventDefault();
+    openNew();
+  }
+  if (e.key === 'p') go('ports');
+  if (e.key === 'e' && S.view === 'worktrees' && cur()) {
+    e.preventDefault();
+    openVsc($('#vscBtn'), cur());
+  }
+  if (e.key === 't' && S.view === 'worktrees' && cur()) {
+    e.preventDefault();
+    const w = cur();
+    if (w.state === 'running') act(w, 'test');
+    else toast(!hasStack(w) ? `${esc(w.key)} has no stack, so there are no tests to run` : `Start ${esc(w.key)}’s stack first; then T runs its tests`);
+  }
+  if (e.key === '?') {
+    e.preventDefault();
+    openKeys();
+  }
+  if ((e.key === 'j' || e.key === 'k') && S.view === 'worktrees') {
+    const list = ws();
+    const i = list.findIndex((w) => w.key === S.selected);
+    const n = list[Math.min(list.length - 1, Math.max(0, i + (e.key === 'j' ? 1 : -1)))];
+    if (n) select(n.key);
+  }
+});
+document.querySelectorAll('.nav[data-view]').forEach((b) => (b.onclick = () => go(b.dataset.view)));
+$('#docBtn').onclick = openDoctor;
+$('#keysBtn').onclick = openKeys;
+$('#mNew').onclick = () => openNew();
+
+function render(force = true) {
+  if (!S.st) return;
+  renderSide();
+  renderList();
+  if (force || detailSig() !== S.sig) renderDetail();
+  $('#paneDetail').classList.toggle('noprops', S.view !== 'worktrees' || !cur());
+  $('#app').classList.toggle('nosel', S.view === 'worktrees' && !S.selected);
+  $('#app').classList.toggle('vother', S.view !== 'worktrees');
+}
+
+// Keep focus on the same control across re-renders.
+const FOCUS_ATTRS = ['data-key', 'data-tab', 'data-rt', 'data-view', 'data-act', 'data-ch', 'data-fix', 'data-clr', 'data-prune'];
+function focusKey(el) {
+  if (!el || el === document.body || el === document.documentElement) return null;
+  if (el.id) return '#' + CSS.escape(el.id);
+  for (const a of FOCUS_ATTRS) if (el.hasAttribute(a)) return `[${a}="${CSS.escape(el.getAttribute(a))}"]`;
+  return null;
+}
+function keepFocus(fn) {
+  return (...args) => {
+    const k = focusKey(document.activeElement);
+    const sel = document.activeElement?.selectionStart;
+    fn(...args);
+    const lost = !document.activeElement || document.activeElement === document.body;
+    if (k && lost) {
+      const el = document.querySelector(k);
+      el?.focus();
+      if (el && sel != null && el.setSelectionRange) el.setSelectionRange(sel, sel);
+    }
+  };
+}
+render = keepFocus(render);
+renderDetail = keepFocus(renderDetail);
+
+function trapTab(root, e) {
+  if (e.key !== 'Tab') return;
+  const f = [...root.querySelectorAll('button, input, select, a[href], [tabindex]:not([tabindex="-1"])')].filter((x) => !x.disabled && !x.closest('[hidden]'));
+  if (!f.length) return;
+  const first = f[0];
+  const last = f[f.length - 1];
+  if (e.shiftKey && (document.activeElement === first || !root.contains(document.activeElement))) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && (document.activeElement === last || !root.contains(document.activeElement))) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+[
+  ['#rmScrim', '#rmBox'],
+  ['#menu', '#menu'],
+  ['#vsc', '#vsc'],
+].forEach(([wrapSel, boxSel]) => {
+  const wrap = $(wrapSel);
+  const box = $(boxSel);
+  if (boxSel === '#menu') box.setAttribute('role', 'menu');
+  box.addEventListener('keydown', (e) => {
+    if (boxSel === '#menu' && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+      e.preventDefault();
+      const items = [...box.querySelectorAll('button:not([disabled])')];
+      const i = items.indexOf(document.activeElement);
+      const n = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : (i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      items[n]?.focus();
+      return;
+    }
+    trapTab(box, e);
+  });
+  new MutationObserver(() => {
+    if (!wrap.hidden) {
+      if (boxSel === '#menu') box.querySelectorAll('button').forEach((b) => b.setAttribute('role', 'menuitem'));
+      if (!box.contains(document.activeElement)) {
+        wrap._opener = document.activeElement;
+        (box.querySelector('#mClose, input[type="radio"]:checked') || box.querySelector('button:not([disabled]), input:not([disabled]), select'))?.focus();
+      }
+    } else {
+      let o = wrap._opener;
+      wrap._opener = null;
+      if (!o || !document.contains(o) || o.closest('[hidden]')) o = document.querySelector('#moreBtn') || document.querySelector('#paneDetail button');
+      if (o && (!document.activeElement || document.activeElement === document.body || box.contains(document.activeElement))) o.focus();
+    }
+  }).observe(wrap, { attributes: true, attributeFilter: ['hidden', 'class'], childList: boxSel !== '#rmBox' });
+});
+$('.side').addEventListener('keydown', (e) => {
+  if (document.body.classList.contains('navopen')) trapTab($('.side'), e);
+});
+$('#navBtn').onclick = () => {
+  const o = document.body.classList.toggle('navopen');
+  $('#navBtn').setAttribute('aria-expanded', o);
+  if (o) $('#openPal').focus();
+};
+document.addEventListener('click', (e) => {
+  if (document.body.classList.contains('navopen') && (e.target.closest('.side .nav') || (!e.target.closest('.side') && !e.target.closest('#navBtn')))) {
+    document.body.classList.remove('navopen');
+    $('#navBtn').setAttribute('aria-expanded', 'false');
+  }
+});
+
+// Poll while visible; a running operation refreshes on its own when it ends.
+let polling = false;
+setInterval(async () => {
+  if (document.hidden || polling || !$('#newScrim').hidden) return;
+  polling = true;
+  await refresh();
+  polling = false;
+}, 5000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refresh();
+});
+refresh().then(() => get('/api/caches').then((c) => ((S.views.caches = c), S.st && renderSide())).catch(() => {}));

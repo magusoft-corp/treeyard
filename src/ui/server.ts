@@ -1,0 +1,376 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { extname, join, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { platform } from 'node:os';
+import { Project, type CreateInput } from '../core/project.js';
+import type { ProgressEvent } from '../core/journal.js';
+import { StepFailed } from '../core/journal.js';
+import * as M from '../core/machine.js';
+import { dockerInfo } from '../core/compose.js';
+import { limits } from '../core/config.js';
+import { start as spawnProc, which, quote } from '../core/exec.js';
+import { readJournal } from '../core/journal.js';
+import type { Runtime } from '../core/registry.js';
+
+const UI_DIR = fileURLToPath(new URL('../../ui/', import.meta.url));
+const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+
+type OpEvent = ProgressEvent | { type: 'line'; line: string } | { type: 'result'; data: unknown };
+
+interface Op {
+  id: string;
+  kind: string;
+  key?: string;
+  events: OpEvent[];
+  listeners: Set<(e: OpEvent) => void>;
+  done: boolean;
+  ok?: boolean;
+  abort: AbortController;
+}
+
+export interface ServeOptions {
+  port: number;
+  open: boolean;
+  host?: string;
+  token?: string;
+  quiet?: boolean;
+}
+
+export async function serve(initial: Project, o: ServeOptions) {
+  let project = initial;
+  const reload = async () => {
+    project = await Project.open(initial.root);
+    return project;
+  };
+  const token = o.token ?? randomBytes(24).toString('hex');
+  const ops = new Map<string, Op>();
+  let port = o.port;
+  let mem: { limit: number; used: number; perStack: Record<string, number> } = { limit: 0, used: 0, perStack: {} };
+  let memAt = 0;
+  const refreshMem = async () => {
+    memAt = Date.now();
+    mem = await M.memory().catch(() => mem);
+  };
+  let upd: Awaited<ReturnType<typeof M.checkUpdate>> | null = null;
+  let updAt = 0;
+  const updateInfo = () => {
+    if (Date.now() - updAt > 3600_000) {
+      updAt = Date.now();
+      M.checkUpdate(project).then((u) => (upd = u), () => {});
+    }
+    return upd;
+  };
+  const memory = () => {
+    if (Date.now() - memAt > 8000) void refreshMem();
+    return mem;
+  };
+
+  const newOp = (kind: string, key: string | undefined, fn: (emit: (e: OpEvent) => void, signal: AbortSignal) => Promise<unknown>): Op => {
+    const op: Op = { id: randomBytes(8).toString('hex'), kind, key, events: [], listeners: new Set(), done: false, abort: new AbortController() };
+    const emit = (e: OpEvent) => {
+      op.events.push(e);
+      if (op.events.length > 5000) op.events.splice(0, op.events.length - 5000);
+      for (const l of op.listeners) l(e);
+    };
+    ops.set(op.id, op);
+    fn(emit, op.abort.signal).then(
+      (data) => {
+        op.ok = true;
+        if (!op.events.some((e) => e.type === 'done')) emit({ type: 'done', ok: true, logFile: '' });
+        emit({ type: 'result', data: data ?? null });
+      },
+      (err: Error) => {
+        op.ok = false;
+        const logFile = err instanceof StepFailed ? err.logFile : '';
+        if (!op.events.some((e) => e.type === 'done')) emit({ type: 'done', ok: false, error: err.message, logFile });
+        emit({ type: 'result', data: { error: err.message } });
+      },
+    ).finally(() => {
+      op.done = true;
+      setTimeout(() => ops.delete(op.id), 30 * 60_000);
+    });
+    return op;
+  };
+
+  const lineOp = (kind: string, key: string, fn: (line: (l: string) => void, signal: AbortSignal) => Promise<unknown>) =>
+    newOp(kind, key, (emit, signal) => fn((l) => emit({ type: 'line', line: l }), signal));
+
+  const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+
+  const authed = (req: IncomingMessage): boolean => {
+    const cookie = /(?:^|;\s*)ty_session=([a-f0-9]+)/.exec(req.headers.cookie ?? '')?.[1] ?? '';
+    const a = Buffer.from(cookie);
+    const b = Buffer.from(token);
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
+
+  const send = (res: ServerResponse, status: number, body: unknown) => {
+    const text = JSON.stringify(body);
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(text);
+  };
+
+  const readBody = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
+    let s = '';
+    for await (const chunk of req) {
+      s += chunk;
+      if (s.length > 1e6) throw new Error('Body too large');
+    }
+    return s ? JSON.parse(s) : {};
+  };
+
+  const sse = (res: ServerResponse) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+    res.on('error', () => {});
+    return (data: unknown) => {
+      if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(data)}\n\n`);
+    };
+  };
+
+  const state = async () => {
+    const p = project;
+    const docker = await dockerInfo();
+    const ws = p.loaded && docker.ok ? await p.list({ git: false }) : p.loaded ? await p.list({ git: false }).catch(() => []) : [];
+    const attention: Array<{ kind: string; text: string; key?: string }> = [];
+    const trust = p.loaded ? await p.trustReview() : null;
+    const recs = p.loaded ? await p.records() : [];
+    const merged: string[] = [];
+    for (const r of recs) if (await p.mergedState(r).catch(() => false)) merged.push(r.key);
+    const failed = ws.filter((w) => w.state === 'failed' || w.state === 'removing');
+    const m = docker.ok ? memory() : { limit: 0, used: 0, perStack: {} };
+    const orphanList = docker.ok ? await M.orphans() : [];
+    const update = updateInfo();
+    return {
+      version: await M.treeyardVersion(),
+      project: { name: p.name, root: p.root, wsDir: p.loaded ? p.wsDir : null, configError: p.configError, ty: await p.ty(), tracker: p.loaded?.config.tracker ?? null },
+      docker: docker.ok ? { ok: true, version: docker.version, os: docker.os } : { ok: false, error: docker.error },
+      workspaces: ws,
+      merged,
+      failed: failed.map((w) => w.key),
+      trust: trust ? { trusted: trust.trusted, firstTime: trust.firstTime, changes: trust.changes } : null,
+      memory: m,
+      limits: p.loaded ? limits(p.loaded.config) : null,
+      orphans: orphanList.length,
+      update,
+      ops: [...ops.values()].filter((x) => !x.done).map((x) => ({ id: x.id, kind: x.kind, key: x.key })),
+      attention,
+      settings: await M.readSettings(),
+    };
+  };
+
+  const route = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
+    const p = project;
+    const m = req.method ?? 'GET';
+    const path = url.pathname;
+    const body = m === 'POST' ? await readBody(req) : {};
+    const wsm = /^\/api\/workspaces\/([^/]+)(?:\/([a-z-]+))?$/.exec(path);
+    const key = wsm ? decodeURIComponent(wsm[1]) : '';
+    const action = wsm?.[2] ?? '';
+
+    if (path === '/api/state' && m === 'GET') return send(res, 200, await state());
+    if (path === '/api/reload' && m === 'POST') {
+      await reload();
+      return send(res, 200, { ok: true, configError: project.configError });
+    }
+    if (path === '/api/new' && m === 'GET') {
+      const c = p.config;
+      const mem = memory();
+      return send(res, 200, {
+        base: c.base ?? 'main',
+        wsDir: p.wsDir,
+        rootBases: await p.bases('root'),
+        repos: await Promise.all(Object.entries(c.repos ?? {}).map(async ([name, r]) => ({ name, path: r.path, base: r.base ?? c.base ?? 'main', bases: await p.bases(name).catch(() => [r.base ?? c.base ?? 'main']), services: r.services ?? [], available: await p.repoAvailable(name) }))),
+        services: Object.entries(c.compose?.services ?? {}).map(([name, s]) => ({ name, optional: s.optional ?? null, host: !!s.host, memory: s.memory ?? null })),
+        memoryFree: mem.limit ? Math.max(0, mem.limit - mem.used) : null,
+        cache: c.cache ?? true,
+        ty: await p.ty(),
+      });
+    }
+    if (path === '/api/plan' && m === 'POST') return send(res, 200, await p.plan(body as unknown as CreateInput));
+    if (path === '/api/workspaces' && m === 'POST') {
+      const input = body as unknown as CreateInput;
+      const op = newOp('create', input.key, (emit, signal) => p.create(input, emit, signal));
+      return send(res, 202, { op: op.id });
+    }
+    const opm = /^\/api\/ops\/([a-f0-9]+)(?:\/(events|cancel))?$/.exec(path);
+    if (opm) {
+      const op = ops.get(opm[1]);
+      if (!op) return send(res, 404, { error: 'No such operation' });
+      if (opm[2] === 'cancel' && m === 'POST') {
+        op.abort.abort();
+        return send(res, 200, { ok: true });
+      }
+      if (opm[2] === 'events') {
+        const write = sse(res);
+        for (const e of op.events) write(e);
+        if (op.done || op.events.some((e) => e.type === 'result')) return void res.end();
+        const l = (e: OpEvent) => {
+          write(e);
+          if (e.type === 'result') {
+            op.listeners.delete(l);
+            res.end();
+          }
+        };
+        op.listeners.add(l);
+        req.on('close', () => op.listeners.delete(l));
+        return;
+      }
+      return send(res, 200, { id: op.id, kind: op.kind, key: op.key, done: op.done, ok: op.ok });
+    }
+    if (wsm) {
+      if (!action && m === 'GET') {
+        const st = await p.status(key);
+        const env = await p.env(key).catch(() => null);
+        return send(res, 200, { ...st, env, tracker: p.loaded?.config.tracker?.replace('{key}', encodeURIComponent(key)) ?? null });
+      }
+      if (action === 'remove-plan' && m === 'GET') return send(res, 200, await p.removePlan(key));
+      if (action === 'env' && m === 'GET') return send(res, 200, await p.env(key));
+      if (action === 'journal' && m === 'GET') return send(res, 200, await readJournal(p.config.name, key));
+      if (action === 'logs' && m === 'GET') {
+        const write = sse(res);
+        const ac = new AbortController();
+        req.on('close', () => ac.abort());
+        const service = url.searchParams.get('service') || undefined;
+        await p.logs(key, service, { follow: url.searchParams.get('follow') === '1', tail: 300 }, (l) => write({ line: l }), ac.signal).catch((e: Error) => write({ error: e.message }));
+        write({ end: true });
+        return void res.end();
+      }
+      if (m !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+      switch (action) {
+        case 'start':
+          return send(res, 202, { op: lineOp('start', key, (line) => p.start(key, { cache: body.cache as boolean | undefined, force: !!body.force }, line)).id });
+        case 'stop':
+          return send(res, 202, { op: lineOp('stop', key, (line) => p.stop(key, line)).id });
+        case 'seed':
+          return send(res, 202, { op: lineOp('seed', key, (line) => p.seed(key, line)).id });
+        case 'test':
+          return send(res, 202, { op: lineOp('test', key, (line, signal) => p.test(key, String(body.pattern ?? ''), line, signal)).id });
+        case 'check':
+          return send(res, 202, { op: lineOp('check', key, (line, signal) => p.check(key, line, signal)).id });
+        case 'fetch':
+          return send(res, 200, { repos: await p.fetch(key) });
+        case 'resume':
+          return send(res, 202, { op: newOp('create', key, (emit, signal) => p.resumeCreate(key, emit, signal)).id });
+        case 'rollback':
+          return send(res, 202, { op: newOp('rollback', key, (emit) => p.rollbackCreate(key, emit)).id });
+        case 'remove':
+          return send(res, 202, { op: newOp('remove', key, (emit) => p.remove(key, { resume: !!body.resume }, emit)).id });
+        case 'add-repo':
+          return send(res, 202, { op: newOp('add-repo', key, (emit) => p.addRepo(key, body as never, emit)).id });
+        case 'set':
+          return send(res, 200, await p.setRuntime(key, String(body.service), body.runtime as Runtime));
+        case 'cache':
+          return send(res, 200, await p.setCache(key, !!body.cache));
+        case 'trust':
+          await p.trust(await p.record(key));
+          return send(res, 200, { ok: true });
+        case 'code': {
+          const mode = body.mode === 'folder' ? 'folder' : 'workspace';
+          if (mode === 'workspace') await p.codeWorkspaceFile(key);
+          const argv = await p.codeCommand(key, mode, !!body.reuse, body.repo as string | undefined);
+          const code = await which('code');
+          if (code && body.open) spawnProc(argv).unref();
+          return send(res, 200, { command: quote(argv), codePath: code, opened: !!(code && body.open) });
+        }
+        case 'agent': {
+          const a = await p.agentCommand(key);
+          return send(res, 200, { command: `cd ${quote([a.cwd])} && ${quote(a.argv)}`, cwd: a.cwd });
+        }
+      }
+      return send(res, 404, { error: 'Unknown action' });
+    }
+    if (path === '/api/ports' && m === 'GET') return send(res, 200, await M.portsOverview(p));
+    if (path === '/api/main' && m === 'GET') return send(res, 200, await M.mainStack(p));
+    if (path === '/api/orphans' && m === 'GET') return send(res, 200, await M.orphans());
+    if (path === '/api/orphans/prune' && m === 'POST') {
+      await M.pruneOrphan(String(body.project));
+      return send(res, 200, { ok: true });
+    }
+    if (path === '/api/caches' && m === 'GET') return send(res, 200, { rows: await M.caches(p), enabled: p.loaded?.config.cache ?? true });
+    if (path === '/api/caches/remove' && m === 'POST') {
+      for (const id of (body.ids as string[]) ?? []) await M.removeCache(p, id);
+      return send(res, 200, { ok: true });
+    }
+    if (path === '/api/doctor' && m === 'GET') return send(res, 200, await M.doctor(p));
+    if (path === '/api/trust' && m === 'GET') return send(res, 200, p.loaded ? await p.trustReview() : null);
+    if (path === '/api/trust' && m === 'POST') {
+      await p.trust();
+      return send(res, 200, { ok: true });
+    }
+    if (path === '/api/updates' && m === 'GET') {
+      upd = await M.checkUpdate(p, url.searchParams.get('force') === '1');
+      updAt = Date.now();
+      return send(res, 200, upd);
+    }
+    if (path === '/api/settings' && m === 'POST') return send(res, 200, await M.writeSettings(body as never));
+    if (path === '/api/housekeep' && m === 'POST') return send(res, 200, await M.housekeep(p, { stopIdle: false }));
+    return send(res, 404, { error: 'Not found' });
+  };
+
+  const server = createServer(async (req, res) => {
+    try {
+      const host = req.headers.host ?? '';
+      if (!allowedHosts().has(host)) {
+        res.writeHead(421, { 'content-type': 'text/plain' });
+        return res.end('Unknown host');
+      }
+      const origin = req.headers.origin;
+      if (origin && !allowedHosts().has(origin.replace(/^http:\/\//, ''))) {
+        res.writeHead(403, { 'content-type': 'text/plain' });
+        return res.end('Cross-origin requests are not allowed');
+      }
+      const url = new URL(req.url ?? '/', `http://${host}`);
+      res.setHeader('x-content-type-options', 'nosniff');
+      res.setHeader('referrer-policy', 'no-referrer');
+      if (url.pathname === '/' && url.searchParams.get('t')) {
+        if (url.searchParams.get('t') !== token) {
+          res.writeHead(403);
+          return res.end('Wrong session token; start it again with ty ui');
+        }
+        res.writeHead(302, { 'set-cookie': `ty_session=${token}; HttpOnly; SameSite=Strict; Path=/`, location: '/' });
+        return res.end();
+      }
+      if (!authed(req)) {
+        res.writeHead(401, { 'content-type': 'text/html; charset=utf-8' });
+        return res.end('<!doctype html><title>Treeyard</title><p style="font:14px system-ui;padding:24px">This session is locked. Open the link that <code>ty ui</code> printed.</p>');
+      }
+      if (url.pathname.startsWith('/api/')) {
+        if (req.method === 'POST' && !String(req.headers['content-type'] ?? '').startsWith('application/json')) return send(res, 415, { error: 'Expected JSON' });
+        return await route(req, res, url);
+      }
+      const file = url.pathname === '/' ? 'index.html' : normalize(url.pathname).replace(/^\/+/, '');
+      if (file.includes('..')) return send(res, 400, { error: 'Bad path' });
+      const data = await readFile(join(UI_DIR, file)).catch(() => null);
+      if (!data) return send(res, 404, { error: 'Not found' });
+      res.writeHead(200, {
+        'content-type': TYPES[extname(file)] ?? 'application/octet-stream',
+        'cache-control': 'no-store',
+        'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+      });
+      res.end(data);
+    } catch (e) {
+      if (!res.headersSent) send(res, 500, { error: (e as Error).message });
+      else res.end();
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, o.host ?? '127.0.0.1', () => resolve());
+  });
+  port = (server.address() as { port: number }).port;
+  void refreshMem();
+  const link = `http://127.0.0.1:${port}/?t=${token}`;
+  if (!o.quiet) console.log(`Treeyard UI for ${project.name}: ${link}\nPress Ctrl+C to stop.`);
+  if (o.open) {
+    const opener = platform() === 'darwin' ? 'open' : 'xdg-open';
+    if (await which(opener)) spawnProc([opener, link]).on('error', () => {}).unref();
+  }
+  const hk = setInterval(() => {
+    if (project.loaded) M.housekeep(project).catch(() => {});
+  }, 5 * 60_000);
+  hk.unref();
+  return { server, port, token, link, close: () => new Promise<void>((r) => server.close(() => r())) };
+}
