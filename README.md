@@ -14,7 +14,7 @@ Each project describes itself in a committed `treeyard.config.ts`; Treeyard know
 
 ## Requirements
 
-- Linux or macOS (x64 or arm64).
+- Linux on x64, or macOS on Apple silicon (arm64). Linux on arm64 and macOS on Intel aren't supported yet.
 - Node.js 22.12 or newer.
 - Git 2.38 or newer.
 - Docker with Compose v2.24 or newer (Docker Desktop, OrbStack or Colima all work).

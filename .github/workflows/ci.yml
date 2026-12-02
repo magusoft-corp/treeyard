@@ -14,9 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux x64 and arm64 run the Docker and browser tests too; macOS runners have no Docker,
-        # so they run everything that doesn't need it (unit, git layout, CLI, UI server).
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        # Supported for now: Linux x64 and macOS arm64. Linux also runs the Docker and browser tests;
+        # macOS runners have no Docker, so they run everything that doesn't need it (unit, git layout, CLI, UI server).
+        os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

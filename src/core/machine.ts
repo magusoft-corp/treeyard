@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
+import { arch, platform } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import * as C from './compose.js';
 import { limits, portOffsets } from './config.js';
@@ -200,6 +201,9 @@ export interface DoctorCheck {
 
 export async function doctor(p: Project | null): Promise<DoctorCheck[]> {
   const out: DoctorCheck[] = [];
+  const plat = `${platform()}/${arch()}`;
+  const supported = plat === 'linux/x64' || plat === 'darwin/arm64';
+  out.push(supported ? { name: 'Platform', ok: true, detail: plat } : { name: 'Platform', ok: true, warn: true, detail: `${plat} isn’t supported yet; Treeyard is tested on Linux x64 and macOS arm64` });
   const info = await C.dockerInfo();
   out.push(info.ok ? { name: 'Docker', ok: true, detail: `running, ${info.version} · ${info.os}` } : { name: 'Docker', ok: false, detail: info.error, fix: 'Start Docker Desktop, OrbStack or Colima' });
   const cv = await C.composeVersion();

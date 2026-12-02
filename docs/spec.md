@@ -162,7 +162,7 @@ Every reuse is visible, and one switch turns it off.
 
 ## Constraints
 
-- **Linux and macOS,** Intel and Apple silicon; both are tested in CI.
+- **Linux and macOS,** both tested in CI. For now Linux on x64 and macOS on Apple silicon only; Linux on arm64 and macOS on Intel come later.
 - **Installs from npm,** in a project or globally, with no Rust or other toolchain needed to use it.
 - **Runs on the host, outside Docker,** so it keeps working when a stack is broken; it calls the `git` and `docker compose` command-line tools, so Docker Desktop, OrbStack and Colima all work.
 - **One shared core** behind the CLI and the UI, so both always behave the same.
