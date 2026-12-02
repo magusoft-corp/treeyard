@@ -1,0 +1,36 @@
+# Each workspace gets its own copy of this stack; Treeyard sets the ${...} variables.
+services:
+  api:
+    image: ${API_IMAGE}
+    environment:
+      REDIS_URL: redis://cache:6379
+    ports: ["127.0.0.1:${API_PORT}:3000"]
+    depends_on: [cache]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 1s
+      retries: 30
+
+  web:
+    image: node:22-alpine
+    working_dir: /app
+    command: ["node", "server.js"]
+    environment:
+      API_URL: http://api:3000
+    volumes: ["./services/web:/app:ro"]
+    ports: ["127.0.0.1:${WEB_PORT}:8080"]
+
+  worker:
+    image: ${API_IMAGE}
+    command: ["node", "worker.js"]
+    environment:
+      REDIS_URL: redis://cache:6379
+    depends_on: [cache]
+
+  cache:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:${CACHE_PORT}:6379"]
+    volumes: ["cache-data:/data"]
+
+volumes:
+  cache-data: {}

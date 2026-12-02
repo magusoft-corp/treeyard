@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Example Shop</title>
+<h1>Example Shop</h1>
+<p id="out">Loading…</p>
+<script>
+  fetch('/api/visits')
+    .then((r) => r.text())
+    .then((t) => (document.getElementById('out').textContent = t));
+</script>
