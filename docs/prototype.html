@@ -1,0 +1,1411 @@
+<title>Treeyard</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: app sidebar | list pane | detail (content + properties column); collapses to one column on phones */
+:root {
+  --bg: #fcfcfd; --side: #f5f5f7; --raise: #ffffff; --hover: #efeff2; --sel: #e9eaf3;
+  --line: #e7e7ea; --line-2: #dcdce1; --fg: #1d1e22; --fg-2: #4a4d55; --muted: #676b74;
+  --accent: #4f5bc4; --accent-fg: #ffffff;
+  --green: #2a8a5d; --yellow: #8a6400; --red: #c0392b; --grey: #9a9ea6; --blue: #4c8bf5;
+  --term: #f6f6f8; --term-fg: #2a2c31; --shadow: 0 8px 30px rgb(20 20 30 / .12), 0 0 0 1px var(--line);
+  --sans: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #101113; --side: #0b0c0d; --raise: #17181b; --hover: #1c1d21; --sel: #22232a;
+  --line: #222328; --line-2: #2c2e34; --fg: #eeeff1; --fg-2: #b4b7bf; --muted: #8d919b;
+  --accent: #7c85e8; --accent-fg: #0b0c0d;
+  --green: #4cb782; --yellow: #e2b340; --red: #eb5757; --grey: #6f737c; --blue: #6ea0ff;
+  --term: #0b0c0d; --term-fg: #c9ccd3; --shadow: 0 12px 40px rgb(0 0 0 / .55), 0 0 0 1px var(--line-2); color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #101113; --side: #0b0c0d; --raise: #17181b; --hover: #1c1d21; --sel: #22232a;
+  --line: #222328; --line-2: #2c2e34; --fg: #eeeff1; --fg-2: #b4b7bf; --muted: #8d919b;
+  --accent: #7c85e8; --accent-fg: #0b0c0d;
+  --green: #4cb782; --yellow: #e2b340; --red: #eb5757; --grey: #6f737c; --blue: #6ea0ff;
+  --term: #0b0c0d; --term-fg: #c9ccd3; --shadow: 0 12px 40px rgb(0 0 0 / .55), 0 0 0 1px var(--line-2); color-scheme: dark }
+* { box-sizing: border-box }
+html, body { height: 100% }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 var(--sans); -webkit-font-smoothing: antialiased; font-feature-settings: "cv11", "ss01" }
+button, input, select { font: inherit; color: inherit }
+button { cursor: pointer }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 4px }
+.mono { font-family: var(--mono); font-size: 12px }
+.muted { color: var(--muted) }
+.app { display: grid; grid-template-columns: 220px 360px minmax(0, 1fr); height: 100%; padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px) }
+@media (max-width: 1100px) { .app { grid-template-columns: 200px minmax(0, 1fr) } .pane-list.has-detail { display: none } }
+@media (max-width: 720px) { .app { grid-template-columns: minmax(0, 1fr); height: auto } .side { display: none } .pane-list.has-detail { display: none } }
+
+/* sidebar */
+.side { background: var(--side); border-right: 1px solid var(--line); padding: 10px 8px; display: flex; flex-direction: column; gap: 2px; min-width: 0 }
+.ws { display: flex; align-items: center; gap: 8px; padding: 6px 8px; margin-bottom: 4px; font-weight: 600; border: 0; background: none; width: 100%; text-align: left; border-radius: 6px }
+.ws:hover { background: var(--hover) }
+.wrap td { white-space: normal }
+.note { font-size: 11.5px; color: var(--muted) }
+.ws .logo { width: 20px; height: 20px; border-radius: 5px; background: var(--accent); color: var(--accent-fg); display: grid; place-items: center; font-size: 11px; font-weight: 700 }
+.search { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--raise); color: var(--muted); margin-bottom: 8px; width: 100%; text-align: left }
+.kbd { font: 500 10.5px var(--sans); color: var(--muted); border: 1px solid var(--line-2); border-radius: 4px; padding: 0 4px; line-height: 16px; background: var(--raise) }
+.nav { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; border: 0; background: none; color: var(--fg-2); text-align: left; width: 100% }
+.nav:hover { background: var(--hover) }
+.nav[aria-current="page"] { background: var(--sel); color: var(--fg) }
+.nav .count { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums }
+.nav svg { flex: none; color: var(--muted) }
+.side .group { font-size: 11.5px; color: var(--muted); padding: 14px 8px 4px; font-weight: 500 }
+.side .foot { margin-top: auto; padding: 8px; font-size: 12px; color: var(--muted); display: grid; gap: 6px }
+.membar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden }
+.membar i { display: block; height: 100%; background: var(--fg-2) }
+.membar i.hot { background: var(--yellow) }
+
+/* list pane */
+.pane-list { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; min-height: 0 }
+.bar { height: 44px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--line) }
+.bar h1 { font-size: 13px; font-weight: 500; margin: 0 }
+.bar .sp { flex: 1 }
+.ibtn { border: 1px solid transparent; background: none; border-radius: 6px; height: 26px; padding: 0 8px; display: inline-flex; align-items: center; gap: 6px; color: var(--fg-2) }
+.ibtn:hover { background: var(--hover); color: var(--fg) }
+.btn { border: 1px solid var(--line-2); background: var(--raise); border-radius: 6px; height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-weight: 500 }
+.btn:hover { background: var(--hover) }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg) }
+.btn.primary:hover { filter: brightness(1.08) }
+.btn.danger { color: var(--red) }
+.btn[disabled] { opacity: .45; cursor: not-allowed }
+.scroll { overflow: auto; flex: 1; min-height: 0 }
+.ghead { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: var(--side); border-bottom: 1px solid var(--line); font-weight: 500; font-size: 12.5px; position: sticky; top: 0; z-index: 1 }
+.ghead .n { color: var(--muted); font-weight: 400 }
+.row { display: grid; grid-template-columns: 16px 92px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 0 16px; height: 40px; border: 0; border-bottom: 1px solid var(--line); background: none; width: 100%; text-align: left }
+.row:hover { background: var(--hover) }
+.row[aria-current="true"] { background: var(--sel) }
+.row .id { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12.5px; white-space: nowrap }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none }
+.row .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.row .r { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 12px }
+.chip { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border: 1px solid var(--line-2); border-radius: 999px; font-size: 11.5px; color: var(--fg-2); white-space: nowrap; background: var(--raise) }
+.chip .sq { width: 6px; height: 6px; border-radius: 2px }
+
+/* detail */
+.pane-detail { display: grid; grid-template-columns: minmax(0, 1fr) 280px; min-width: 0; min-height: 0 }
+@media (max-width: 1360px) { .pane-detail { grid-template-columns: minmax(0, 1fr) } .props { border-left: 0 !important; border-top: 1px solid var(--line) } }
+.pane-detail.hidden-mobile { }
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0 }
+.crumbs { display: flex; align-items: center; gap: 6px; color: var(--muted); min-width: 0 }
+.crumbs b { color: var(--fg); font-weight: 500 }
+.content { padding: 24px 24px 40px; overflow: auto; flex: 1; min-height: 0; display: grid; gap: 22px; align-content: start; grid-auto-rows: max-content }
+@media (max-width: 720px) { .content { padding: 16px max(16px, env(safe-area-inset-left, 0px)) 32px } }
+.title { font-size: 22px; font-weight: 600; letter-spacing: -.015em; margin: 0; text-wrap: balance }
+.sub { color: var(--fg-2); margin-top: 4px }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); overflow-x: auto }
+.tab { border: 0; background: none; padding: 8px 10px; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap }
+.tab:hover { color: var(--fg) }
+.tab[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--fg) }
+.sect { display: grid; gap: 8px }
+.sect h3 { font-size: 12px; font-weight: 500; color: var(--muted); margin: 0 }
+.table { width: 100%; border-collapse: collapse; font-size: 12.5px }
+.tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px }
+.table th { text-align: left; font-weight: 500; color: var(--muted); padding: 7px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; font-size: 12px }
+.table td { padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap }
+.table tr:last-child td { border-bottom: 0 }
+.table tr:hover td { background: var(--hover) }
+.seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 6px; padding: 1px; background: var(--side) }
+.seg button { border: 0; background: none; height: 22px; padding: 0 8px; border-radius: 4px; color: var(--muted); font-size: 12px }
+.seg button[aria-pressed="true"] { background: var(--raise); color: var(--fg); box-shadow: 0 0 0 1px var(--line-2) }
+.seg button[disabled] { opacity: .6; cursor: not-allowed }
+.portin { width: 64px; height: 24px; border: 1px solid var(--line-2); border-radius: 5px; background: var(--raise); padding: 0 6px; font: 12px var(--mono); font-variant-numeric: tabular-nums }
+.portin.bad { border-color: var(--red); color: var(--red) }
+.switch { width: 28px; height: 16px; border-radius: 999px; border: 0; background: var(--line-2); position: relative; padding: 0; vertical-align: middle }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; transition: transform .15s }
+.switch[aria-checked="true"] { background: var(--accent) }
+.switch[aria-checked="true"]::after { transform: translateX(12px) }
+@media (prefers-reduced-motion: reduce) { .switch::after { transition: none } }
+.link { color: var(--accent); text-decoration: none; border: 0; background: none; padding: 0 }
+.link:hover { text-decoration: underline }
+.callout { border: 1px solid var(--line-2); border-radius: 8px; padding: 10px 12px; display: flex; gap: 10px; align-items: flex-start; background: var(--raise) }
+.callout.warn { border-color: color-mix(in srgb, var(--yellow) 45%, var(--line)) }
+.callout.err { border-color: color-mix(in srgb, var(--red) 45%, var(--line)) }
+.callout .grow { flex: 1; min-width: 0 }
+.callout .acts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px }
+.term { background: var(--term); color: var(--term-fg); border: 1px solid var(--line); border-radius: 8px; padding: 12px; height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.55 var(--mono) }
+.term .g { color: var(--green) } .term .r { color: var(--red) } .term .d { color: var(--muted) }
+.inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap }
+.inline input.text { flex: 1 1 220px; min-width: 0; height: 28px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--raise); padding: 0 8px; font: 12px var(--mono) }
+.cli { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; min-width: 0 }
+.cli code { font: 12px var(--mono); color: var(--fg-2); overflow-x: auto; white-space: nowrap; min-width: 0 }
+.files { display: grid; gap: 2px }
+.files div { display: flex; gap: 10px; font: 12px var(--mono) }
+.files .m { color: var(--yellow); width: 10px }
+
+/* properties */
+.props { border-left: 1px solid var(--line); padding: 14px 16px; display: grid; gap: 14px; align-content: start; overflow: auto; min-width: 0 }
+.prop { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 8px; align-items: center; min-height: 26px }
+.prop .k { color: var(--muted) }
+.prop .v { min-width: 0; overflow-wrap: anywhere; display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+.props h4 { margin: 0; font-size: 12px; color: var(--muted); font-weight: 500; display: flex; align-items: center }
+.props { gap: 18px }
+.pgrp { display: grid; gap: 2px }
+.pgrp + .pgrp { border-top: 1px solid var(--line); padding-top: 14px }
+.attn { margin: 12px 16px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--raise) }
+.attn-h { display: flex; align-items: center; gap: 6px; padding: 8px 12px; font-size: 12px; font-weight: 500; color: var(--fg-2); border-bottom: 1px solid var(--line) }
+.attn-i { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 8px; align-items: start; padding: 8px 12px; font-size: 12.5px }
+.attn-i + .attn-i { border-top: 1px solid var(--line) }
+.table tr.grp td { background: var(--side); font-size: 11.5px; color: var(--muted); font-weight: 500; padding: 5px 10px }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px }
+.nw-run summary { cursor: pointer; font-size: 12.5px; color: var(--fg-2); list-style: none; display: flex; gap: 6px; align-items: center; padding: 6px 0 }
+.nw-run summary::-webkit-details-marker { display: none }
+.nw-run summary::before { content: "›"; color: var(--muted); transition: transform .15s; display: inline-block }
+.nw-run[open] summary::before { transform: rotate(90deg) }
+.nw-run[open] .nw-opts { margin-top: 4px }
+.nw-prog { display: grid; gap: 6px; font-size: 12.5px }
+.ready { border-color: color-mix(in srgb, var(--green) 45%, var(--line)) }
+@media (max-width: 720px) { .pane-detail .bar { height: auto; flex-wrap: wrap; padding: 8px 12px; row-gap: 8px } .pane-detail .crumbs { flex: 1 1 calc(100% - 48px) } .pane-detail .bar .sp { display: none } }
+.empty { display: grid; place-items: center; color: var(--muted); height: 100%; padding: 40px; text-align: center }
+
+/* modal, menu, palette */
+.scrim { position: fixed; inset: 0; background: rgb(0 0 0 / .32); display: grid; place-items: start center; padding: 12vh 16px 16px; z-index: 20 }
+.modal { width: min(620px, 100%); background: var(--raise); border-radius: 12px; box-shadow: var(--shadow); display: grid; grid-template-columns: minmax(0, 1fr); max-height: 80vh; overflow: auto }
+[hidden] { display: none !important }
+.nw { width: min(700px, 100%); max-height: calc(88vh - 24px); display: flex; flex-direction: column; overflow: hidden }
+.nw > .mh, .nw > .mf { flex: none }
+.nw > .mb { flex: 1 1 auto; min-height: 0; overflow: auto; padding-top: 2px }
+.nw-key input { color: var(--fg) }
+.nwf { border: 0; padding: 0; margin: 0; display: grid; gap: 10px; min-width: 0 }
+.nw-in { height: 28px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--bg); padding: 0 8px; font-size: 12px; min-width: 0; width: 100% }
+.nw-in.bad { border-color: var(--red) }
+.nw-key { display: grid; grid-template-columns: 52px 170px minmax(0, 1fr); gap: 8px; align-items: center; font-size: 12.5px; color: var(--muted) }
+.nw-sec { font-size: 11.5px; font-weight: 500; color: var(--muted); margin-top: 2px }
+.nw-rows { border: 1px solid var(--line); border-radius: 8px; min-width: 0 }
+.nw-row { display: grid; grid-template-columns: 150px minmax(0, 1fr) 168px; gap: 4px 8px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line); min-width: 0 }
+.nw-row:last-child { border-bottom: 0 }
+.nw-row .nw-msg { grid-column: 2 / -1; min-width: 0; overflow-wrap: anywhere }
+.nw-row select, .nw-opt select { height: 28px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--bg); font-size: 12px; min-width: 0; width: 100% }
+.nw-name { display: flex; gap: 8px; align-items: center; min-width: 0; font-size: 12.5px }
+.nw-row.off .nw-in, .nw-row.off select { opacity: .5 }
+.nw-row.off .nw-msg { color: var(--muted) }
+.nw-opts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px }
+.nw-opt { display: grid; gap: 3px; font-size: 12px; color: var(--muted); min-width: 0 }
+.nw-sum { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: 12px; display: grid; gap: 3px; background: var(--side); color: var(--fg-2); overflow-wrap: anywhere }
+.nw-sum .err { color: var(--red) }
+.nw-cli { display: flex; gap: 8px; align-items: center; min-width: 0; font-size: 12px }
+.nw-cli code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font: 11.5px var(--mono); color: var(--fg-2); background: var(--side); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px }
+.nw .mf { flex-wrap: wrap; row-gap: 8px }
+.nw-sim { display: flex; gap: 4px; align-items: center }
+@media (max-width: 600px) {
+  .scrim { padding: 8px }
+  .nw { max-height: calc(100vh - 16px) }
+  .nw-row { grid-template-columns: minmax(0, 1fr) }
+  .nw-row .nw-msg, .nw-row > .note { grid-column: 1 !important }
+  .nw-sim { flex-basis: 100% }
+  .nw-opts { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .nw-key { grid-template-columns: 52px minmax(0, 1fr) } .nw-key .note { grid-column: 1 / -1 }
+}
+.modal .mh { display: flex; align-items: center; gap: 8px; padding: 12px 16px; color: var(--muted); font-size: 12.5px }
+.modal .mb { padding: 0 16px 12px; display: grid; gap: 12px }
+.modal .mt { border: 0; background: none; font-size: 18px; font-weight: 600; padding: 0; width: 100% }
+.modal .mt:focus-visible { outline: none }
+.modal .mf { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); flex-wrap: wrap }
+.modal .mf .sp { flex: 1 }
+.fieldrow { display: flex; flex-wrap: wrap; gap: 6px }
+.pick { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--raise); font-size: 12.5px; color: var(--fg-2) }
+.pick select { border: 0; background: none; padding: 0; outline: none }
+.repos { border: 1px solid var(--line); border-radius: 8px }
+.repos .rr { display: grid; grid-template-columns: 18px 120px minmax(0, 1fr); gap: 8px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line) }
+.repos .rr:last-child { border-bottom: 0 }
+.repos .rr4 { grid-template-columns: 18px 120px minmax(0, 1fr) 150px }
+.repos select { height: 26px; border: 1px solid var(--line-2); border-radius: 5px; background: var(--bg); font-size: 12px; min-width: 0 }
+@media (max-width: 560px) { .repos .rr4 { grid-template-columns: 18px minmax(0, 1fr) } .repos .rr4 > :nth-child(n+3) { grid-column: 2 / -1 } }
+.repos input[type="text"] { height: 26px; border: 1px solid var(--line-2); border-radius: 5px; background: var(--bg); padding: 0 8px; font: 12px var(--mono); min-width: 0; width: 100% }
+.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px }
+.steps li { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 12.5px }
+.steps li.doing, .steps li.done { color: var(--fg) }
+.spin { animation: spin .8s linear infinite } @keyframes spin { to { transform: rotate(360deg) } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none } }
+.menu { position: fixed; z-index: 25; background: var(--raise); border-radius: 8px; box-shadow: var(--shadow); padding: 4px; min-width: 200px; display: grid }
+.menu button, .pal-item { border: 0; background: none; text-align: left; padding: 6px 8px; border-radius: 5px; display: flex; align-items: center; gap: 8px; width: 100% }
+.menu button:hover, .pal-item:hover, .pal-item[aria-selected="true"] { background: var(--hover) }
+.menu .danger { color: var(--red) }
+.menu .kbd, .pal-item .kbd { margin-left: auto }
+.pal { width: min(560px, 100%); background: var(--raise); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden }
+.pal input { width: 100%; border: 0; border-bottom: 1px solid var(--line); background: none; padding: 14px 16px; font-size: 15px; outline: none }
+.pal .list { max-height: 320px; overflow: auto; padding: 6px }
+.toast { position: fixed; right: max(16px, env(safe-area-inset-right, 0px)); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); background: var(--raise); box-shadow: var(--shadow); padding: 10px 14px; border-radius: 8px; z-index: 30; display: flex; gap: 8px; align-items: center; max-width: calc(100% - 32px) }
+.vsc { width: min(400px, calc(100vw - 16px)); padding: 12px; gap: 10px }
+.vsc h5 { margin: 0; font-size: 13px; font-weight: 600 }
+.vsc .opt { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 2px 8px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; cursor: pointer }
+.vsc .opt:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent) }
+.vsc .opt small { grid-column: 2; color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere }
+.vsc .cmd { display: flex; gap: 6px; align-items: center; background: var(--side); border: 1px solid var(--line); border-radius: 6px; padding: 4px 4px 4px 8px; min-width: 0 }
+.vsc .cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font: 11.5px var(--mono); color: var(--fg-2) }
+.vsc .status { font-size: 12px; display: flex; gap: 6px; align-items: flex-start }
+.vsc .row2 { display: flex; gap: 6px; flex-wrap: wrap; align-items: center }
+.vsc label.chk { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--fg-2) }
+.vsc .proto { border-top: 1px dashed var(--line-2); padding-top: 8px; display: flex; gap: 8px; align-items: center; font-size: 11.5px; color: var(--muted) }
+.example { font-size: 11px; color: var(--muted); border: 1px dashed var(--line-2); border-radius: 4px; padding: 0 6px }
+
+/* audit fixes */
+.seg button { height: 26px }
+.switch::before { content: ""; position: absolute; inset: -6px -4px }
+.link { padding: 3px 1px; margin: -3px -1px; border-radius: 3px }
+input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent) }
+.vsc .btn, .vsc .cmd .btn { width: auto; flex: none }
+.vsc { max-height: calc(100vh - 16px); overflow: auto }
+.pane-detail.noprops { grid-template-columns: minmax(0, 1fr) }
+.table td { white-space: normal; overflow-wrap: break-word }
+.vsc .switch { width: 28px; flex: none }
+@media (max-width: 1100px) { .app.nosel .pane-detail { display: none } }
+.table td .seg, .table td .chip, .table td .portin, .table td .switch { white-space: nowrap; overflow-wrap: normal }
+.btn.danger.solid { background: var(--red); border-color: var(--red); color: #fff }
+.toast { gap: 10px }
+.toast .ibtn { height: 22px; padding: 0 6px }
+.perr { color: var(--red); font-size: 11.5px; margin-top: 3px; white-space: normal }
+.pal-group { font-size: 11px; color: var(--muted); padding: 8px 8px 2px; font-weight: 500 }
+.mtop { display: none }
+@media (min-width: 1101px) { .app { grid-template-columns: 220px 320px minmax(0, 1fr) } }
+@media (max-width: 720px) {
+  .side { display: none }
+  body.navopen .side { display: flex; position: fixed; inset: 0 auto 0 0; width: min(300px, 86vw); z-index: 40; box-shadow: var(--shadow); overflow: auto }
+  body.navopen::after { content: ""; position: fixed; inset: 0; background: rgb(0 0 0 / .3); z-index: 39 }
+  .mtop { display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--side); position: sticky; top: 0; z-index: 10 }
+  .mtop .ibtn { height: 40px; min-width: 40px; justify-content: center }
+}
+@media (pointer: coarse) {
+  .btn, .ibtn { min-height: 44px } .seg button { height: 36px } .switch::before { inset: -14px -8px } .link { padding: 10px 2px; margin: -10px -2px }
+  .nav { min-height: 44px } .row { height: 48px }
+}
+
+.table tr.offrow td { color: var(--muted) }
+.table tr.offrow .note { color: var(--muted) }
+.row[aria-current="true"] .id { color: var(--fg-2) }
+.term .g { color: #1f7a50 }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .term .g { color: var(--green) } }
+:root[data-theme="dark"] .term .g { color: var(--green) }
+.table td:has(> .link), .table td:has(> .portin), .table td:has(> .switch) { white-space: nowrap }
+@media (max-width: 720px) {
+  .app.vother .pane-detail { order: 1 } .app.vother .pane-list { order: 2; border-top: 1px solid var(--line) }
+  .table, .table tbody, .table tr, .table td { display: block }
+  .table thead { display: none }
+  .table tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 12px; border-bottom: 1px solid var(--line) }
+  .table tr:last-child { border-bottom: 0 }
+  .table td { padding: 0; border: 0 }
+  .table td:first-child { flex-basis: 100%; font-weight: 500 }
+  .table tr.grp { padding: 6px 12px }
+  .table tr:hover td { background: none }
+}
+@media (pointer: coarse) { .tab { min-height: 44px } .seg button { height: 44px } .portin { height: 44px } .link { min-height: 44px; display: inline-flex; align-items: center; padding: 0 2px; margin: 0 } }
+.table tr.grp td { white-space: normal }
+.nav[aria-current="page"] .count { color: var(--fg-2) }
+
+.btn.sm { height: 26px; padding: 0 9px; font-size: 12px; font-weight: 500 }
+.rb { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--fg-2); border: 1px solid var(--line-2); border-radius: 999px; padding: 0 6px; height: 18px }
+.more summary { cursor: pointer; color: var(--accent); font-size: 12.5px; min-height: 24px; display: flex; align-items: center }
+.more p { margin: 4px 0 0 }
+@media (pointer: coarse) { .btn.sm { min-height: 44px } .more summary { min-height: 44px } }
+
+@media (pointer: coarse) { input[type="checkbox"], input[type="radio"] { width: 22px; height: 22px } }
+.row.row2 { grid-template-columns: 16px minmax(0, 1fr); height: auto; min-height: 52px; padding: 7px 16px; row-gap: 1px; align-items: start }
+.row2 .si { grid-row: 1 / span 2; padding-top: 2px }
+.row2 .l1 { display: flex; align-items: center; gap: 6px; min-width: 0 }
+.row2 .t { grid-column: 2; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.35 }
+@media (pointer: coarse) { label:has(> #follow) { min-height: 44px } }
+.row2 .lt { display: inline-flex }
+@media (max-width: 720px) {
+  .table td[data-label]::before { content: attr(data-label); display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px }
+}
+@media (pointer: coarse) {
+  .nw-in, .nw-row select, .nw-opt select, .mt, #pattern, .inline input.text, .nw-key input { min-height: 44px }
+  .nw-name, .nw-sim, label.chk, .nw-run summary { min-height: 44px; display: flex; align-items: center }
+  label:has(> #uAck), label:has(> #uOor), label:has(> #uFail), label:has(> #nSimFail), label:has(> #rmSim) { min-height: 44px; display: flex; align-items: center }
+}
+</style>
+
+<div class="mtop"><button class="ibtn" type="button" id="navBtn" aria-label="Open navigation" aria-expanded="false">☰</button><b>Treeyard</b><span class="muted">Acme Shop</span><span style="flex:1"></span><button class="ibtn" type="button" id="mNew" aria-label="New workspace">＋</button></div>
+<div class="app" id="app">
+  <aside class="side" aria-label="Navigation">
+    <button class="ws" type="button" id="projBtn" aria-label="Switch project"><span class="logo">A</span>Acme Shop<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" style="color:var(--muted)"><path d="m2.5 4 2.5 2.5L7.5 4"/></svg><span class="example" style="margin-left:auto">example</span></button>
+    <button class="search" type="button" id="openPal"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>Search or run…<span class="kbd" style="margin-left:auto">⌘K</span></button>
+    <button class="btn sm" type="button" id="keysBtn" style="align-self:flex-start;margin:-2px 0 6px" aria-keyshortcuts="?">Shortcuts <span class="kbd">?</span></button>
+    <button class="nav" type="button" data-view="worktrees"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4" cy="3.5" r="1.5"/><circle cx="4" cy="12.5" r="1.5"/><circle cx="12" cy="6" r="1.5"/><path d="M4 5v6M12 7.5c0 2.5-3 2-7 3.5"/></svg>Workspaces<span class="count" id="cWt"></span></button>
+    <button class="nav" type="button" data-view="ports" aria-keyshortcuts="P"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M5 7v2M8 7v2M11 7v2"/></svg>Ports<span class="count" id="cPorts"></span></button>
+    <div class="group">Stacks</div>
+    <button class="nav" type="button" data-view="main"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2 14 5 8 8 2 5z"/><path d="m2 8 6 3 6-3M2 11l6 3 6-3"/></svg>Main stack</button>
+    <button class="nav" type="button" data-view="orphans"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M8 5v3.5M8 11h0"/></svg>Orphaned<span class="count" id="cOrph"></span></button>
+    <button class="nav" type="button" data-view="caches"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="8" cy="4" rx="5.5" ry="2"/><path d="M2.5 4v8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V4M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/></svg>Caches<span class="count" id="cCache"></span></button>
+    <button class="nav" type="button" data-view="updates"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 13V3M4 7l4-4 4 4"/><path d="M3 13.5h10"/></svg>Updates<span class="count" id="cUpd"></span></button>
+    <div class="foot">
+      <div style="display:flex;justify-content:space-between"><span>Docker memory</span><span id="memTxt" class="mono"></span></div>
+      <div class="membar"><i id="memBar"></i></div>
+      <span id="memNote"></span>
+      <button type="button" class="btn sm" id="docBtn" style="justify-self:start">Run doctor</button>
+      <button type="button" id="svcBtn" title="Prototype: click to cycle states" style="display:flex;align-items:center;gap:6px;border:0;border-top:1px solid var(--line);background:none;padding:8px 0 0;text-align:left;color:inherit;font-size:12px"></button>
+    </div>
+  </aside>
+
+  <section class="pane-list" id="paneList" aria-label="List"></section>
+  <main class="pane-detail" id="paneDetail" aria-label="Details"></main>
+</div>
+
+<div class="scrim" id="newScrim" hidden>
+  <form class="modal nw" id="newForm" role="dialog" aria-modal="true" aria-label="New workspace" novalidate>
+    <div class="mh"><span class="chip">Acme Shop</span><span>›</span><span>New workspace</span><span style="flex:1"></span><button class="ibtn" type="button" id="nX" aria-label="Close">✕</button></div>
+    <div class="mb">
+      <fieldset id="nFields" class="nwf">
+        <input class="mt" id="nTitle" aria-label="Title" placeholder="Title (optional, defaults to the ticket key)">
+        <div class="nw-key"><label for="nKey">Ticket</label><input id="nKey" class="nw-in mono" autocomplete="off" spellcheck="false" placeholder="SHOP-123"><span class="note" id="nKeyMsg"></span></div>
+        <div class="nw-sec">Repos and branches</div>
+        <div class="nw-rows" id="nRepos"></div>
+        <details class="nw-run" id="nRunBox"><summary><span class="muted">Run</span> <span id="nRunSum"></span> <span class="link" style="margin-left:auto">Change</span></summary>
+        <div class="nw-opts">
+          <label class="nw-opt"><span>API</span><select id="nApiRt"><option value="docker">Docker</option><option value="local">Host (prints command)</option><option value="main" disabled>Main stack’s API</option></select></label>
+          <label class="nw-opt"><span>Frontend</span><select id="nFeRt"><option value="local">Host (prints command)</option><option value="docker">Docker</option><option value="off">Off</option></select></label>
+          <label class="nw-opt"><span>Ports</span><select id="nPorts"><option value="auto">Port block</option><option value="none">Internal only</option></select></label>
+          <label class="nw-opt"><span>Caches</span><select id="nShare"><option value="on">Reuse</option><option value="off">Build everything</option></select></label>
+        </div>
+        <div class="note" id="nOptNote"></div></details>
+      </fieldset>
+      <div class="nw-sum" id="nPreview" aria-live="polite"></div>
+      <div class="nw-cli"><span class="muted">CLI</span><code id="nCli"></code></div>
+      <div class="nw-prog" id="nProg" hidden><div style="display:flex;gap:8px"><b id="nProgTxt"></b><span class="muted" id="nProgEta"></span></div><div class="membar" role="progressbar" id="nProgRole" aria-label="Create progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="nProgBar" style="width:0"></i></div></div>
+      <ol class="steps" id="nSteps" hidden></ol>
+      <div id="nFail" hidden></div>
+    </div>
+    <div class="mf">
+      <label class="note nw-sim"><input type="checkbox" id="nSimFail"> Prototype: fail at seeding</label>
+      <span class="sp"></span>
+      <button class="btn" type="button" id="nCancel">Cancel</button>
+      <button class="btn primary" type="submit" id="nCreate">Create workspace</button>
+    </div>
+  </form>
+</div>
+
+<div class="scrim" id="rmScrim" hidden><div class="modal" role="dialog" aria-label="Remove workspace" id="rmBox"></div></div>
+
+<div class="scrim" id="palScrim" hidden>
+  <div class="pal" role="dialog" aria-label="Command menu">
+    <input id="palIn" placeholder="Type a command or workspace…" autocomplete="off" aria-label="Command">
+    <div class="list" id="palList" role="listbox"></div>
+  </div>
+</div>
+
+<div class="menu" id="menu" hidden></div>
+<div class="menu vsc" id="vsc" role="dialog" aria-label="Open in VS Code" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script>
+const OFF = { api: 1, 'api debug': 29, frontend: 30, db: 6, search: 92, cache: 79, broker: 66, storage: 90, worker: 40, mail: 25 };
+const INNER = { api: 3030, 'api debug': 9229, frontend: 3000, db: 5432, search: 9200, cache: 6379, broker: 4566, storage: 9000, worker: '—', mail: 8025 };
+const MEM = { api: .35, frontend: .25, db: .6, search: 1.4, cache: .05, broker: .3, storage: .15, worker: .3, mail: .03 };
+const HTTP = new Set(['api', 'frontend', 'search', 'storage', 'mail']);
+const DOCKER_LIMIT = 16;
+
+const mk = (slot, apiRt, feRt, extra = {}) => {
+  const s = [
+    { name: 'api', runtime: apiRt, expose: true },
+    { name: 'api debug', runtime: apiRt, expose: false, dependsOn: 'api' },
+    { name: 'frontend', runtime: feRt, expose: true },
+    { name: 'db', runtime: 'docker', expose: apiRt === 'local' },
+    { name: 'search', runtime: 'docker', expose: apiRt === 'local' },
+    { name: 'cache', runtime: 'docker', expose: apiRt === 'local' },
+    { name: 'broker', runtime: 'docker', expose: apiRt === 'local' },
+    { name: 'storage', runtime: 'docker', expose: apiRt === 'local' },
+    { name: 'worker', runtime: 'off', expose: false, optional: 'Background worker' },
+    { name: 'mail', runtime: 'off', expose: false, optional: 'Mail catcher' },
+  ];
+  s.forEach(x => { x.port = 20000 + slot * 100 + OFF[x.name]; Object.assign(x, extra[x.name] || {}); });
+  return s;
+};
+
+const W = [
+  { key: 'SHOP-142', title: 'Round order totals correctly in checkout', state: 'running', slot: 1, created: 'Dec 1',
+    repos: [{ repo: 'shop-api', branch: 'bugfix/SHOP-142-order-total-rounding', changes: [['M', 'src/checkout/totals.ts'], ['M', 'test/checkout/totals.spec.ts']], ahead: 0, behind: 2 }],
+    services: mk(1, 'docker', 'off'), lastTest: { pattern: 'checkout/totals.spec.ts', ok: true, text: '16 / 16 passed', when: '09:22' } },
+  { key: 'SHOP-157', title: 'Retry payment webhook after timeout', state: 'running', slot: 2, created: 'Dec 1',
+    repos: [{ repo: 'shop-api', branch: 'feature/SHOP-157-payment-retry', changes: [['M', 'src/payments/webhook.ts']], ahead: 2, behind: 0 },
+            { repo: 'shop-web', branch: 'feature/WEB-93-payment-retry-badge', changes: [], ahead: 1, behind: 0 }],
+    services: mk(2, 'local', 'local', { worker: { runtime: 'docker' }, frontend: { port: 20230, conflict: { pid: 48211, proc: 'node (vite)', owner: 'not started by Treeyard' } } }),
+    lastTest: { pattern: 'payments/', ok: false, text: '2 failed · 41 passed', when: 'yesterday' } },
+  { key: 'SHOP-151', title: 'Keep discount code when carts merge', state: 'stopped', slot: 3, created: 'Nov 28',
+    repos: [{ repo: 'shop-api', branch: 'bugfix/SHOP-151-discount-on-cart-merge', changes: [], ahead: 3, behind: 0 }],
+    services: mk(3, 'docker', 'docker'), lastTest: { pattern: 'cart/', ok: true, text: '44 / 44 passed', when: 'Nov 28' } },
+  { key: 'WEB-88', title: 'Add filters to the order list', state: 'none', slot: 4, created: 'Nov 27',
+    repos: [{ repo: 'shop-web', branch: 'feature/WEB-88-order-filters', changes: [['M', 'src/pages/orders/OrderList.tsx']], ahead: 1, behind: 0 }],
+    services: mk(4, 'docker', 'local').filter(s => s.name === 'frontend').map(s => ({ ...s, target: 'main stack · :3001' })), lastTest: null },
+];
+const MAIN = [
+  ['api', 3001, 'docker'], ['api debug', 39229, 'docker'], ['frontend', 3000, 'local'], ['db', 35432, 'docker'], ['search', 39200, 'docker'],
+  ['cache', 36379, 'docker'], ['broker', 34566, 'docker'], ['storage', 39000, 'docker'], ['smtp (mail)', 38025, 'docker'],
+];
+let orphans = [{ project: 'ty-shop-shop-120', path: '../treeyard/SHOP-120', mem: 2.9, ports: [20501, 20506, 20592] }];
+
+const SHARE_DEF = [
+  { id: 'image', name: 'API image', from: 'Built by Treeyard; shared by workspaces with the same hash', how: 'Read-only: containers start from it. Never the main stack’s own image tag', size: 1.9, key: 'Dockerfile + yarn.lock 4f1c9a', off: 'Builds an image for this workspace only, about 3 min' },
+  { id: 'deps', name: 'Dependencies', from: 'Shared yarn package cache', how: 'Private install in this workspace; nothing links into the main checkout', size: .81, key: 'yarn.lock 9e2a71', off: 'Installs without the cache, about 1 min' },
+  { id: 'seed', name: 'Seeded test database', from: 'Cache: snapshot after migrations and seeders', how: 'Snapshot from a stopped container, restored into fresh storage for this stack', size: .42, key: 'migrations a71c03', off: 'Migrates and seeds from scratch, about 1.5 min' },
+  { id: 'index', name: 'Search index', from: 'Cache: snapshot after reindex', how: 'Snapshot from a stopped container, restored into fresh storage', size: .18, key: 'mappings 5d0e88', off: 'Reindexes from scratch, about 40 s' },
+  { id: 'pkg', name: 'Yarn package cache', from: '~/.cache/yarn, every project on this machine', how: 'Shared read and write; files are content-addressed', size: 2.3, key: 'content-addressed', off: 'Downloads packages again' },
+];
+W.forEach(w => w.share = Object.fromEntries(SHARE_DEF.map(d => [d.id, 'on'])));
+W[1].share.seed = 'fresh'; W[1].shareNote = 'the branch adds a migration, so a new snapshot was built (migrations 9d44e2) and cached for reuse';
+W[2].share.index = 'off';
+W[2].merged = true;
+let trustPending = true;
+W.forEach(w => w.root = { branch: w.repos[0].branch, changes: [] });
+W[1].root.changes = [['M', 'docker-compose.yml']];
+let CACHES = [
+  { def: 'image', key: 'Dockerfile + yarn.lock 4f1c9a', size: 1.9, last: 'today' },
+  { def: 'seed', key: 'migrations a71c03', size: .42, last: 'today' },
+  { def: 'seed', key: 'migrations 9d44e2', size: .43, last: 'yesterday', only: 'SHOP-157' },
+  { def: 'index', key: 'mappings 5d0e88', size: .18, last: 'today' },
+  { def: 'seed', key: 'migrations 6b2f10', size: .41, last: 'Nov 12', unused: true },
+  { def: 'pkg', key: 'all projects', size: 2.3, last: 'today' },
+];
+let cacheDefault = true;
+let svc = 0;
+const UPD = { mode: 'project', cur: '0.4.2', prev: null, avail: { v: '0.5.0', date: 'Nov 30', notes: ['Workspaces can add a repo after creation', 'Ports view shows other projects’ blocks', 'Faster status refresh (about 120 ms instead of 900 ms)'],
+  breaking: 'treeyard.config: services.*.ports is renamed to services.*.port. Treeyard migrates the file and shows the diff.', registry: 'Registry format 2 → 3; a backup is written to ~/.treeyard/registry.v2.bak first.' },
+  channel: 'stable', auto: false, check: true, busy: false, history: [['0.4.2', 'Nov 18', 'installed'], ['0.4.1', 'Nov 4', 'replaced']] };
+const updVer = () => UPD.cur;
+const SVC = [
+  { color: 'var(--green)', get label() { return `Treeyard ${UPD.cur} · ${UPD.mode === 'project' ? 'project install' : 'machine service'}`; } },
+  { color: 'var(--red)', label: 'Docker isn’t running', banner: '<b>Docker isn’t running.</b> Stacks can’t start or report status. Start Docker Desktop, OrbStack or Colima; Treeyard reconnects on its own.' },
+  { color: 'var(--yellow)', label: 'Machine service 0.6.0 · incompatible', banner: '<b>Version mismatch.</b> This project pins Treeyard 0.4.2 (compatible with ^0.4), but the machine service runs 0.6.0. The CLI keeps using its own copy; upgrade the project or the service to share state.' },
+  { color: 'var(--red)', label: 'treeyard.config has an error', banner: '<b>treeyard.config.ts doesn’t load:</b> <span class="mono">services.frontend.port: expected a number, got "auto"</span> (line 31). Existing stacks keep running; creating workspaces is off until it’s fixed.' },
+];
+const PROJECTS = [{ name: 'Acme Shop', logo: 'A', path: '~/code/acme-shop', how: 'dev dependency, v0.4.2' }, { name: 'Notes App', logo: 'N', path: '~/code/notes-app', how: 'registered with the machine service' }];
+const cacheUsers = c => c.unused ? [] : c.only ? [c.only] : W.filter(w => w.state !== 'none' && w.share[c.def] === 'on').map(w => w.key);
+let view = 'worktrees', selected = 'SHOP-142', tab = 'services', logs = {};
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const proj = w => `ty-shop-${w.key.toLowerCase()}`;
+const cur = () => W.find(w => w.key === selected);
+const activeSvcs = w => w.services.filter(s => s.runtime !== 'off' && !(s.dependsOn && w.services.find(x => x.name === s.dependsOn).runtime === 'off'));
+
+const ICON = {
+  running: '<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="none" stroke="var(--green)" stroke-width="1.5"/><circle cx="7" cy="7" r="3" fill="var(--green)"/></svg>',
+  busy: '<svg class="spin" width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="none" stroke="var(--yellow)" stroke-width="1.5" stroke-dasharray="20 18"/></svg>',
+  stopped: '<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="none" stroke="var(--grey)" stroke-width="1.5"/><rect x="5" y="5" width="4" height="4" rx=".5" fill="var(--grey)"/></svg>',
+  none: '<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="none" stroke="var(--grey)" stroke-width="1.5" stroke-dasharray="2 2.2"/></svg>',
+  orphan: '<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="none" stroke="var(--red)" stroke-width="1.5"/><path d="M7 4v3.5M7 9.8v.1" stroke="var(--red)" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  ok: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="m2.5 6.3 2.3 2.2 4.7-5" fill="none" stroke="var(--green)" stroke-width="1.6"/></svg>',
+  fail: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="m3 3 6 6M9 3 3 9" fill="none" stroke="var(--red)" stroke-width="1.6"/></svg>',
+  more: '<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><circle cx="3" cy="7" r="1.2"/><circle cx="7" cy="7" r="1.2"/><circle cx="11" cy="7" r="1.2"/></svg>',
+  ext: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M5 2H2v8h8V7M7 2h3v3M10 2 5.5 6.5"/></svg>',
+  plus: '<svg width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.6"><path d="M6 1.5v9M1.5 6h9"/></svg>',
+};
+const PH2 = '<span class="chip" style="font-size:10.5px;height:18px">phase 2</span>', PH3 = '<span class="chip" style="font-size:10.5px;height:18px">phase 3</span>';
+for (const k in ICON) ICON[k] = ICON[k].replace('<svg ', '<svg aria-hidden="true" focusable="false" ');
+const LABEL = { running: 'Running', busy: 'Working', stopped: 'Stopped', none: 'No stack' };
+const repoChip = r => `<span class="chip"><span class="sq" style="background:${r === 'root' ? 'var(--grey)' : r === 'shop-api' ? 'var(--blue)' : 'var(--accent)'}"></span>${r.replace('shop-', '')}</span>`;
+
+function toast(msg) {
+  const t = $('#toast'), text = String(msg).replace(/<[^>]+>/g, ''), err = /fail|can’t|cannot|error|refused|blocked/i.test(text);
+  t.innerHTML = `<span>${msg}</span>${err ? '<button class="ibtn" type="button" aria-label="Dismiss">✕</button>' : ''}`; t.hidden = false; t.setAttribute('role', err ? 'alert' : 'status');
+  clearTimeout(toast.t);
+  if (err) t.querySelector('button').onclick = () => t.hidden = true;
+  else toast.t = setTimeout(() => t.hidden = true, Math.min(8000, Math.max(2600, text.split(/\s+/).length * 320)));
+}
+
+function memUsed() {
+  return W.reduce((a, w) => a + (w.state === 'running' || w.state === 'busy' ? activeSvcs(w).filter(s => s.runtime === 'docker').reduce((b, s) => b + (MEM[s.name] || 0), 0) : 0), 0)
+    + orphans.reduce((a, o) => a + o.mem, 0) + 3.1;
+}
+function renderSide() {
+  document.querySelectorAll('.nav[data-view]').forEach(b => b.setAttribute('aria-current', b.dataset.view === view ? 'page' : 'false'));
+  $('#cWt').textContent = W.length;
+  $('#cPorts').textContent = allPorts().filter(p => p.state === 'conflict').length ? '1 conflict' : allPorts().length;
+  $('#cOrph').textContent = orphans.length || '';
+  $('#cUpd').textContent = UPD.avail ? '1 new' : '';
+  $('#cCache').textContent = CACHES.reduce((a, c) => a + c.size, 0).toFixed(1) + ' GB';
+  const u = memUsed();
+  $('#memTxt').textContent = `${u.toFixed(1)} / ${DOCKER_LIMIT} GB`;
+  $('#memBar').style.width = Math.min(100, u / DOCKER_LIMIT * 100) + '%';
+  $('#memBar').className = u / DOCKER_LIMIT > .75 ? 'hot' : '';
+  $('#memNote').textContent = `Room for about ${Math.max(0, Math.floor((DOCKER_LIMIT - u) / 3))} more stack${Math.floor((DOCKER_LIMIT - u) / 3) === 1 ? '' : 's'} · main stack uses 3.1 GB · ${W.filter(x => x.state === 'running' || x.state === 'busy').length} of 3 stacks running`;
+  const st = SVC[svc]; $('#svcBtn').innerHTML = `<span style="width:6px;height:6px;border-radius:50%;background:${st.color};flex:none"></span>${st.label}`;
+}
+
+/* ---------- list pane ---------- */
+function renderList() {
+  const p = $('#paneList');
+  p.classList.toggle('has-detail', !!selected && view === 'worktrees');
+  if (view === 'worktrees') {
+    const groups = [['running', 'Running'], ['busy', 'Working'], ['stopped', 'Stopped'], ['none', 'No stack']];
+    p.innerHTML = `<div class="bar"><h1>Workspaces</h1><span class="sp"></span>
+      <button class="ibtn" type="button" id="newBtn" title="New workspace (C)" aria-label="New workspace" aria-keyshortcuts="C">${ICON.plus}<span class="kbd">C</span></button></div>
+      <div class="scroll">${groups.map(([st, lab]) => {
+        const items = W.filter(w => w.state === st); if (!items.length) return '';
+        return `<div class="ghead">${ICON[st]} ${lab} <span class="n">${items.length}</span></div>` + items.map(w => `
+          <button class="row row2" type="button" data-key="${w.key}" aria-current="${w.key === selected}" title="${esc(w.title)}"
+            aria-label="${w.key}: ${esc(w.title)}. ${LABEL[w.state]}${w.lastTest ? '. Last test ' + esc(w.lastTest.text) : ''}. Repos: ${w.repos.map(r => r.repo).join(', ')}">
+            <span class="si">${ICON[w.state]}</span>
+            <span class="l1"><span class="id">${w.key}</span>${w.repos.map(r => `<span class="rb"><span class="dot" style="background:${r.repo === 'shop-api' ? 'var(--blue)' : 'var(--accent)'}"></span>${r.repo === 'shop-api' ? 'api' : 'fe'}</span>`).join('')}<span style="flex:1"></span>${w.lastTest ? `<span class="lt">${w.lastTest.ok ? ICON.ok : ICON.fail}</span>` : ''}</span>
+            <span class="t">${esc(w.title)}</span>
+          </button>`).join('');
+      }).join('')}</div>`;
+    p.querySelectorAll('.row').forEach(b => b.onclick = () => { selected = b.dataset.key; render(); });
+    $('#newBtn').onclick = openNew;
+  } else if (view === 'ports') {
+    p.innerHTML = `<div class="bar"><h1>Ports</h1></div><div class="scroll" style="padding:16px;display:grid;gap:12px;align-content:start">
+      <p class="muted" style="margin:0">Each workspace gets a block of 100 ports below 32768, outside Linux’s ephemeral range (32768–60999).</p><details class="more"><summary>How ports are assigned</summary><p class="muted"> Blocks are reserved in a locked registry; the real check is the bind when a service starts, and on failure Treeyard takes the next free port in the block.</p></details>
+      <div class="tablewrap"><table class="table"><thead><tr><th>Range</th><th>Owner</th></tr></thead><tbody>
+        <tr><td class="mono">3000–3001, 35432–39229</td><td>Main stack (fixed ports)</td></tr>
+        ${W.map(w => `<tr><td class="mono">${20000 + w.slot * 100}–${20000 + w.slot * 100 + 99}</td><td>${w.key}</td></tr>`).join('')}
+        ${orphans.map(o => `<tr><td class="mono">20500–20599</td><td style="color:var(--red)">Orphaned stack</td></tr>`).join('')}
+      </tbody></table></div>
+      <p class="muted" style="margin:0">Every published port binds 127.0.0.1, because test databases use known passwords.</p><details class="more"><summary>When a port is taken</summary><p class="muted"> When a bind fails, Treeyard takes the next free port in the block, re-renders the generated config and restarts what uses it. <span class="mono">lsof</span> (macOS) and <span class="mono">ss</span> (Linux) show who holds a port; Treeyard never stops it.</p></details></div>`;
+  } else if (view === 'main') {
+    p.innerHTML = `<div class="bar"><h1>Main stack</h1></div><div class="scroll" style="padding:16px"><p class="muted" style="margin:0">The main checkout runs on the fixed ports from <span class="mono">docker-compose.yml</span> and is still managed with <span class="mono">docker compose</span>. The tool only reads it, so it can show its ports and keep worktree ports away from them.</p></div>`;
+  } else if (view === 'updates') {
+    const m = UPD.mode === 'project';
+    p.innerHTML = `<div class="bar"><h1>Updates</h1></div><div class="scroll" style="padding:16px;display:grid;gap:14px;align-content:start">
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install mode <span class="example">prototype</span></span>
+        <span class="seg" role="group" aria-label="Install mode"><button type="button" data-mode="project" aria-pressed="${m}">Project</button><button type="button" data-mode="machine" aria-pressed="${!m}">Machine · phase 3</button></span></div>
+      <p class="muted" style="margin:0">${m ? 'Treeyard is a dev dependency of this project, pinned in <span class="mono">package.json</span>, so everyone runs the same version. Updating changes the project files; you commit that like any other change.' : 'Treeyard runs as a machine service for every registered project. It updates itself next to the current version and keeps the old one for rollback.'}</p>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Check for updates<div class="note">Sends only the current version; never project names or paths</div></span><button class="switch" type="button" role="switch" id="uCheck" aria-checked="${UPD.check}" aria-label="Check for updates"></button></div>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Channel</span><span class="seg" role="group" aria-label="Channel"><button type="button" data-ch="stable" aria-pressed="${UPD.channel === 'stable'}">Stable</button><button type="button" data-ch="beta" aria-pressed="${UPD.channel === 'beta'}">Beta</button></span></div>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install patch releases automatically<div class="note">${m ? 'Not available in a project: the version is pinned with the project' : 'Patch releases only, never younger than 3 days; minor and major versions always ask'}</div></span><button class="switch" type="button" role="switch" id="uAuto" aria-checked="${!m && UPD.auto}" aria-label="Install patch releases automatically" ${m ? 'disabled' : ''}></button></div>
+      <p class="note" style="margin:0">Settings live in <span class="mono">~/.treeyard/config</span>.</p>
+      <div class="sect"><h3>History</h3><div class="files">${UPD.history.map(([v, d, st]) => `<div><span class="mono" style="width:44px">${v}</span><span class="muted">${d} · ${st}</span></div>`).join('')}</div></div></div>`;
+    p.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => { UPD.mode = b.dataset.mode; render(); });
+    p.querySelectorAll('[data-ch]').forEach(b => b.onclick = () => { UPD.channel = b.dataset.ch; toast(UPD.channel === 'beta' ? 'Beta channel: you get pre-releases first' : 'Stable channel'); render(); });
+    $('#uCheck').onclick = () => { UPD.check = !UPD.check; toast(UPD.check ? 'Update checks on' : 'Update checks off; check by hand with <span class="mono">yarn ty update --check</span>'); render(); };
+    $('#uAuto').onclick = () => { if (UPD.mode === 'project') return; UPD.auto = !UPD.auto; render(); };
+  } else if (view === 'caches') {
+    p.innerHTML = `<div class="bar"><h1>Caches</h1></div><div class="scroll" style="padding:16px;display:grid;gap:12px;align-content:start">
+      <p class="muted" style="margin:0">New stacks reuse images and dependencies from phase 1, and database and index snapshots from phase 2.</p><details class="more"><summary>How caches stay correct</summary><p class="muted"> Each cache is keyed on its inputs, so a branch that changes migrations or the lock file gets a fresh build instead of stale data.</p></details>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Reuse caches for new stacks</span><button class="switch" type="button" role="switch" id="cacheDef" aria-checked="${cacheDefault}" aria-label="Reuse caches for new stacks"></button></div>
+      <p class="muted" style="margin:0">Turn caches off for one stack in its Sharing tab, for this project in <span class="mono">treeyard.config.ts</span>, or for one command with <span class="mono">--no-cache</span>.</p></div>`;
+    $('#cacheDef').onclick = () => { cacheDefault = !cacheDefault; $('#nShare').value = cacheDefault ? 'on' : 'off'; toast(cacheDefault ? 'New stacks reuse caches' : 'New stacks build everything privately'); render(); };
+  } else {
+    p.innerHTML = `<div class="bar"><h1>Orphaned</h1></div><div class="scroll">${orphans.length ? orphans.map(o => `
+      <div class="row" style="grid-template-columns:16px minmax(0,1fr)">${ICON.orphan}<span class="t mono">${o.project}</span></div>`).join('') : '<div class="empty">No orphaned stacks.</div>'}</div>`;
+  }
+}
+
+/* ---------- ports ---------- */
+function allPorts() {
+  const out = MAIN.map(([n, port, rt]) => ({ port, service: n, owner: 'Main stack', runtime: rt, state: 'listening', http: HTTP.has(n.split(' ')[0]) }));
+  W.forEach(w => activeSvcs(w).filter(s => s.expose).forEach(s => out.push({
+    port: s.port, service: s.name, owner: w.key, runtime: s.runtime, http: HTTP.has(s.name), w, s,
+    state: s.conflict ? 'conflict' : (w.state === 'running' || w.state === 'busy') ? 'listening' : 'reserved' })));
+  orphans.forEach(o => o.ports.forEach(port => out.push({ port, service: '—', owner: o.project, runtime: 'docker', state: 'orphan' })));
+  return out.sort((a, b) => a.port - b.port);
+}
+const STATE_CHIP = {
+  listening: '<span class="chip"><span class="sq" style="background:var(--green)"></span>Listening</span>',
+  reserved: '<span class="chip"><span class="sq" style="background:var(--grey)"></span>Reserved</span>',
+  conflict: '<span class="chip" style="border-color:var(--red);color:var(--red)"><span class="sq" style="background:var(--red)"></span>In use by another process</span>',
+  orphan: '<span class="chip" style="color:var(--red)"><span class="sq" style="background:var(--red)"></span>Orphaned</span>',
+};
+function nextFree(w) {
+  const used = new Set(allPorts().map(p => p.port).concat([20230]));
+  for (let p = 20000 + w.slot * 100 + 31; p < 20000 + w.slot * 100 + 100; p++) if (!used.has(p)) return p;
+}
+function renderPortsDetail() {
+  const ports = allPorts(), conflicts = ports.filter(p => p.state === 'conflict');
+  $('#paneDetail').innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>All ports</b></div><span class="sp"></span>
+      <button class="btn" type="button" id="scanBtn">Scan again</button></div>
+    <div class="content">
+      ${conflicts.map(c => `<div class="callout err">${ICON.orphan}<div class="grow"><b>Port ${c.port} is taken.</b> ${c.owner} wants it for its frontend, but ${esc(c.s.conflict.proc)} (pid ${c.s.conflict.pid}) already listens on it and is ${c.s.conflict.owner}.
+        <div class="acts"><button class="btn" type="button" data-fix="${c.owner}">Move frontend to :${nextFree(c.w)}</button><button class="btn" type="button" data-who="${c.owner}">Show process</button></div></div></div>`).join('')}
+      <div class="tablewrap"><table class="table"><thead><tr><th>Port</th><th>Service</th><th>Owner</th><th>Runs</th><th>State</th><th></th></tr></thead><tbody>
+      ${ports.map(p => `<tr><td class="mono">${p.owner === 'Main stack' ? '' : '127.0.0.1:'}${p.port}</td><td>${esc(p.service)}</td><td>${p.owner === 'Main stack' ? '<span class="muted">Main stack</span>' : esc(p.owner)}</td>
+        <td class="muted">${p.runtime === 'local' ? 'Local' : 'Docker'}</td><td>${STATE_CHIP[p.state]}</td>
+        <td>${p.http && p.state === 'listening' ? `<a class="link" href="http://localhost:${p.port}" target="_blank" rel="noopener" data-open="${p.port}">localhost:${p.port} ${ICON.ext}</a>` : ''}</td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="cli">CLI <code>yarn ty ports</code></div>
+    </div></div>`;
+  $('#scanBtn').onclick = () => toast('Scanned 41 ports, no changes');
+  bindPortActions();
+}
+function bindPortActions() {
+  document.querySelectorAll('[data-fix]').forEach(b => b.onclick = () => {
+    const w = W.find(x => x.key === b.dataset.fix), s = w.services.find(x => x.conflict);
+    s.port = nextFree(w); delete s.conflict; toast(`${ICON.busy} ${w.key}: frontend moves to :${s.port}; re-rendering config and restarting the frontend and API proxy…`); render();
+    setTimeout(() => toast(`${ICON.ok} ${w.key} frontend answers on :${s.port}`), 1400);
+  });
+  document.querySelectorAll('[data-who]').forEach(b => b.onclick = () => {
+    const w = W.find(x => x.key === b.dataset.who), s = w.services.find(x => x.conflict);
+    toast(`pid ${s.conflict.pid} · <span class="mono">node …/vite --port ${s.port}</span> · started outside Treeyard, so Treeyard won’t stop it`);
+  });
+  document.querySelectorAll('[data-open]').forEach(b => b.onclick = e => { e.preventDefault(); toast(`Opened http://localhost:${b.dataset.open}`); });
+}
+
+/* ---------- worktree detail ---------- */
+function renderDetail() {
+  const d = $('#paneDetail');
+  if (view === 'ports') return renderPortsDetail();
+  if (view === 'main') { d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Main stack</b></div></div><div class="content"><div class="tablewrap"><table class="table"><thead><tr><th>Service</th><th>Port</th><th>Runs</th></tr></thead><tbody>${MAIN.map(([n, p, r]) => `<tr><td>${n}</td><td class="mono">${p}</td><td class="muted">${r === 'local' ? 'Local' : 'Docker'}</td></tr>`).join('')}</tbody></table></div></div></div>`; return; }
+  if (view === 'updates') {
+    const m = UPD.mode === 'project', a = UPD.avail;
+    const cmd = a ? `yarn up -D treeyard@${a.v}` : '';
+    const busyOp = testRun ? `a test run in ${testRun.k}` : op ? 'a workspace being created' : null;
+    const steps = a ? [`Verify ${a.v}: provenance must match github.com/treeyard/treeyard; install scripts are skipped`, `Install ${a.v} next to ${UPD.cur}`, 'Back up the registry; keep it readable by both versions', 'Start the new service and run its health check', 'Switch over, then stop the old service'] : [];
+    d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Updates</b></div><span class="sp"></span>
+        <button class="btn" type="button" id="uNow">Check now</button></div>
+      <div class="content">
+        <div class="prop"><span class="k">Running</span><span class="v mono">${UPD.cur}</span></div>
+        ${!UPD.check ? '<div class="callout"><div class="grow">Update checks are off.</div></div>' : !a ? `<div class="callout"><div class="grow">${ICON.ok} You’re on the latest ${UPD.channel} version.</div></div>` : `
+        <div class="callout"><div class="grow"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">Treeyard ${a.v}</b><span class="chip">${UPD.channel}</span><span class="muted">released ${a.date}</span>${m ? '' : PH3}</div>
+          <ul style="margin:8px 0;padding-left:18px">${a.notes.map(n => `<li>${n}</li>`).join('')}</ul>
+          <div class="callout warn" style="margin-top:4px">${ICON.orphan}<div class="grow"><b>Breaking change.</b> ${a.breaking}
+            <pre class="term" style="height:auto;margin:6px 0 0"><span class="r">-   ports: { api: 1, frontend: 30 },</span>\n<span class="g">+   port: { api: 1, frontend: 30 },</span></pre>
+            <div class="note" style="margin-top:4px">Registry: the new version reads the current format; the format upgrades only when every registered project accepts it.</div>
+            <label class="note" style="display:flex;gap:6px;align-items:center;margin-top:6px"><input type="checkbox" id="uAck"> I’ve read the breaking change</label></div></div>
+          ${m ? `<div class="sect" style="margin-top:10px"><h3>Update this project</h3>
+              <div class="vsc" style="padding:0;width:auto"><div class="cmd"><code id="uCmd">${cmd}</code><button class="btn" type="button" id="uCopy" disabled>Copy</button></div></div>
+              <div class="note">Run it in the root worktree, then commit <span class="mono">package.json</span>, <span class="mono">yarn.lock</span> and the migrated <span class="mono">treeyard.config.ts</span>. Other root worktrees keep their own pinned version until they merge it.</div></div>`
+            : `<div class="note" style="margin-top:8px">${UPD.oor ? `<span style="color:var(--red)"><b>Blocked:</b> Acme Shop pins ^0.4, outside ${a.v}’s range. Update Acme Shop’s pin first.</span>` : 'Both registered projects (Acme Shop, Notes App) are in range.'}</div>
+              ${busyOp ? `<div class="note" style="color:var(--yellow)">Waiting: ${busyOp} is in progress. Stacks keep running either way.</div>` : '<div class="note">Running stacks keep running.</div>'}
+              <ol class="steps" id="uSteps" style="margin-top:10px" ${UPD.busy ? '' : 'hidden'}>${steps.map(x => `<li>${ICON.none}<span>${esc(x)}</span></li>`).join('')}</ol>
+              <div class="acts"><button class="btn primary" type="button" id="uGo" disabled>Update to ${a.v}</button>
+                <label class="note" style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="uOor" ${UPD.oor ? 'checked' : ''}> Prototype: Acme Shop still pins ^0.4</label>
+                <label class="note" style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="uFail"> Prototype: fail the health check</label></div>`}
+        </div></div>`}
+        ${UPD.prev ? `<div class="callout"><div class="grow">Previous version <span class="mono">${UPD.prev}</span> is still installed.<div class="acts"><button class="btn" type="button" id="uBack">Roll back to ${UPD.prev}</button></div></div></div>` : ''}
+        <div id="uMsg"></div>
+        <div class="cli">CLI <code>yarn ty update --check</code>${m ? '' : ' · <code>yarn ty update</code> · <code>yarn ty update --rollback</code>'}</div>
+      </div></div>`;
+    $('#uNow').onclick = () => toast(!UPD.check ? 'Update checks are off' : a ? `${a.v} is available` : 'Checked npm: no newer version');
+    const ack = $('#uAck'), go = $('#uGo'), cp = $('#uCopy');
+    const gate = () => { if (cp) cp.disabled = !ack.checked; if (go) go.disabled = !ack.checked || UPD.oor || !!busyOp || UPD.busy; };
+    if (ack) { ack.onchange = gate; gate(); }
+    if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cmd); toast('Command copied'); } catch { toast('Select the command and copy it'); } };
+    const oor = $('#uOor'); if (oor) oor.onchange = () => { UPD.oor = oor.checked; renderDetail(); };
+    if (go) go.onclick = () => {
+      const fail = $('#uFail').checked, lis = d.querySelectorAll('#uSteps li'); UPD.busy = true; go.disabled = true; $('#uSteps').hidden = false;
+      const failAt = fail ? steps.findIndex(x => /health/.test(x)) : -1;
+      (function tick(i) {
+        if (i > 0) { lis[i - 1].className = 'done'; lis[i - 1].firstElementChild.outerHTML = ICON.ok; }
+        if (i === failAt) {
+          lis[i].className = 'doing'; lis[i].firstElementChild.outerHTML = ICON.fail; UPD.busy = false;
+          $('#uMsg').innerHTML = `<div class="callout err">${ICON.fail}<div class="grow"><b>Health check failed, so Treeyard stayed on ${UPD.cur}.</b> The new service didn’t answer within 10 s. ${a.v} was removed; the registry was never changed.<div class="note">Log: ~/.treeyard/logs/update-${a.v}.log</div></div></div>`;
+          gate(); return;
+        }
+        if (i < lis.length) { lis[i].className = 'doing'; lis[i].firstElementChild.outerHTML = ICON.busy; setTimeout(() => tick(i + 1), 420); return; }
+        UPD.history.unshift([a.v, 'today', 'installed']); UPD.history[1][2] = 'kept for rollback'; UPD.prev = UPD.cur; UPD.cur = a.v; UPD.avail = null; UPD.busy = false;
+        toast(`${ICON.ok} Updated to ${UPD.cur}`); render();
+      })(0);
+    };
+    const back = $('#uBack');
+    if (back) back.onclick = () => { const v = UPD.cur; UPD.cur = UPD.prev; UPD.prev = null; UPD.history.unshift([UPD.cur, 'today', 'rolled back from ' + v]);
+      UPD.avail = { v, date: 'Nov 30', notes: ['Rolled back; you can install it again'], breaking: 'treeyard.config: services.*.ports is renamed to services.*.port.' };
+      toast(`Rolled back to ${UPD.cur}; workspaces created meanwhile are kept`); render(); };
+    return;
+  }
+  if (view === 'caches') {
+    const unused = CACHES.filter(c => c.unused);
+    d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Caches</b></div><span class="sp"></span>
+      ${unused.length ? `<button class="btn" type="button" id="clrUnused">Remove unused (${unused.reduce((a, c) => a + c.size, 0).toFixed(1)} GB)</button>` : ''}</div>
+      <div class="content"><div class="tablewrap"><table class="table"><thead><tr><th>Cache</th><th>Built from</th><th>Size</th><th>Used by</th><th>Last used</th><th></th></tr></thead><tbody>
+      ${CACHES.map((c, i) => { const u = cacheUsers(c), def = SHARE_DEF.find(x => x.id === c.def); return `<tr>
+        <td>${def.name}</td><td class="mono muted">${c.key}</td><td class="mono">${c.size} GB</td>
+        <td>${u.length ? u.map(k => `<span class="chip">${k}</span>`).join(' ') : '<span class="chip" style="color:var(--yellow)">Unused</span>'}</td>
+        <td class="muted">${c.last}</td><td><button class="btn sm" type="button" data-clr="${i}">${u.length ? 'Rebuild' : 'Remove'}</button></td></tr>`; }).join('')}
+      </tbody></table></div>
+      <p class="muted" style="margin:0">Databases and indexes are restored into each stack, never shared live. Unused caches are evicted after 30 days or when the total passes 20 GB (set in <span class="mono">treeyard.config.ts</span>); base snapshots stay until then.</p>
+      <div class="cli">CLI <code>yarn ty cache ls</code> · <code>yarn ty cache prune</code></div></div></div>`;
+    const cu = $('#clrUnused'); if (cu) cu.onclick = () => confirmBox('Remove unused caches', `<p style="margin:0">${unused.map(c => `${SHARE_DEF.find(x => x.id === c.def).name} <span class="mono">${c.key}</span>, ${c.size} GB`).join('<br>')}</p><p class="note" style="margin:0">No workspace uses these. A stack that needs one later builds it again.</p>`, 'Remove', () => { CACHES = CACHES.filter(c => !c.unused); toast('Removed unused caches'); render(); });
+    d.querySelectorAll('[data-clr]').forEach(b => b.onclick = () => { const c = CACHES[+b.dataset.clr];
+      if (cacheUsers(c).length) toast(`Rebuilding ${SHARE_DEF.find(x => x.id === c.def).name.toLowerCase()} cache; stacks keep their current copy`);
+      else confirmBox('Remove cache', `<p style="margin:0">${SHARE_DEF.find(x => x.id === c.def).name} <span class="mono">${c.key}</span>, ${c.size} GB. No workspace uses it.</p>`, 'Remove', () => { CACHES.splice(CACHES.indexOf(c), 1); toast('Cache removed'); render(); }); });
+    return;
+  }
+  if (view === 'orphans') {
+    d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Orphaned stacks</b></div></div><div class="content">${orphans.length ? orphans.map(o => `
+      <div class="callout warn">${ICON.orphan}<div class="grow"><b>${o.project}</b> is still running, but its worktree folder <span class="mono">${o.path}</span> was deleted. It holds ${o.mem} GB of memory and ports ${o.ports.join(', ')}.
+      <div class="acts"><button class="btn danger" type="button" id="pruneBtn">Remove stack and its data</button><span class="note">Labelled as owned by Treeyard; nothing else is touched.</span></div><div class="cli" style="margin-top:8px">CLI <code>yarn ty prune</code></div></div></div>`).join('') : '<div class="empty">Nothing to clean up.</div>'}</div></div>`;
+    const pb = $('#pruneBtn'); if (pb) pb.onclick = () => { const o = orphans[0]; confirmBox('Remove orphaned stack', `<p style="margin:0">Removes <span class="mono">${o.project}</span>: its containers, volumes (test data) and ports ${o.ports.join(', ')}. Its worktree folder is already gone.</p>`, 'Remove stack', () => { orphans = orphans.filter(x => x !== o); toast(`Removed ${o.project}`); render(); }); };
+    return;
+  }
+  const w = cur();
+  if (!w) { d.innerHTML = '<div class="empty">Select a workspace</div>'; return; }
+  const running = w.state === 'running' || w.state === 'busy', hasStack = w.state !== 'none';
+  const tabs = hasStack ? ['services', 'tests', 'logs', 'sharing', 'changes'] : ['services', 'changes'];
+  if (!tabs.includes(tab)) tab = 'services';
+  d.innerHTML = `
+    <div class="main">
+      <div class="bar">
+        <button class="ibtn" type="button" id="backBtn" title="Back" style="display:none">←</button>
+        <div class="crumbs"><span>Workspaces</span><span>›</span><b>${w.key}</b></div><span class="sp"></span>
+        ${hasStack ? (running ? `<button class="btn" type="button" data-act="stop">Stop</button>` : `<button class="btn" type="button" data-act="start">Start</button>`) : ''}
+        ${hasStack ? (testRun && testRun.k === w.key ? '<button class="btn" type="button" data-act="cancelrun">Cancel run</button>' : `<button class="btn primary" type="button" data-act="test" title="Run tests (T)" aria-keyshortcuts="T" ${running ? '' : 'disabled'}>Run tests</button>`) : ''}
+        <button class="btn" type="button" id="vscBtn" title="Open in VS Code (E)" aria-keyshortcuts="E"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="var(--blue)" stroke-width="1.6" stroke-linejoin="round"><path d="M11.5 1.8 14 3v10l-2.5 1.2L4.5 8z"/><path d="M11.5 1.8v12.4M4.5 8 2 6l1-1 8.5 6.5M2 10l1 1 8.5-6.5"/></svg>VS Code</button>
+        <button class="ibtn" type="button" id="moreBtn" aria-label="More actions">${ICON.more}</button>
+      </div>
+      <div class="content">
+        <div><h2 class="title">${esc(w.title)}</h2><div class="sub mono">${w.repos.map(r => esc(r.branch)).join(' · ')}</div></div>
+        ${justCreated && justCreated.k === w.key ? `<div class="callout ready">${ICON.ok}<div class="grow"><b>${w.key} is ready</b> <span class="muted">in ${justCreated.secs} s</span>. Where to next?
+          <div class="acts"><button class="btn primary" type="button" id="rdyCode">Open in VS Code</button>${hasStack ? '<button class="btn" type="button" id="rdyTest">Run tests</button>' : ''}<button class="btn" type="button" id="rdyEnv">Copy environment</button></div></div>
+          <button class="ibtn" type="button" id="rdyX" aria-label="Dismiss">✕</button></div>` : ''}
+        <div class="tabs" role="tablist" aria-label="Workspace sections">${tabs.map(t => `<button class="tab" role="tab" type="button" id="tab-${t}" data-tab="${t}" aria-controls="tabBody" aria-selected="${t === tab}" tabindex="${t === tab ? 0 : -1}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}</div>
+        <div id="tabBody" class="sect" role="tabpanel" aria-labelledby="tab-${tab}" style="gap:14px"></div>
+      </div>
+    </div>
+    <aside class="props" aria-label="Properties">
+      <div class="pgrp"><h4>Status</h4>
+        <div class="prop"><span class="k">State</span><span class="v">${ICON[w.state]} ${LABEL[w.state]}</span></div>
+        <div class="prop"><span class="k">Last test</span><span class="v">${w.lastTest ? `${w.lastTest.ok ? ICON.ok : ICON.fail} ${esc(w.lastTest.text)}` : '<span class="muted">Not run yet</span>'}</span></div>
+        ${running ? `<div class="prop"><span class="k">Idle stop</span><span class="v muted" title="Stops after 2 h without activity">in 1 h 40 min</span></div>` : ''}
+      </div>
+      ${hasStack ? `<div class="pgrp"><h4>Stack</h4>
+        <div class="prop"><span class="k">Name</span><span class="v mono">${proj(w)}</span></div>
+        <div class="prop"><span class="k">Ports</span><span class="v mono">${20000 + w.slot * 100}–${20000 + w.slot * 100 + 99}</span></div>
+        <div class="prop"><span class="k">Memory</span><span class="v">${running ? activeSvcs(w).filter(s => s.runtime === 'docker').reduce((a, s) => a + (MEM[s.name] || 0), 0).toFixed(1) + ' GB' : '—'}</span></div>
+        <div class="prop"><span class="k">Disk</span><span class="v">${(SHARE_DEF.filter(d => w.share[d.id] === 'off').reduce((a, d) => a + d.size, 0) + .6).toFixed(1)} GB <span class="muted">+ shared</span></span></div>
+        <div class="prop"><span class="k">Caches</span><span class="v"><button class="link" type="button" id="shLink">${SHARE_DEF.filter(x => w.share[x.id] !== 'off').length} of ${SHARE_DEF.length} reused</button></span></div>
+        <div class="prop"><span class="k">Debug</span><span class="v"><button class="btn sm" type="button" id="dbgBtn">Write attach config</button> ${PH2}</span></div>
+      </div>` : ''}
+      <div class="pgrp"><h4>Branches<button class="btn sm" type="button" id="fetchBtn" style="margin-left:auto">Fetch</button></h4>
+        <div class="prop" style="align-items:start"><span class="k">${repoChip('root')}</span><span class="v muted" style="display:grid;gap:2px"><span class="mono" style="font-size:11.5px">${esc(w.root.branch)}</span>${w.root.changes.length ? `<span style="color:var(--yellow)">${w.root.changes.length} changed</span>` : ''}</span></div>
+        ${w.repos.map(r => `<div class="prop" style="align-items:start"><span class="k">${repoChip(r.repo)}</span><span class="v muted" style="display:grid;gap:2px"><span class="mono" style="font-size:11.5px">${esc(r.branch)}</span><span title="ahead and behind its base">${r.ahead}↑ ${r.behind}↓ ${r.base || 'develop'}${r.behind ? ' <span class="chip" style="color:var(--yellow)">base moved</span>' : ''}${r.changes.length ? ` <span style="color:var(--yellow);white-space:nowrap">· ${r.changes.length} changed</span>` : ''}</span></span></div>`).join('')}
+      </div>
+      <div class="pgrp"><h4>Links</h4>
+        ${activeSvcs(w).filter(s => s.expose && HTTP.has(s.name) && (s.name === 'api' || s.name === 'frontend')).map(s => `<a class="link" style="text-align:left" href="http://localhost:${s.port}" target="_blank" rel="noopener" data-open="${s.port}">${s.name} · localhost:${s.port} ${ICON.ext}</a>`).join('') || '<span class="muted">No exposed web ports</span>'}
+        <a class="link" style="text-align:left" href="https://tracker.example.com/browse/${w.key}" target="_blank" rel="noopener" id="trackerLink">${w.key} in the tracker ${ICON.ext}</a>
+        <span class="note" style="margin-top:6px">Created ${w.created}</span>
+      </div>
+    </aside>`;
+  d.querySelectorAll('.tab').forEach(b => b.onclick = () => { tab = b.dataset.tab; renderDetail(); });
+  $('.tabs')?.addEventListener('keydown', e => { if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return; e.preventDefault();
+    const i = tabs.indexOf(tab), n = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+    tab = tabs[n]; renderDetail(); $('#tab-' + tab).focus(); });
+  d.querySelectorAll('[data-act]').forEach(b => b.onclick = () => act(w, b.dataset.act));
+  $('#moreBtn').onclick = e => openMenu(e.currentTarget, w);
+  $('#vscBtn').onclick = e => openVsc(e.currentTarget, w);
+  $('#trackerLink').onclick = e => { e.preventDefault(); toast(`Opened ${w.key} in the tracker`); };
+  if ($('#rdyX')) { $('#rdyX').onclick = () => { justCreated = null; renderDetail(); }; $('#rdyCode').onclick = e => openVsc(e.currentTarget, w); $('#rdyEnv').onclick = () => openEnv(w);
+    const rt = $('#rdyTest'); if (rt) rt.onclick = () => { justCreated = null; act(w, 'test'); }; }
+  $('#fetchBtn').onclick = () => toast(`Fetched origin for root and ${w.repos.length} repo${w.repos.length > 1 ? 's' : ''}. ${w.repos.filter(r => r.behind).map(r => `${r.repo} is ${r.behind} behind ${r.base || 'develop'}; rebase when ready`).join('. ') || 'Everything is up to date with its base.'}`);
+  const dbg = $('#dbgBtn'); if (dbg) dbg.onclick = () => toast(`Wrote .vscode/launch.json in ${w.key}: attach to 127.0.0.1:${w.services.find(x => x.name === 'api debug').port}`);
+  const sl = $('#shLink'); if (sl) sl.onclick = () => { tab = 'sharing'; renderDetail(); };
+  if (matchMedia('(max-width: 1100px)').matches) { const bb = $('#backBtn'); bb.style.display = ''; bb.onclick = () => { selected = null; render(); }; }
+  renderTab(w);
+  bindPortActions();
+}
+
+function renderTab(w) {
+  const b = $('#tabBody'), running = w.state === 'running' || w.state === 'busy';
+  if (tab === 'services' && !w.services.length) { b.innerHTML = '<div class="empty" style="height:auto">Root only: no services. Add a repo from the ⋯ menu.</div>'; return; }
+  if (tab === 'services') {
+    const conflict = w.services.find(s => s.conflict && s.runtime !== 'off');
+    const apiLocal = w.services.find(s => s.name === 'api')?.runtime === 'local';
+    b.innerHTML = `
+      ${conflict ? `<div class="callout err">${ICON.orphan}<div class="grow"><b>Port ${conflict.port} is taken</b> by ${esc(conflict.conflict.proc)} (pid ${conflict.conflict.pid}), so the frontend can’t start.
+        <div class="acts"><button class="btn" type="button" data-fix="${w.key}">Move to :${nextFree(w)}</button><button class="btn" type="button" data-who="${w.key}">Show process</button></div></div></div>` : ''}
+      ${apiLocal ? `<div class="callout">${ICON.none}<div class="grow">The API runs on your machine (<span class="mono">yarn start</span> in the worktree), so db, search, cache, broker and storage are exposed on host ports and its config points at them.</div></div>` : ''}
+      <div class="tablewrap"><table class="table"><thead><tr><th>Service</th><th>Runs</th><th>Host port</th><th>Expose</th><th></th></tr></thead><tbody>
+      ${(() => { const svcRow = (s, i) => {
+        const canLocal = s.name === 'api' || s.name === 'frontend';
+        const dep = s.dependsOn && w.services.find(x => x.name === s.dependsOn).runtime === 'off';
+        const off = s.runtime === 'off' || dep;
+        return `<tr class="${off ? 'offrow' : ''}">
+          <td>${s.name}${s.target ? `<div class="muted" style="font-size:11.5px">API: ${s.target}</div>` : ''}${s.optional ? `<div class="note">${s.optional} · opt-in</div>` : ''}</td>
+          <td data-label="Runs">${s.dependsOn || (!canLocal && !s.optional) ? `<span class="muted">${s.runtime === 'local' ? 'Local' : 'Docker'}</span>` : `<span class="seg" role="group" aria-label="${s.name} runtime">
+            <button type="button" data-rt="${i}:docker" aria-pressed="${s.runtime === 'docker'}" ${s.name === 'frontend' || canLocal || true ? '' : ''}>Docker</button>
+            ${canLocal ? `<button type="button" data-rt="${i}:local" aria-pressed="${s.runtime === 'local'}">Local</button>` : ''}
+            ${s.name === 'frontend' || s.optional ? `<button type="button" data-rt="${i}:off" aria-pressed="${s.runtime === 'off'}">Off</button>` : ''}</span>`}</td>
+          <td data-label="Host port">${s.expose && !off ? `<input class="portin ${s.conflict ? 'bad' : ''}" value="${s.port}" data-port="${i}" inputmode="numeric" aria-label="${s.name} host port" title="Block ${20000 + w.slot * 100}–${20000 + w.slot * 100 + 99}; Escape reverts">` : `<span class="muted" style="white-space:nowrap">${off ? '—' : 'internal :' + INNER[s.name]}</span>`}</td>
+          <td data-label="Expose"><button class="switch" type="button" role="switch" aria-checked="${s.expose && !off}" aria-label="Expose ${s.name}" data-exp="${i}" ${off || (s.runtime === 'local') ? 'disabled' : ''}></button></td>
+          <td>${s.expose && !off && HTTP.has(s.name) && running && !s.conflict ? `<a class="link" href="http://localhost:${s.port}" target="_blank" rel="noopener" data-open="${s.port}">Open ${ICON.ext}</a>` : ''}</td></tr>`;
+      };
+        const G = [['App', ['api', 'api debug', 'frontend']], ['Infrastructure', ['db', 'search', 'cache', 'broker', 'storage']], ['Optional', ['worker', 'mail']]];
+        return G.map(([g, names]) => {
+          const list = w.services.filter(x => names.includes(x.name)); if (!list.length) return '';
+          const infra = g === 'Infrastructure', optional = g === 'Optional', forced = infra ? list.some(x => x.expose) : optional ? list.some(x => x.runtime !== 'off') : true, open = (!infra && !optional) || forced || (infra ? infraOpen : optOpen);
+          const mem = list.reduce((a, x) => a + (MEM[x.name] || 0), 0);
+          return `<tr class="grp"><td colspan="5">${g}${infra ? ` · <span style="font-weight:400">${list.length} services in Docker, ${forced ? 'exposed for the host API' : 'internal ports'}${running ? ', ' + mem.toFixed(1) + ' GB' : ''}</span>${forced ? '' : ` <button class="link" type="button" id="infraTgl" aria-expanded="${open}" style="font-size:11.5px">${open ? 'Hide' : 'Show'}</button>`}` : optional ? ` · <span style="font-weight:400">${list.filter(x => x.runtime !== 'off').length} of ${list.length} on</span>${forced ? '' : ` <button class="link" type="button" id="optTgl" aria-expanded="${open}" style="font-size:11.5px">${open ? 'Hide' : 'Show'}</button>`}` : ''}</td></tr>` + (open ? list.map(x => svcRow(x, w.services.indexOf(x))).join('') : '');
+        }).join(''); })()}</tbody></table></div>
+      <div class="cli">CLI <code id="svcCli">yarn ty set ${w.key} frontend --run ${w.services.find(s => s.name === 'frontend')?.runtime || 'local'} --port ${w.services.find(s => s.name === 'frontend')?.port}</code></div>`;
+    b.querySelectorAll('[data-rt]').forEach(x => x.onclick = () => {
+      const [i, rt] = x.dataset.rt.split(':'), s = w.services[+i]; if (x.disabled) return;
+      s.runtime = rt;
+      if (s.name === 'api') { w.services.forEach(o => { if (o.dependsOn === 'api') o.runtime = rt; if (['db', 'search', 'cache', 'broker', 'storage'].includes(o.name)) o.expose = rt === 'local' || o.expose; }); }
+      if (rt === 'local') s.expose = true;
+      if (s.name === 'mail') s.expose = rt === 'docker';
+      toast(`${w.key}: ${s.name} now ${rt === 'off' ? 'off' : 'runs ' + (rt === 'local' ? 'on your machine' : 'in Docker')}`); render();
+    });
+    const it = $('#infraTgl'); if (it) it.onclick = () => { infraOpen = !infraOpen; renderTab(w); $('#infraTgl')?.focus(); };
+    const ot = $('#optTgl'); if (ot) ot.onclick = () => { optOpen = !optOpen; renderTab(w); $('#optTgl')?.focus(); };
+    b.querySelectorAll('[data-exp]').forEach(x => x.onclick = () => { const s = w.services[+x.dataset.exp]; s.expose = !s.expose; render(); });
+    b.querySelectorAll('[data-port]').forEach(x => {
+      const s = w.services[+x.dataset.port], lo = 20000 + w.slot * 100;
+      const err = msg => { x.classList.add('bad'); x.setAttribute('aria-invalid', 'true'); let n = x.nextElementSibling; if (!n || !n.classList.contains('perr')) { n = document.createElement('div'); n.className = 'perr'; n.id = 'perr' + x.dataset.port; x.after(n); x.setAttribute('aria-describedby', n.id); } n.textContent = msg; };
+      x.onkeydown = e => { if (e.key === 'Escape') { e.stopPropagation(); x.value = s.port; x.classList.remove('bad'); x.removeAttribute('aria-invalid'); x.nextElementSibling?.classList.contains('perr') && x.nextElementSibling.remove(); } };
+      x.onchange = () => {
+        const v = +((x.value.match(/(\d{2,5})\s*$/) || [])[1] || NaN);
+        if (!(v >= 1024 && v <= 65535)) return err(`Enter a port in this workspace’s block, ${lo}–${lo + 99}`);
+        if (v < lo || v > lo + 99) return err(`Pick a port in this workspace’s block, ${lo}–${lo + 99}`);
+        const taken = allPorts().find(q => q.port === v && q.s !== s);
+        if (taken) return err(`:${v} is already used by ${taken.owner} ${taken.service}`);
+        s.port = v; delete s.conflict; toast(`${s.name} now on :${v}`); render();
+      };
+    });
+  } else if (tab === 'tests') {
+    const pat = w.lastTest ? w.lastTest.pattern : '';
+    b.innerHTML = `<div class="inline"><input class="text" id="pattern" value="${esc(pat)}" aria-label="Jest pattern" spellcheck="false">
+        ${testRun && testRun.k === w.key ? '<button class="btn" type="button" id="cancelRun">Cancel run</button>' : `<button class="btn primary" type="button" id="runBtn" ${running ? '' : 'disabled'}>${pat ? 'Run tests' : 'Run all tests'}</button>`}
+        <button class="btn" type="button" id="checkBtn" ${running && !testRun ? '' : 'disabled'} title="Lint, typecheck and tests for every repo">Run all checks</button>
+        <button class="btn" type="button" id="seedBtn" ${running && !testRun ? '' : 'disabled'}>Re-seed</button></div>
+      ${running ? '<span class="note">An empty pattern runs every spec, about 25 min.</span>' : '<span class="muted">Start the stack to run tests.</span>'}
+      <div class="term" id="term">${logs[w.key] || '<span class="d">No output yet. Run tests to see results here; leave the pattern empty to run every spec.</span>'}</div>
+      <div class="cli">CLI <code id="tCli">yarn ty test ${w.key} ${esc(pat)}</code> · <code>yarn ty check ${w.key}</code></div>
+      <div class="sect"><h3 style="display:flex;gap:6px;align-items:center">Database snapshots ${PH2}<span class="sp" style="flex:1"></span><button class="btn" type="button" id="snapSave" ${running ? '' : 'disabled'}>Save snapshot</button></h3>
+        <div class="tablewrap"><table class="table"><tbody>
+          <tr><td>after seed <span class="note">base, migrations a71c03</span></td><td class="muted">Dec 1 09:12</td><td><button class="btn sm" type="button" data-snap="after seed">Reset to seed</button></td></tr>
+          ${SNAPS.filter(x => x.k === w.key).map(x => `<tr><td>${esc(x.name)}</td><td class="muted">${x.when}</td><td><button class="btn sm" type="button" data-snap="${esc(x.name)}">Restore</button></td></tr>`).join('')}
+        </tbody></table></div></div>`;
+    $('#pattern').oninput = e => { $('#tCli').textContent = `yarn ty test ${w.key} ${e.target.value}`; const rb = $('#runBtn'); if (rb) rb.textContent = e.target.value ? 'Run tests' : 'Run all tests'; };
+    const rb = $('#runBtn'); if (rb) rb.onclick = () => runTests(w, $('#pattern').value.trim());
+    const cr = $('#cancelRun'); if (cr) cr.onclick = () => { testRun.stop = true; };
+    $('#checkBtn').onclick = () => runTests(w, '', { check: true });
+    $('#snapSave').onclick = () => { SNAPS.push({ k: w.key, name: `before change ${SNAPS.length + 1}`, when: 'just now' }); toast('Saved a database snapshot (about 5 s; the stack pauses writes meanwhile)'); renderDetail(); };
+    b.querySelectorAll('[data-snap]').forEach(x => x.onclick = () => toast(`${ICON.busy} Restoring “${x.dataset.snap}” into ${w.key}, about 10 s`));
+    $('#seedBtn').onclick = () => { applyPending(w); toast(`${ICON.busy} Re-seeding ${w.key} from ${w.share.seed === 'off' ? 'scratch, about 1.5 min' : 'the cached snapshot, about 15 s'}`); };
+  } else if (tab === 'logs') {
+    const svcs = activeSvcs(w).filter(s => !s.dependsOn);
+    b.innerHTML = `<div class="inline"><label class="pick">Service <select id="logSel">${svcs.map(s => `<option>${s.name}</option>`).join('')}</select></label>
+      <label class="pick"><input type="checkbox" checked id="follow"> Follow</label></div>
+      <div class="term" id="logTerm"></div><div class="cli">CLI <code id="lCli">yarn ty logs ${w.key} api -f</code></div>`;
+    const show = n => { $('#logTerm').innerHTML = LOGS[n] || '<span class="d">No output yet.</span>'; $('#lCli').textContent = `yarn ty logs ${w.key} ${n} -f`; };
+    $('#logSel').onchange = e => show(e.target.value); show(svcs[0].name);
+  } else if (tab === 'sharing') {
+    w.pending ??= {};
+    const cur = SHARE_DEF.every(d => w.share[d.id] !== 'off'), want = 'all' in w.pending ? w.pending.all : cur;
+    b.innerHTML = `<div class="callout"><div class="grow"><b>Reuse caches for this stack</b><div class="note">Off is the same as <span class="mono">--no-cache</span>: everything is built for this workspace. Applies on the next start or re-seed.</div>
+        ${'all' in w.pending ? `<div class="note" style="color:var(--yellow)">Pending: ${want ? 'reuse caches' : 'build everything'} from the next start</div>` : ''}</div>
+        <button class="switch" type="button" role="switch" id="shAll" aria-checked="${want}" aria-label="Reuse caches for this stack"></button></div>
+      <div class="tablewrap"><table class="table wrap"><thead><tr><th>Item</th><th>Phase</th><th>Comes from</th><th>Active key</th><th>Size</th></tr></thead><tbody>
+      ${SHARE_DEF.map(d => { const st = w.share[d.id], ph = d.id === 'seed' || d.id === 'index' ? 2 : 1; return `<tr style="${st === 'off' ? 'opacity:.7' : ''}">
+        <td>${d.name}<div class="note">${st === 'off' ? 'Off: ' + d.off : d.how}</div>${st === 'fresh' ? `<div class="note" style="color:var(--yellow)">Rebuilt: ${esc(w.shareNote)}</div>` : ''}</td>
+        <td>${ph === 2 ? PH2 : '<span class="chip" style="font-size:10.5px;height:18px">phase 1</span>'}</td>
+        <td class="muted">${st === 'off' ? 'This workspace only' : esc(d.from)}</td>
+        <td class="mono muted">${st === 'fresh' ? 'migrations 9d44e2' : d.key}</td><td class="mono muted" style="white-space:nowrap">${d.size} GB</td></tr>`; }).join('')}
+      </tbody></table></div>
+      <div class="cli">CLI <code>yarn ty cache ${w.key}</code> · <code>yarn ty start ${w.key} --no-cache</code></div>`;
+    $('#shAll').onclick = () => { const v = !want; if (v === cur) delete w.pending.all; else w.pending.all = v; toast(v ? `${w.key} reuses caches from the next start` : `${w.key} builds everything from the next start`); render(); };
+  } else {
+    b.innerHTML = `<div class="inline"><button class="btn" type="button" id="diffBtn">Diff against base, all repos</button>${PH2}</div>
+      <div class="sect"><h3>root <span class="muted">· ${esc(w.root.branch)}</span> <span class="note">submodule pointers ignored</span></h3>
+      ${w.root.changes.length ? `<div class="files">${w.root.changes.map(([m, f]) => `<div><span class="m">${m}</span>${esc(f)}</div>`).join('')}</div>` : '<span class="muted">Clean</span>'}</div>` +
+      w.repos.map(r => `<div class="sect"><h3>${r.repo} <span class="muted">· ${esc(r.branch)}</span> ${r.ahead ? `<span class="chip">PR #${800 + r.ahead * 7} · open · checks passing</span> ${PH2}` : '<span class="note">no PR yet</span>'}</h3>
+      ${r.changes.length ? `<div class="files">${r.changes.map(([m, f]) => `<div><span class="m">${m}</span>${esc(f)}</div>`).join('')}</div>` : '<span class="muted">Clean</span>'}</div>`).join('');
+    $('#diffBtn').onclick = () => toast(`Opened one diff of ${w.key} against each repo’s base: root + ${w.repos.map(r => r.repo).join(', ')}`);
+  }
+}
+
+const LOGS = {
+  api: '<span class="d">09:21:58</span> api idle, waiting for tests\n<span class="d">09:22:04</span> yarn jest checkout/totals.spec.ts\n<span class="d">09:22:27</span> <span class="g">Tests: 16 passed, 16 total</span>',
+  frontend: '<span class="d">10:02:11</span>   VITE v6.3  ready in 1840 ms\n<span class="d">10:02:11</span>   ➜  Local:   http://localhost:20230/\n<span class="d">10:02:11</span>   ➜  API proxy → http://localhost:20201',
+  db: '<span class="d">09:10:12</span> database system is ready to accept connections',
+  search: '<span class="d">09:10:31</span> Cluster health status changed from [RED] to [GREEN]',
+  cache: '<span class="d">09:10:11</span> Ready to accept connections tcp',
+  broker: '<span class="d">09:10:20</span> Server startup complete',
+  storage: '<span class="d">09:10:15</span> API: http://172.31.0.4:9000',
+};
+
+let testRun = null;
+const SNAPS = [{ k: 'SHOP-157', name: 'before retry test', when: 'today 10:12' }];
+function runTests(w, pattern, opt = {}) {
+  const k = w.key, prev = w.state, fail = !opt.check && /payments/.test(pattern);
+  const lines = opt.check ? [`<span class="d">$ yarn ty check ${k}</span>`, 'root · compose config check  <span class="g">✓</span>', ...w.repos.flatMap(r => [`${r.repo} · lint  <span class="g">✓</span> <span class="d">12 s</span>`, `${r.repo} · typecheck  <span class="g">✓</span> <span class="d">41 s</span>`, `${r.repo} · tests for changed specs  <span class="g">✓</span> <span class="d">16 / 16</span>`]), '', '<span class="g">All checks passed in 1 min 20 s</span>']
+    : fail ? [`<span class="d">$ yarn jest ${esc(pattern)}</span>`, '<span class="r">FAIL</span> test/payments/webhook.spec.ts', '  Payment webhook › Retry after timeout',
+    '    <span class="r">✕</span> Should retry a timed-out request once  <span class="d">1204 ms</span>', '    <span class="r">✕</span> Should give up after the second timeout  <span class="d">2011 ms</span>',
+    '    <span class="d">Expected 2 calls to the provider, received 1</span>', '    <span class="g">✓</span> 41 more', '', '<span class="r">Tests:       2 failed, 41 passed, 43 total</span>', '<span class="d">Done in 48.10s.</span>']
+    : [`<span class="d">$ yarn jest ${esc(pattern) || '(all specs)'}</span>`, `PASS test/${esc(pattern || '')}`, '  Checkout › Order totals',
+    '    <span class="g">✓</span> Should round a single line item  <span class="d">364 ms</span>',
+    '    <span class="g">✓</span> Should round mixed tax rates  <span class="d">388 ms</span>',
+    '    <span class="g">✓</span> Should keep cents after a discount  <span class="d">363 ms</span>', '',
+    '<span class="g">Tests:       16 passed, 16 total</span>', '<span class="d">Done in 23.61s.</span>'];
+  logs[k] = ''; w.state = 'busy'; testRun = { k, stop: false }; render();
+  let i = 0;
+  (function step() {
+    if (testRun?.stop) { logs[k] += '\n<span class="r">Cancelled by you.</span>'; w.state = prev; testRun = null; render(); toast('Test run cancelled'); return; }
+    if (i < lines.length) { logs[k] += (i ? '\n' : '') + lines[i++]; const t = $('#term'); if (t && selected === k) { t.innerHTML = logs[k]; t.scrollTop = 1e6; } setTimeout(step, 240); return; }
+    w.state = prev; testRun = null; if (!opt.check) w.lastTest = { pattern, ok: !fail, text: fail ? '2 failed · 41 passed' : '16 / 16 passed', when: 'just now' }; render();
+    toast(opt.check ? `${ICON.ok} ${k}: all checks passed` : fail ? `${ICON.fail} ${k}: 2 failed, 41 passed` : `${ICON.ok} ${k}: 16 / 16 passed`);
+  })();
+}
+
+function applyPending(w) { const pd = w.pending || {}; if ('all' in pd) SHARE_DEF.forEach(d => w.share[d.id] = pd.all ? (w.share[d.id] === 'fresh' ? 'fresh' : 'on') : 'off'); w.pending = {}; }
+function act(w, a) {
+  if (a === 'cancelrun') { if (testRun) testRun.stop = true; return; }
+  if (a === 'stop') { w.state = 'stopped'; toast(`Stopped ${proj(w)}. Data and the port block are kept.`); }
+  if (a === 'start') { applyPending(w); w.state = 'busy'; toast(`${ICON.busy} Starting ${proj(w)}…`); setTimeout(() => { w.state = 'running'; toast(`${ICON.ok} ${proj(w)} is up; all services answer`); render(); }, 1600); }
+  if (a === 'test') { tab = 'tests'; render(); return runTests(w, w.lastTest ? w.lastTest.pattern : ''); }
+  render();
+}
+
+function openMenu(btn, w) {
+  const m = $('#menu'), r = btn.getBoundingClientRect(), dirty = w.repos.some(x => x.changes.length);
+  m.innerHTML = `<button type="button" data-m="editor">Open in VS Code…<span class="kbd">E</span></button>
+    <button type="button" data-m="agent">Open agent here</button>
+    <button type="button" data-m="term">Open terminal here <span class="kbd">phase 2</span></button><hr>
+    <button type="button" data-m="env">Copy environment as JSON</button>
+    <button type="button" data-m="copy">Copy folder path</button><hr>
+    ${w.state !== 'none' ? '<button type="button" data-m="seed">Re-seed test database</button>' : ''}
+    <button type="button" data-m="addrepo">Add a repo…</button><hr>
+    <button type="button" class="danger" data-m="rm">Remove workspace…</button>`;
+  m.hidden = false; m.style.width = ''; m.style.top = (r.bottom + 4) + 'px'; m.style.left = Math.max(8, r.right - 220) + 'px';
+  m.querySelectorAll('button').forEach(b => b.onclick = () => {
+    m.hidden = true;
+    const k = b.dataset.m;
+    if (k === 'editor') setTimeout(() => openVsc($('#vscBtn'), w));
+    if (k === 'term') toast('Opened a terminal in the workspace');
+    if (k === 'agent') toast(`Started an agent in ../treeyard/${w.key}/, the root worktree, so AGENTS.md, skills and the git guard load`);
+    if (k === 'env') openEnv(w);
+    if (k === 'seed') { applyPending(w); toast(`${ICON.busy} Re-seeding ${w.key}…`); }
+    if (k === 'addrepo') toast(`Adds a repo worktree inside ${w.key}: <span class="mono">yarn ty add-repo ${w.key} shop-web=&lt;branch&gt;</span>`);
+    if (k === 'copy') toast('Copied folder path');
+    if (k === 'rm') openRemove(w);
+  });
+}
+let modalBusy = false;
+function modal(html) { $('#rmBox').innerHTML = html; $('#rmScrim').hidden = false; const c = $('#mClose'); if (c) c.onclick = () => $('#rmScrim').hidden = true; }
+$('#rmScrim').onclick = e => { if (e.target.id === 'rmScrim' && !modalBusy) $('#rmScrim').hidden = true; };
+function confirmBox(title, body, okLabel, onOk) {
+  modal(`<div class="mh">${title}</div><div class="mb">${body}</div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Cancel</button><button class="btn danger solid" type="button" id="mOk">${okLabel}</button></div>`);
+  $('#mOk').onclick = () => { $('#rmScrim').hidden = true; onOk(); };
+}
+function openEnv(w) {
+  const svc = n => w.services.find(x => x.name === n);
+  const env = { key: w.key, root: `${WT_DIR}/${w.key}`, repos: Object.fromEntries(w.repos.map(r => [r.repo, `${WT_DIR}/${w.key}/${r.repo}`])), stack: w.state === 'none' ? null : proj(w),
+    urls: Object.fromEntries(activeSvcs(w).filter(x => x.expose && HTTP.has(x.name)).map(x => [x.name, `http://127.0.0.1:${x.port}`])),
+    commands: { test: `yarn ty test ${w.key} <pattern>`, check: `yarn ty check ${w.key}`, logs: `yarn ty logs ${w.key} <service> -f` } };
+  modal(`<div class="mh">Environment for agents and scripts</div><div class="mb"><pre class="term" style="height:auto;max-height:50vh;margin:0">${esc(JSON.stringify(env, null, 2))}</pre>
+    <div class="cli">CLI <code>yarn ty env ${w.key} --json</code></div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button><button class="btn primary" type="button" id="envCopy">Copy</button></div>`);
+  $('#envCopy').onclick = async () => { try { await navigator.clipboard.writeText(JSON.stringify(env, null, 2)); toast('Copied'); } catch { toast('Select the text and copy it'); } };
+}
+function openKeys() {
+  const K = [['C', 'New workspace'], ['E', 'Open in VS Code'], ['T', 'Run tests'], ['J / K', 'Next / previous workspace'], ['P', 'Ports'], ['⌘K / Ctrl K', 'Command menu'], ['Esc', 'Close dialog or menu'], ['?', 'This list']];
+  modal(`<div class="mh">Keyboard shortcuts</div><div class="mb"><div class="files" style="font-family:var(--sans);font-size:13px;gap:8px">${K.map(([k, d]) => `<div><span class="kbd" style="min-width:70px;text-align:center">${k}</span><span>${d}</span></div>`).join('')}</div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
+}
+function openDoctor() {
+  const checks = [['Docker', 'running, 27.3 · OrbStack', 1], ['Git', '2.47, supports nested worktrees', 1], ['Docker memory', `${DOCKER_LIMIT} GB limit, ${(DOCKER_LIMIT - memUsed()).toFixed(1)} GB free`, 1],
+    ['Port range', '20000–32767 free of the ephemeral range', 1], ['npm registry', 'logged in, provenance checks available', 1], ['VS Code', '<span class="mono">code</span> found at /usr/bin/code', 1], ['Trust', 'hooks changed on this branch, review pending', trustPending ? 0 : 1]];
+  modal(`<div class="mh">Doctor</div><div class="mb"><div class="files" style="font-family:var(--sans);font-size:13px;gap:6px">${checks.map(([n, t, ok]) => `<div>${ok ? ICON.ok : ICON.fail}<b style="width:110px">${n}</b><span class="muted">${t}</span>${!ok && n === 'Trust' ? ' <button class="link" type="button" id="docTrust">Review</button>' : ''}</div>`).join('')}</div>
+    <div class="cli">CLI <code>yarn ty doctor</code></div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
+  const dt = $('#docTrust'); if (dt) dt.onclick = openTrust;
+}
+function openTrust() {
+  modal(`<div class="mh">Review before Treeyard runs it</div><div class="mb">
+    <p style="margin:0">These files changed on <span class="mono">feature/SHOP-157-payment-retry</span>. Treeyard won’t run them until you trust this version.</p>
+    <div class="sect"><h3>Hook <span class="mono">postCreate</span> in treeyard.config.ts</h3><pre class="term" style="height:auto;margin:0"><span class="r">- yarn seed</span>\n<span class="g">+ yarn seed && yarn seed:fixtures</span></pre></div>
+    <div class="sect"><h3>docker-compose.worktree.yml</h3><pre class="term" style="height:auto;margin:0"><span class="g">+ mail:\n+   image: axllent/mailpit:v1.20\n+   ports: ["127.0.0.1:\${MAIL_PORT}:8025"]</span></pre></div>
+  </div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Not now</button><button class="btn primary" type="button" id="trustOk">Trust this version</button></div>`);
+  $('#trustOk').onclick = () => { trustPending = false; $('#rmScrim').hidden = true; toast('Trusted; Treeyard asks again if these files change'); render(); };
+}
+function openRemove(w) {
+  const dirty = [['root', w.root.changes], ...w.repos.map(r => [r.repo, r.changes])].filter(([, c]) => c.length);
+  const unpushed = w.repos.filter(r => r.ahead > 0 && !w.merged), lo = 20000 + w.slot * 100;
+  const steps = [...(w.state !== 'none' ? [`Stop ${proj(w)} and remove its volumes`] : []), ...w.repos.map(r => `Remove ${r.repo} worktree`), 'Remove root worktree', `Free ports ${lo}–${lo + 99}`];
+  modal(`<div class="mh">Remove workspace</div><div class="mb">
+    <div style="font-size:16px;font-weight:600">${w.key} · ${esc(w.title)}</div>
+    ${w.merged ? `<div class="callout">${ICON.ok}<div class="grow">Its branches were merged into develop and deleted on origin.</div></div>` : ''}
+    ${dirty.length ? `<div class="callout err">${ICON.fail}<div class="grow"><b>Can’t remove: uncommitted changes.</b> Commit, stash or discard them first. Submodule pointers in the root are ignored.
+      <div class="files" style="margin-top:6px">${dirty.map(([r, c]) => c.map(([m, f]) => `<div><span class="m">${m}</span>${r}/${esc(f)}</div>`).join('')).join('')}</div></div></div>` : ''}
+    ${unpushed.length ? `<div class="callout warn">${ICON.orphan}<div class="grow"><b>Unpushed commits:</b> ${unpushed.map(r => `${r.repo} is ${r.ahead} ahead`).join(', ')}. Branches stay in git; only the folders go.</div></div>` : ''}
+    <div class="sect"><h3>Removes, in this order</h3><ol class="steps" id="rmSteps">${steps.map(x => `<li>${ICON.none}<span>${esc(x)}</span></li>`).join('')}</ol></div>
+    <div id="rmFail"></div>
+    <div class="cli">CLI <code>yarn ty rm ${w.key}</code></div></div>
+    <div class="mf"><label class="note" style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="rmSim"> Prototype: fail at the root</label><span class="sp"></span>
+      <button class="btn" type="button" id="mClose">Cancel</button><button class="btn danger solid" type="button" id="rmGo" ${dirty.length ? 'disabled' : ''}>Remove workspace</button></div>`);
+  $('#rmGo').onclick = () => {
+    const lis = $('#rmSteps').querySelectorAll('li'), failAt = $('#rmSim').checked ? steps.indexOf('Remove root worktree') : -1;
+    modalBusy = true; $('#rmGo').disabled = true; $('#mClose').disabled = true;
+    const run = i => {
+      if (i > 0 && lis[i - 1].className === 'doing') { lis[i - 1].className = 'done'; lis[i - 1].firstElementChild.outerHTML = ICON.ok; }
+      if (i === failAt) {
+        lis[i].className = 'doing'; lis[i].firstElementChild.outerHTML = ICON.fail; modalBusy = false; $('#mClose').disabled = false;
+        $('#rmFail').innerHTML = `<div class="callout err">${ICON.fail}<div class="grow"><b>git refused:</b> <span class="mono">fatal: working trees containing submodules cannot be moved or removed</span>
+          <div class="note">The stack and repo worktrees are already gone; this is saved, so <span class="mono">yarn ty rm ${w.key} --resume</span> continues here.</div>
+          <div class="acts"><button class="btn" type="button" id="rmRetry">Delete the folder after checks, then prune</button></div></div></div>`;
+        $('#rmRetry').onclick = () => { $('#rmFail').innerHTML = ''; modalBusy = true; lis[i].firstElementChild.outerHTML = ICON.busy; setTimeout(() => run(i + 1), 420); };
+        return;
+      }
+      if (i < lis.length) { lis[i].className = 'doing'; lis[i].firstElementChild.outerHTML = ICON.busy; setTimeout(() => run(i + 1), 420); return; }
+      modalBusy = false; $('#rmScrim').hidden = true; W.splice(W.indexOf(w), 1); selected = W[0]?.key || null; toast(`Removed ${w.key}`); render();
+    };
+    run(0);
+  };
+}
+document.addEventListener('click', e => {
+  if (!e.target.closest('#menu') && !e.target.closest('#moreBtn')) $('#menu').hidden = true;
+  if (!e.target.closest('#vsc') && !e.target.closest('#vscBtn') && !e.target.closest('[data-m="editor"]')) $('#vsc').hidden = true;
+});
+
+/* ---------- open in VS Code ---------- */
+const WT_DIR = '~/code/treeyard';
+let codeOnPath = true, vscMode = 'workspace', vscReuse = false;
+function vscCmd(w) {
+  const target = vscMode === 'folder' ? `${WT_DIR}/${w.key}/${w.repos[0].repo}` : `${WT_DIR}/${w.key}/${w.key}.code-workspace`;
+  return `code ${vscReuse ? '-r ' : ''}${target}`;
+}
+function openVsc(btn, w) {
+  const p = $('#vsc'), r = btn.getBoundingClientRect();
+  const draw = () => {
+    const cmd = vscCmd(w), folders = w.repos.map(x => `${w.key}/${x.repo}`);
+    p.innerHTML = `<h5>Open ${w.key} in VS Code</h5>
+      <label class="opt"><input type="radio" name="vscMode" value="workspace" ${vscMode === 'workspace' ? 'checked' : ''}><span>Workspace</span>
+        <small>Root worktree + ${folders.join(', ')}, so AGENTS.md, skills and launch configs come from this branch. File: ${w.key}/${w.key}.code-workspace</small></label>
+      <label class="opt"><input type="radio" name="vscMode" value="folder" ${vscMode === 'folder' ? 'checked' : ''}><span>Worktree folder only</span>
+        <small>${folders[0]}${folders.length > 1 ? ` (the other ${folders.length - 1} repo is left out)` : ''}</small></label>
+      <label class="chk"><input type="checkbox" id="vscReuse" ${vscReuse ? 'checked' : ''}> Reuse the current window</label>
+      <div class="cmd"><code id="vscCmd">${esc(cmd)}</code><button class="btn" type="button" id="vscCopy">Copy</button></div>
+      ${codeOnPath
+        ? `<div class="status">${ICON.ok}<span><span class="mono">code</span> found at <span class="mono">/usr/bin/code</span></span></div>`
+        : `<div class="status">${ICON.fail}<span><span class="mono">code</span> isn’t on your PATH, so the tool can’t start VS Code. Copy the command and run it after you install the CLI:<br>
+            <span class="muted">macOS: in VS Code run “Shell Command: Install ‘code’ command in PATH”.<br>Linux: the .deb, .rpm and snap packages add it; check with <span class="mono">which code</span>.</span></span></div>`}
+      <div class="row2">
+        <button class="btn primary" type="button" id="vscOpen" ${codeOnPath ? '' : 'disabled'}>Open VS Code</button>
+        ${!codeOnPath && vscMode === 'folder' ? `<button class="btn" type="button" id="vscUri">Open with vscode:// link</button>` : ''}
+      </div>
+      <div class="proto"><button class="switch" type="button" role="switch" aria-checked="${!codeOnPath}" id="vscSim" aria-label="Simulate missing code CLI"></button> Prototype only: simulate a machine without <span class="mono">code</span></div>`;
+    p.querySelectorAll('input[name="vscMode"]').forEach(i => i.onchange = () => { vscMode = i.value; draw(); p.querySelector(`input[name="vscMode"][value="${vscMode}"]`)?.focus(); });
+    $('#vscReuse').onchange = e => { vscReuse = e.target.checked; draw(); $('#vscReuse').focus(); };
+    $('#vscSim').onclick = () => { codeOnPath = !codeOnPath; draw(); };
+    $('#vscCopy').onclick = async () => {
+      try { await navigator.clipboard.writeText(cmd); toast('Command copied'); }
+      catch { const rg = document.createRange(); rg.selectNodeContents($('#vscCmd')); const s = getSelection(); s.removeAllRanges(); s.addRange(rg); toast('Selected, press Ctrl+C'); }
+    };
+    $('#vscOpen').onclick = () => { p.hidden = true; toast(`${ICON.ok} Opened ${vscMode === 'folder' ? folders[0] : w.key + '.code-workspace'} in VS Code`); };
+    const u = $('#vscUri'); if (u) u.onclick = () => { p.hidden = true; toast(`Opened vscode://file${WT_DIR.replace('~', '/home/you')}/${folders[0]}`); };
+  };
+  draw();
+  p.hidden = false;
+  const left = Math.min(Math.max(8, r.right - p.offsetWidth), innerWidth - p.offsetWidth - 8);
+  p.style.left = Math.max(8, left) + 'px'; p.style.top = Math.max(8, Math.min(r.bottom + 4, innerHeight - p.offsetHeight - 8)) + 'px';
+}
+
+/* ---------- new workspace ---------- */
+const REMOTE = new Set(['feature/WEB-93-payment-retry-badge', 'bugfix/SHOP-151-discount-on-cart-merge']);
+const MAIN_CHECKOUT = { root: 'develop', 'shop-api': 'develop', 'shop-web': 'develop' };
+const REPO_BASES = [['develop', 'from develop'], ['release', 'from release'], ['detached', 'detached, for review']];
+const NREPOS = [
+  { id: 'root', repo: 'root', fixed: true, bases: [['develop', 'new from develop'], ['detached', 'detached at develop']] },
+  { id: 'api', repo: 'shop-api', bases: REPO_BASES },
+  { id: 'fe', repo: 'shop-web', bases: REPO_BASES },
+  { id: 'mobile', repo: 'shop-mobile', missing: true },
+];
+let op = null, nOpener = null, justCreated = null, infraOpen = false, optOpen = false;
+const nPref = { api: 'docker', fe: 'local' };
+const slug = t => t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').split('-').slice(0, 4).join('-') || 'work';
+const normKey = () => { const raw = $('#nKey').value.trim(), m = raw.match(/([A-Za-z][A-Za-z0-9]*-\d+)(?!.*[A-Za-z][A-Za-z0-9]*-\d+)/); return (/[\/\s]/.test(raw) && m ? m[1] : raw).toUpperCase(); };
+const normBranch = b => b.trim().replace(/^refs\/heads\//, '').replace(/^origin\//, '');
+const usedSlots = () => new Set([...W.map(w => w.slot), ...orphans.flatMap(o => o.ports.map(x => Math.floor((x - 20000) / 100)))]);
+function nextSlot() { const u = usedSlots(); let i = 1; while (u.has(i)) i++; return i; }
+function branchErr(b) {
+  if (!b) return 'Enter a branch name';
+  if (/\s/.test(b)) return 'Branch names can’t contain spaces';
+  if (/\.\.|^[\/.-]|[\/.]$|\.lock$|[~^:?*\[\\]|@\{/.test(b)) return `“${b}” isn’t a valid git branch name`;
+  return '';
+}
+function nBuildRows() {
+  $('#nRepos').innerHTML = NREPOS.map(r => r.missing
+    ? `<div class="nw-row off" data-r="${r.id}"><span class="nw-name"><input type="checkbox" disabled aria-label="${r.repo} is not in the config"><span class="mono">${r.repo}</span></span><div class="note" style="grid-column:2 / -1">Not in treeyard.config.ts yet; add it there to use it in a workspace.</div></div>`
+    : `<div class="nw-row" data-r="${r.id}"><label class="nw-name"><input type="checkbox" id="r_${r.id}" ${r.fixed ? 'checked disabled' : ''} aria-label="Include ${r.repo}"><span class="mono">${r.repo}</span></label>
+       <input class="nw-in mono" id="b_${r.id}" aria-label="${r.repo} branch" spellcheck="false" autocomplete="off">
+       <select id="x_${r.id}" aria-label="${r.repo} base">${r.bases.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>
+       <div class="nw-msg note" id="m_${r.id}"></div></div>`).join('');
+  NREPOS.filter(r => !r.missing).forEach(r => {
+    $('#b_' + r.id).addEventListener('input', e => { e.target.dataset.touched = '1'; nPreview(); });
+    $('#x_' + r.id).addEventListener('input', nPreview);
+    if (!r.fixed) $('#r_' + r.id).addEventListener('input', nPreview);
+  });
+}
+nBuildRows();
+function nDefaults() {
+  $('#nTitle').value = 'Retry payment webhook with backoff';
+  $('#nKey').value = 'SHOP-160';
+  $('#r_api').checked = true; $('#r_fe').checked = false;
+  NREPOS.filter(r => !r.missing).forEach(r => { delete $('#b_' + r.id).dataset.touched; $('#x_' + r.id).value = r.bases[0][0]; });
+  nPref.api = 'docker'; nPref.fe = 'local';
+  $('#nPorts').value = 'auto'; $('#nShare').value = cacheDefault ? 'on' : 'off'; $('#nSimFail').checked = false;
+}
+function nState() {
+  const key = normKey(), title = $('#nTitle').value.trim();
+  const rows = NREPOS.filter(r => !r.missing).map(r => {
+    const b = $('#b_' + r.id);
+    if (!b.dataset.touched) b.value = `feature/${key || 'KEY'}-${slug(title)}`;
+    return { id: r.id, repo: r.repo, on: !!r.fixed || $('#r_' + r.id).checked, branch: normBranch(b.value), base: $('#x_' + r.id).value };
+  });
+  const root = rows[0], repos = rows.slice(1).filter(r => r.on);
+  const api = repos.some(r => r.repo === 'shop-api'), fe = repos.some(r => r.repo === 'shop-web'), auto = $('#nPorts').value === 'auto';
+  const apiRt = !api ? 'main' : auto ? nPref.api : 'docker', feRt = !fe || !auto ? 'off' : nPref.fe;
+  let keyErr = '';
+  if (!key) keyErr = 'Enter the ticket key';
+  else if (!/^[A-Z][A-Z0-9]*-\d+$/.test(key)) keyErr = 'Use a ticket key like SHOP-123';
+  else if (W.some(w => w.key === key)) keyErr = `${key} already has a workspace`;
+  else if (orphans.some(o => o.project === 'ty-shop-' + key.toLowerCase())) keyErr = `An orphaned stack still uses ty-shop-${key.toLowerCase()}; remove it first`;
+  const errs = {};
+  rows.forEach(r => {
+    if (!r.on || (r.repo === 'root' && r.base === 'detached')) return;
+    const e = branchErr(r.branch);
+    if (e) errs[r.id] = e;
+    else if (r.base !== 'detached' && MAIN_CHECKOUT[r.repo] === r.branch) errs[r.id] = `${r.branch} is checked out in the main checkout, and Git won’t check a branch out twice. Choose “detached”.`;
+  });
+  const slot = nextSlot(), need = api ? 3 : feRt === 'docker' ? .3 : 0, free = DOCKER_LIMIT - memUsed();
+  const problems = [keyErr, ...Object.values(errs), need > free ? 'Not enough Docker memory; stop another stack first' : ''].filter(Boolean);
+  return { key, title, root, repos, rows, api, fe, auto, apiRt, feRt, share: $('#nShare').value === 'on', slot, keyErr, errs, need, free, problems };
+}
+function modeText(r) {
+  if (!r.on) return 'Not in this workspace';
+  if (r.repo === 'root' && r.base === 'detached') return 'Detached at origin/develop, for work that doesn’t change the stack';
+  if (r.base === 'detached') return `Detached at origin/${esc(r.branch)}, read-only review`;
+  if (REMOTE.has(r.branch)) return `Existing branch origin/${esc(r.branch)}, tracked`;
+  return `New branch from origin/${r.base}`;
+}
+function nPreview() {
+  const st = nState(), typedKey = $('#nKey').value.trim() !== '';
+  $('#nKey').classList.toggle('bad', !!st.keyErr && typedKey);
+  $('#nKeyMsg').textContent = st.keyErr || `Folder ../treeyard/${st.key}/ · stack ty-shop-${st.key.toLowerCase()}`;
+  $('#nKeyMsg').style.color = st.keyErr && typedKey ? 'var(--red)' : '';
+  st.rows.forEach(r => {
+    $(`.nw-row[data-r="${r.id}"]`).classList.toggle('off', !r.on);
+    const b = $('#b_' + r.id);
+    b.disabled = !r.on || (r.repo === 'root' && r.base === 'detached'); $('#x_' + r.id).disabled = !r.on;
+    b.classList.toggle('bad', !!st.errs[r.id]);
+    $('#m_' + r.id).innerHTML = st.errs[r.id] ? `<span style="color:var(--red)">${esc(st.errs[r.id])}</span>` : modeText(r);
+  });
+  $('#nApiRt').disabled = !st.api || !st.auto; $('#nApiRt').value = st.apiRt;
+  $('#nFeRt').disabled = !st.fe || !st.auto; $('#nFeRt').value = st.feRt;
+  $('#nOptNote').textContent = !st.auto ? 'Internal only: no host ports, so the API runs in Docker and the frontend is off. Your choices come back with a port block.'
+    : [!st.api ? 'Tick shop-api to run its own API.' : '', !st.fe ? 'Tick shop-web to run a frontend.' : ''].filter(Boolean).join(' ');
+  const base = 20000 + st.slot * 100, L = [];
+  L.push(`Root${st.repos.map(r => ' + ' + r.repo).join('')}${st.repos.length ? '' : ' only: no stack starts; add a repo later from the workspace menu'}.`);
+  if (st.api) L.push(st.share ? 'Reuses the image and package cache: ready in about 40 s.' : 'Builds the image and installs dependencies: about 4 min.');
+  if (st.api || st.feRt === 'docker') L.push(st.auto ? `Ports ${base}–${base + 99} on 127.0.0.1${st.api ? `: api :${base + 1}` : ':'}${st.feRt !== 'off' ? `${st.api ? ',' : ''} frontend :${base + 30}` : ''}${st.apiRt === 'local' ? `, db :${base + 6}, search :${base + 92}` : ''}.` : 'Internal only: no host ports; tests run inside the stack.');
+  if (st.feRt !== 'off') L.push(`The frontend ${st.feRt === 'local' ? 'runs on your machine and ' : ''}talks to ${st.api ? `this workspace’s API (:${base + 1})` : 'the main stack’s API (:3001)'}.`);
+  if (st.need) L.push(`<span class="${st.need > st.free ? 'err' : ''}">Needs about ${st.need} GB of Docker memory; ${st.free.toFixed(1)} GB free.</span>`);
+  if (st.problems.length) L.push(`<span class="err"><b>Can’t create yet:</b> ${esc(st.problems[0])}${st.problems.length > 1 ? ` (and ${st.problems.length - 1} more, shown above)` : ''}</span>`);
+  $('#nPreview').innerHTML = L.map(x => `<div>${x}</div>`).join('');
+  $('#nCreate').disabled = !!st.problems.length || !!op;
+  $('#nRunSum').textContent = [st.api ? `API ${st.apiRt === 'local' ? 'on host' : 'in Docker'}` : '', st.fe ? `frontend ${{ local: 'on host', docker: 'in Docker', off: 'off' }[st.feRt]}` : '', st.auto ? 'port block' : 'internal only', st.share ? 'reuse caches' : 'build everything'].filter(Boolean).join(' · ');
+  $('#nCli').textContent = `yarn ty add ${st.key || '<KEY>'} root=${st.root.base === 'detached' ? '@detached' : st.root.branch}` +
+    st.repos.map(r => ` ${r.repo}=${r.branch}${r.base === 'detached' ? '@detached' : r.base !== 'develop' ? '@' + r.base : ''}`).join('') +
+    (st.api ? ` --api ${st.apiRt}` : '') + (st.fe ? ` --fe ${st.feRt}` : '') + (st.auto ? '' : ' --no-ports') + (st.share ? '' : ' --no-cache');
+  return st;
+}
+['#nTitle', '#nKey', '#nPorts', '#nShare'].forEach(x => $(x).addEventListener('input', nPreview));
+$('#nKey').addEventListener('blur', () => { const k = normKey(); if (k && k !== $('#nKey').value) { $('#nKey').value = k; nPreview(); } });
+$('#nRepos').addEventListener('focusout', e => { if (e.target.matches('.nw-in')) { const v = normBranch(e.target.value); if (v !== e.target.value) { e.target.value = v; nPreview(); } } });
+$('#nApiRt').addEventListener('input', () => { if (!$('#nApiRt').disabled) nPref.api = $('#nApiRt').value; nPreview(); });
+$('#nFeRt').addEventListener('input', () => { if (!$('#nFeRt').disabled) nPref.fe = $('#nFeRt').value; nPreview(); });
+function nFreeze(on) { $('#nCreate').hidden = on; $('#nFields').hidden = on; $('#nPreview').hidden = on; $('.nw-cli').hidden = on; $('#nFields').disabled = on; $('#nSimFail').disabled = on; $('#nX').disabled = on; }
+function resetNew() {
+  nFreeze(false); $('#nProg').hidden = true; $('#nRunBox').open = false; $('#nSteps').hidden = true; $('#nSteps').innerHTML = ''; $('#nFail').hidden = true; $('#nFail').innerHTML = '';
+  $('#nCancel').textContent = 'Cancel'; $('#nCancel').hidden = false;
+}
+function openNew() {
+  if (op) { $('#newScrim').hidden = false; return; }
+  if (svc === 3) { toast('Fix treeyard.config.ts first; creating workspaces is off until it loads'); return; }
+  nOpener = document.activeElement; resetNew(); nDefaults(); $('#newScrim').hidden = false; nPreview(); $('#nTitle').focus();
+}
+function closeNew(force) {
+  if (op && !force) return;
+  $('#newScrim').hidden = true;
+  if (nOpener && document.contains(nOpener)) nOpener.focus();
+}
+function opLater(o, fn, ms) { o.timers.push(setTimeout(() => { if (op === o && !o.stop) fn(); }, ms)); }
+function opEnd(o) { o.stop = true; o.timers.forEach(clearTimeout); if (op === o) op = null; }
+$('#nX').onclick = () => closeNew();
+$('#nCancel').onclick = () => {
+  if (!op) return closeNew();
+  const o = op, n = o.done; opEnd(o); resetNew(); closeNew(true);
+  toast(n ? `Cancelled. Rolled back the ${n} step${n === 1 ? '' : 's'} that had run; nothing is left behind` : 'Cancelled before anything ran');
+};
+$('#newScrim').onclick = e => { if (e.target.id === 'newScrim') closeNew(); };
+$('#newForm').addEventListener('keydown', e => {
+  if (e.key !== 'Tab') return;
+  const f = [...$('#newForm').querySelectorAll('button, input, select')].filter(x => !x.disabled && !x.closest('[hidden]'));
+  if (!f.length) return;
+  const first = f[0], last = f[f.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
+$('#newForm').onsubmit = e => {
+  e.preventDefault();
+  if (op) return;
+  const st = nPreview();
+  if (st.problems.length) return;
+  const { key: k, root, repos, api, apiRt, feRt, auto, share, slot } = st, lo = 20000 + slot * 100;
+  const steps = ['Fetch origin', `Create root worktree (${root.base === 'detached' ? 'detached at develop' : root.branch})`,
+    ...repos.map(r => `Add ${r.repo} worktree (${r.base === 'detached' ? 'detached at ' + r.branch : r.branch})`), 'Fill config templates and copy local secrets',
+    ...(api || feRt === 'docker' ? [...(auto ? [`Reserve ports ${lo}–${lo + 99} in the registry`] : []), 'Check the resolved compose config'] : []),
+    ...(api ? (share ? ['Start db, cache, search, broker, storage', 'Restore seeded database (migrations a71c03)', 'Restore search index (mappings 5d0e88)']
+      : ['Build the API image', 'Install dependencies', 'Start db, cache, search, broker, storage', 'Run migrations and seed the test client', 'Build the search index']) : []),
+    ...(apiRt === 'local' ? ['Print the API command and environment'] : []),
+    ...(feRt === 'local' ? ['Print the frontend command'] : feRt === 'docker' ? ['Start the frontend and check it answers'] : [])];
+  const o = op = { stop: false, done: 0, timers: [], t0: Date.now() };
+  let failAt = $('#nSimFail').checked ? steps.findIndex(x => /seed/i.test(x)) : -1;
+  nFreeze(true); $('#nCreate').disabled = true; $('#nCancel').textContent = 'Cancel and roll back';
+  const ol = $('#nSteps'); ol.hidden = false; $('#nFail').hidden = true; $('#nProg').hidden = false;
+  const prog = i => { $('#nProgTxt').textContent = `Step ${Math.min(i + 1, steps.length)} of ${steps.length}`; $('#nProgEta').textContent = i >= steps.length ? '' : `about ${Math.max(1, Math.round((steps.length - i) * (share ? 3.5 : 22)))} s left`; $('#nProgBar').style.width = (100 * i / steps.length) + '%'; $('#nProgRole').setAttribute('aria-valuenow', Math.round(100 * i / steps.length)); };
+  ol.innerHTML = steps.map(x => `<li>${ICON.none}<span>${esc(x)}</span></li>`).join('');
+  const lis = ol.querySelectorAll('li');
+  const run = i => {
+    if (i > 0 && lis[i - 1].className === 'doing') { lis[i - 1].className = 'done'; lis[i - 1].firstElementChild.outerHTML = ICON.ok; o.done = i; }
+    prog(i);
+    if (i === failAt) {
+      lis[i].className = 'doing'; lis[i].firstElementChild.outerHTML = ICON.fail; $('#nProgTxt').textContent = `Stopped at step ${i + 1} of ${steps.length}`; $('#nProgEta').textContent = '';
+      const f = $('#nFail'); f.hidden = false;
+      f.innerHTML = `<div class="callout err">${ICON.fail}<div class="grow"><b>${esc(steps[i])} failed.</b> <span class="mono">ERROR: relation "payment_attempts" does not exist</span>
+        <div class="note">Log: ~/.treeyard/logs/${k}/create.log · the ${i} finished steps are kept until you choose</div>
+        <div class="acts"><button class="btn" type="button" id="nRetry">Retry this step</button><button class="btn danger" type="button" id="nRollback">Roll back</button></div></div></div>`;
+      $('#nRetry').onclick = () => { failAt = -1; f.hidden = true; $('#nCancel').hidden = false; f.innerHTML = ''; lis[i].firstElementChild.outerHTML = ICON.busy; opLater(o, () => run(i + 1), 380); };
+      $('#nRollback').onclick = () => { const n = o.done; opEnd(o); resetNew(); closeNew(true); toast(`Rolled back ${n} steps: worktrees, port block and containers removed`); };
+      $('#nCancel').hidden = true; $('#nRetry').focus();
+      return;
+    }
+    if (i < lis.length) { lis[i].className = 'doing'; lis[i].firstElementChild.outerHTML = ICON.busy; opLater(o, () => run(i + 1), 380); return; }
+    opEnd(o);
+    let services = [];
+    if (api) services = mk(slot, apiRt, feRt);
+    else if (st.fe) services = mk(slot, 'docker', feRt).filter(x => x.name === 'frontend').map(x => ({ ...x, target: 'main stack · :3001' }));
+    if (!auto) services.forEach(x => x.expose = false);
+    W.unshift({ key: k, title: st.title || k, state: api || feRt === 'docker' ? 'running' : 'none', slot, created: 'Today',
+      repos: repos.map(r => ({ repo: r.repo, branch: r.base === 'detached' ? `${r.branch} (detached)` : r.branch, base: r.base === 'detached' ? 'develop' : r.base, changes: [], ahead: 0, behind: 0 })),
+      root: { branch: root.base === 'detached' ? 'develop (detached)' : root.branch, changes: [] },
+      share: Object.fromEntries(SHARE_DEF.map(d => [d.id, share ? 'on' : 'off'])), pending: {}, services, lastTest: null });
+    justCreated = { k, secs: Math.max(1, Math.round((Date.now() - o.t0) / 1000)) }; resetNew(); closeNew(true); selected = k; view = 'worktrees'; tab = 'services'; render(); $('#rdyCode')?.focus();
+  };
+  run(0);
+};
+
+/* ---------- command palette ---------- */
+function palItems(q) {
+  const w = view === 'worktrees' ? cur() : null, items = [];
+  if (w) {
+    const g = `This workspace · ${w.key}`, running = w.state === 'running' || w.state === 'busy';
+    if (w.state !== 'none') items.push({ g, label: running ? 'Stop stack' : 'Start stack', run: () => act(w, running ? 'stop' : 'start') });
+    if (running) items.push({ g, label: 'Run tests', kbd: 'T', run: () => act(w, 'test') });
+    items.push({ g, label: 'Open in VS Code', kbd: 'E', run: () => setTimeout(() => openVsc($('#vscBtn'), w)) });
+    if (w.state !== 'none') items.push({ g, label: 'Re-seed test database', run: () => { applyPending(w); toast(`${ICON.busy} Re-seeding ${w.key}…`); } });
+    items.push({ g, label: 'Copy environment as JSON', run: () => openEnv(w) });
+    items.push({ g, label: 'Remove workspace…', run: () => openRemove(w) });
+  }
+  const G = 'Treeyard';
+  items.push({ g: G, label: 'New workspace', kbd: 'C', run: openNew }, { g: G, label: 'Go to Ports', kbd: 'P', run: () => { view = 'ports'; render(); } },
+    { g: G, label: 'Go to Caches', run: () => { view = 'caches'; render(); } }, { g: G, label: 'Check for Treeyard updates', run: () => { view = 'updates'; render(); } },
+    { g: G, label: 'Run doctor', run: openDoctor }, { g: G, label: 'Keyboard shortcuts', kbd: '?', run: openKeys }, { g: G, label: 'Review changed hooks', run: openTrust }, { g: G, label: 'Remove orphaned stacks', run: () => { view = 'orphans'; render(); } });
+  W.forEach(x => items.push({ g: 'Go to workspace', label: `${x.key}  ${x.title}`, run: () => { view = 'worktrees'; selected = x.key; render(); } }));
+  const ql = q.toLowerCase();
+  return items.filter(x => x.label.toLowerCase().includes(ql) || x.g.toLowerCase().includes(ql));
+}
+let palSel = 0;
+function renderPal() {
+  const items = palItems($('#palIn').value); palSel = Math.min(palSel, Math.max(0, items.length - 1));
+  $('#palList').innerHTML = items.map((x, i) => `${i === 0 || items[i - 1].g !== x.g ? `<div class="pal-group" role="presentation">${esc(x.g)}</div>` : ''}<button class="pal-item" role="option" type="button" data-i="${i}" aria-selected="${i === palSel}">${esc(x.label)}${x.kbd ? `<span class="kbd">${x.kbd}</span>` : ''}</button>`).join('') || '<div class="muted" style="padding:8px">No matches</div>';
+  $('#palList').querySelectorAll('.pal-item').forEach(b => b.onclick = () => { closePal(); items[+b.dataset.i].run(); });
+}
+function openPal() { $('#palScrim').hidden = false; $('#palIn').value = ''; palSel = 0; renderPal(); $('#palIn').focus(); }
+function closePal() { $('#palScrim').hidden = true; }
+$('#openPal').onclick = openPal;
+$('#palIn').oninput = () => { palSel = 0; renderPal(); };
+$('#palIn').onkeydown = e => {
+  const items = palItems($('#palIn').value);
+  if (e.key === 'ArrowDown') { palSel = Math.min(items.length - 1, palSel + 1); renderPal(); e.preventDefault(); }
+  if (e.key === 'ArrowUp') { palSel = Math.max(0, palSel - 1); renderPal(); e.preventDefault(); }
+  if (e.key === 'Enter' && items[palSel]) { closePal(); items[palSel].run(); }
+};
+$('#palScrim').onclick = e => { if (e.target.id === 'palScrim') closePal(); };
+
+document.addEventListener('keydown', e => {
+  const typing = /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPal(); return; }
+  if (e.key === 'Escape') { document.body.classList.remove('navopen'); closePal(); closeNew(); if (!modalBusy) $('#rmScrim').hidden = true; $('#menu').hidden = true; $('#vsc').hidden = true; return; }
+  if (typing || !$('#newScrim').hidden || !$('#palScrim').hidden || !$('#rmScrim').hidden) return;
+  if (e.key === 'c') { e.preventDefault(); openNew(); }
+  if (e.key === 'p') { view = 'ports'; render(); }
+  if (e.key === 'e' && view === 'worktrees' && cur()) { e.preventDefault(); openVsc($('#vscBtn'), cur()); }
+  if (e.key === 't' && view === 'worktrees' && cur()) { e.preventDefault(); if (cur().state === 'running') act(cur(), 'test'); else toast(cur().state === 'none' ? `${cur().key} has no stack, so there are no tests to run` : `Start ${cur().key}’s stack first; then T runs its tests`); }
+  if (e.key === '?') { e.preventDefault(); openKeys(); }
+  if (e.key === 'j' || e.key === 'k') {
+    if (view !== 'worktrees') return;
+    const i = W.findIndex(w => w.key === selected), n = W[Math.min(W.length - 1, Math.max(0, i + (e.key === 'j' ? 1 : -1)))];
+    if (n) { selected = n.key; render(); }
+  }
+});
+const narrow = () => matchMedia('(max-width: 1100px)').matches;
+document.querySelectorAll('.nav[data-view]').forEach(b => b.onclick = () => { view = b.dataset.view; if (view === 'worktrees') selected = narrow() ? null : (selected || W[0]?.key); render(); });
+
+$('#projBtn').onclick = e => {
+  e.stopPropagation();
+  const m = $('#menu'), r = e.currentTarget.getBoundingClientRect();
+  m.innerHTML = PROJECTS.map((p, i) => `<button type="button" data-p="${i}"><span class="logo" style="width:18px;height:18px;border-radius:5px;display:grid;place-items:center;font-size:10px;font-weight:700;background:${i ? 'var(--green)' : 'var(--accent)'};color:var(--accent-fg)">${p.logo}</span><span style="display:grid"><span>${p.name}</span><span class="note">${p.path} · ${p.how}</span></span>${i ? '' : '<span class="kbd">✓</span>'}</button>`).join('') +
+    `<button type="button" data-p="add">Add project…</button><div class="note" style="padding:6px 8px;border-top:1px solid var(--line);margin-top:4px">Phase 3: the machine service runs at localhost:7700 and serves both projects. In a project you can also run <span class="mono">yarn ty ui</span>.</div>`;
+  m.hidden = false; m.style.top = (r.bottom + 4) + 'px'; m.style.left = r.left + 'px'; m.style.width = '300px';
+  m.querySelectorAll('button').forEach(b => b.onclick = () => { m.hidden = true; m.style.width = '';
+    toast(b.dataset.p === 'add' ? 'Pick a folder with a treeyard.config.ts, or run <span class="mono">ty project add &lt;path&gt;</span>' : b.dataset.p === '1' ? 'Would switch to Notes App; this prototype only has Acme Shop data' : 'Already on Acme Shop'); });
+};
+
+$('#docBtn').onclick = openDoctor;
+$('#keysBtn').onclick = openKeys;
+$('#svcBtn').onclick = () => { svc = (svc + 1) % SVC.length; render(); };
+function render() { renderSide(); renderList(); renderDetail(); $('#paneDetail').classList.toggle('noprops', view !== 'worktrees'); $('#app').classList.toggle('nosel', view === 'worktrees' && !selected); $('#app').classList.toggle('vother', view !== 'worktrees');
+  const sc = $('#paneList .scroll');
+  if (sc && view === 'worktrees') {
+    const merged = W.filter(x => x.merged), items = [];
+    if (SVC[svc].banner) items.push([svc === 2 ? 'warn' : 'err', SVC[svc].banner, '']);
+    if (trustPending) items.push(['warn', '<b>Hooks changed on SHOP-157.</b> They won’t run until you review them.', '<button class="btn" type="button" id="trustBtn">Review</button>']);
+    if (merged.length) items.push(['ok', `<b>${merged.map(x => x.key).join(', ')}</b>: branches merged and deleted on origin.`, '<button class="btn" type="button" id="mergedRm">Remove…</button>']);
+    if (items.length) sc.insertAdjacentHTML('afterbegin', `<section class="attn" aria-label="Needs attention"><div class="attn-h">Needs attention <span class="muted">${items.length}</span></div>
+      ${items.map(([k, t, a]) => `<div class="attn-i">${k === 'ok' ? ICON.ok : k === 'warn' ? ICON.orphan.replaceAll('var(--red)', 'var(--yellow)') : ICON.orphan}<div>${t}</div>${a}</div>`).join('')}</section>`);
+    const mr = $('#mergedRm'); if (mr) mr.onclick = () => openRemove(merged[0]);
+    const tb = $('#trustBtn'); if (tb) tb.onclick = openTrust;
+  } else if (SVC[svc].banner) sc?.insertAdjacentHTML('afterbegin', `<div class="callout ${svc === 2 ? 'warn' : 'err'}" style="margin:12px 16px">${ICON.orphan}<div class="grow">${SVC[svc].banner}</div></div>`);
+}
+document.documentElement.lang = 'en';
+const FOCUS_ATTRS = ['data-key', 'data-tab', 'data-rt', 'data-exp', 'data-view', 'data-sh', 'data-port', 'data-act', 'data-mode', 'data-ch', 'data-fix', 'data-who', 'data-open', 'data-clr', 'data-snap'];
+function focusKey(el) {
+  if (!el || el === document.body || el === document.documentElement) return null;
+  if (el.id) return '#' + el.id;
+  for (const a of FOCUS_ATTRS) if (el.hasAttribute(a)) return `[${a}="${el.getAttribute(a).replace(/"/g, '\\"')}"]`;
+  return null;
+}
+function keepFocus(fn) {
+  return (...args) => {
+    const k = focusKey(document.activeElement), wasAct = document.activeElement?.hasAttribute?.('data-act');
+    fn(...args);
+    const lost = !document.activeElement || document.activeElement === document.body;
+    if (k && lost) (document.querySelector(k) || (wasAct ? document.querySelector('#paneDetail [data-act], #vscBtn') : null))?.focus();
+  };
+}
+render = keepFocus(render); renderDetail = keepFocus(renderDetail);
+function trapTab(root, e) {
+  if (e.key !== 'Tab') return;
+  const f = [...root.querySelectorAll('button, input, select, a[href], [tabindex]:not([tabindex="-1"])')].filter(x => !x.disabled && !x.closest('[hidden]'));
+  if (!f.length) return;
+  const first = f[0], last = f[f.length - 1];
+  if (e.shiftKey && (document.activeElement === first || !root.contains(document.activeElement))) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && (document.activeElement === last || !root.contains(document.activeElement))) { e.preventDefault(); first.focus(); }
+}
+[['#rmScrim', '#rmBox'], ['#menu', '#menu'], ['#vsc', '#vsc']].forEach(([wrapSel, boxSel]) => {
+  const wrap = $(wrapSel), box = $(boxSel);
+  if (boxSel === '#rmBox') { box.setAttribute('aria-modal', 'true'); }
+  if (boxSel === '#menu') box.setAttribute('role', 'menu');
+  box.addEventListener('keydown', e => {
+    if (boxSel === '#menu' && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+      e.preventDefault(); const items = [...box.querySelectorAll('button:not([disabled])')], i = items.indexOf(document.activeElement);
+      const n = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : (i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; items[n]?.focus(); return;
+    }
+    trapTab(box, e);
+  });
+  new MutationObserver(() => {
+    if (!wrap.hidden) {
+      if (boxSel === '#menu') box.querySelectorAll('button').forEach(b => b.setAttribute('role', 'menuitem'));
+      if (!box.contains(document.activeElement)) { wrap._opener = document.activeElement; (box.querySelector('#mClose, input[type="radio"]:checked') || box.querySelector('button:not([disabled]), input:not([disabled]), select'))?.focus(); }
+    } else {
+      let o = wrap._opener; wrap._opener = null;
+      if (!o || !document.contains(o) || o.closest('[hidden]')) o = document.querySelector('#moreBtn') || document.querySelector('#paneDetail button');
+      if (o && (!document.activeElement || document.activeElement === document.body || box.contains(document.activeElement))) o.focus();
+    }
+  }).observe(wrap, { attributes: true, attributeFilter: ['hidden'] });
+});
+$('.side').addEventListener('keydown', e => { if (document.body.classList.contains('navopen')) trapTab($('.side'), e); });
+$('#navBtn').onclick = () => { const o = document.body.classList.toggle('navopen'); $('#navBtn').setAttribute('aria-expanded', o); if (o) $('#projBtn').focus(); };
+document.addEventListener('click', e => { if (document.body.classList.contains('navopen') && (e.target.closest('.side .nav') || (!e.target.closest('.side') && !e.target.closest('#navBtn')))) { document.body.classList.remove('navopen'); $('#navBtn').setAttribute('aria-expanded', 'false'); } });
+$('#mNew').onclick = () => openNew();
+if (narrow()) selected = null;
+render();
+</script>
+
