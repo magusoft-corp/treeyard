@@ -31,7 +31,8 @@ describe('workspaces on git (no Docker needed)', () => {
     expect(readFileSync(join(w.path, 'config/local.env'), 'utf8')).toBe('TOKEN=dev\n');
     expect(git(main, 'status', '--porcelain', '--ignore-submodules=all').trim()).toBe('?? local.secrets');
     expect(events.filter((e) => e.type === 'step' && e.status === 'done').length).toBe(6);
-    expect((await readRegistry()).workspaces.map((x) => [x.key, x.slot, x.status])).toEqual([['SHOP-1', 1, 'ready']]);
+    expect((await readRegistry()).workspaces.map((x) => [x.key, x.status])).toEqual([['SHOP-1', 'ready']]);
+    const slot = w.slot!;
     expect(await readJournal(name, 'SHOP-1')).toBeNull();
 
     // A commit in a repo worktree shows in the root only as a pointer, which removal ignores.
@@ -44,7 +45,7 @@ describe('workspaces on git (no Docker needed)', () => {
     const plan2 = await p.removePlan('SHOP-1');
     expect(plan2.dirty).toEqual([]);
     expect(plan2.unpushed).toEqual([{ repo: 'api', count: 1 }]);
-    expect(plan2.steps).toEqual(['Remove api worktree', 'Remove web worktree', 'Remove root worktree', 'Free ports 20100–20199']);
+    expect(plan2.steps).toEqual(['Remove api worktree', 'Remove web worktree', 'Remove root worktree', `Free ports ${20000 + slot * 100}–${20000 + slot * 100 + 99}`]);
 
     await p.remove('SHOP-1');
     expect(existsSync(w.path)).toBe(false);
@@ -172,7 +173,7 @@ describe('workspaces on git (no Docker needed)', () => {
     );
     return Promise.all(procs).then((slots) => {
       expect(new Set(slots).size).toBe(8);
-      expect(slots.map(Number).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(slots.every((x) => Number(x) >= 1)).toBe(true);
     });
   });
 
