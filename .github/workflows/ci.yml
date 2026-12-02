@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux x64 and arm64 run the Docker and browser tests too; macOS runners have no Docker,
+        # so they run everything that doesn't need it (unit, git layout, CLI, UI server).
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: git --version && (docker version --format '{{.Server.Version}}' || true)
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Spike: nested root-plus-submodule worktrees
+        run: scripts/spike-nested-worktrees.sh "$RUNNER_TEMP"
+      - name: Install Chromium for the UI test
+        if: runner.os == 'Linux'
+        run: npx playwright-core install --with-deps chromium
+      - run: npm test
+      - name: Package
+        run: npm pack --dry-run
