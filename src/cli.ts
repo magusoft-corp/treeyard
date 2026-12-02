@@ -765,6 +765,33 @@ program
   });
 
 program
+  .command('migrate')
+  .description('rewrite treeyard.config.ts for this version of Treeyard (shows the diff first)')
+  .option('--check', 'only show what would change; exit 1 when something would')
+  .option('--json', 'print the plan as JSON')
+  .action(async (o) => {
+    const { findProjectRoot, findConfigFile } = await import('./core/config.js');
+    const { planMigrations } = await import('./core/migrations.js');
+    const { readFile, writeFile } = await import('node:fs/promises');
+    const root = await findProjectRoot(process.cwd());
+    const file = root ? await findConfigFile(root) : null;
+    if (!file) fail('No treeyard.config.ts here or above');
+    const text = await readFile(file, 'utf8');
+    const plan = planMigrations(text);
+    const name = /name:\s*['"]([^'"]+)['"]/.exec(text)?.[1] ?? root!.split('/').pop();
+    if (o.json) {
+      console.log(JSON.stringify({ name, file, applied: plan.applied, diff: plan.diff }));
+      process.exit(o.check && plan.applied.length ? 1 : 0);
+    }
+    if (!plan.applied.length) return console.log(`${ok} ${file} is up to date.`);
+    for (const a of plan.applied) console.log(`${c.bold('•')} ${a.describe}`);
+    for (const l of plan.diff) console.log(l.t === '+' ? c.green(`+ ${l.s}`) : l.t === '-' ? c.red(`- ${l.s}`) : c.dim(`  ${l.s}`));
+    if (o.check) process.exit(1);
+    await writeFile(file, plan.text);
+    console.log(`${ok} Rewrote ${file}; review it and commit.`);
+  });
+
+program
   .command('housekeep')
   .description('stop idle stacks and list workspaces whose branches were merged or deleted')
   .action(async () => {
@@ -903,8 +930,23 @@ service
       if (u.breaking) console.log(c.yellow(`! ${target} has breaking changes; read ${u.notes} first.`));
     }
     const roots = (await P.listProjects()).map((x) => x.root);
-    const r = await S.machineUpdate(target ?? '', { ack: o.yes, source: o.from }, (l) => console.log(c.dim(l)), roots).catch(fail);
+    const log = (l: string) => console.log(c.dim(l));
+    const prep = await S.prepareUpdate(target ?? '', { source: o.from }, log, roots).catch(fail);
+    if (prep.breaking) console.log(c.yellow(`! ${prep.version} has breaking changes for configs written for ${prep.current}.`));
+    for (const ch of prep.changes) {
+      console.log(`\n${c.bold(`${ch.name}: treeyard.config.ts`)} ${c.dim(ch.root)}`);
+      for (const a of ch.applied) console.log(`  • ${a.describe}`);
+      for (const l of ch.diff) console.log(l.t === '+' ? c.green(`  + ${l.s}`) : l.t === '-' ? c.red(`  - ${l.s}`) : c.dim(`    ${l.s}`));
+    }
+    let ack = !!o.yes;
+    if ((prep.breaking || prep.changes.length) && !ack) {
+      if (!process.stdin.isTTY) fail('Confirm the breaking change and config diff with --yes');
+      ack = ['y', 'yes'].includes(await ask(`\nSwitch the machine service to ${prep.version}? [y/N] `));
+      if (!ack) fail(`Not switched; ${prep.version} stays installed next to ${prep.current} until the next update`);
+    }
+    const r = await S.machineUpdate(prep.version, { ack }, log, roots).catch(fail);
     console.log(`${ok} Updated the machine service to ${r.version}`);
+    if (r.changes.length) console.log(`Run ${c.cyan('ty migrate')} in ${r.changes.map((x) => x.name).join(', ')} and commit the result.`);
   });
 service
   .command('rollback')

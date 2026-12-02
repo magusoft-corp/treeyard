@@ -274,6 +274,9 @@ export async function doctor(p: Project | null): Promise<DoctorCheck[]> {
     if (!p.loaded) out.push({ name: 'Config', ok: false, detail: p.configError ?? 'does not load', fix: 'Fix treeyard.config.ts; existing stacks keep running' });
     else {
       out.push({ name: 'Config', ok: true, detail: `${p.loaded.file.split('/').pop()} loads: ${Object.keys(p.loaded.config.repos ?? {}).length} repos, ${Object.keys(p.loaded.config.compose?.services ?? {}).length} services` });
+      const { planMigrations } = await import('./migrations.js');
+      const mig = planMigrations(await readFile(p.loaded.file, 'utf8'));
+      out.push(mig.applied.length ? { name: 'Config format', ok: true, warn: true, detail: mig.applied.map((x) => x.describe).join(' '), fix: `${await p.ty()} migrate` } : { name: 'Config format', ok: true, detail: 'current' });
       const t = await p.trustReview();
       out.push(t.trusted ? { name: 'Trust', ok: true, detail: 'hooks, compose files and templates are trusted' } : { name: 'Trust', ok: false, detail: t.firstTime ? 'not reviewed yet' : `changed: ${t.changes.map((c) => c.file).join(', ')}`, fix: `${await p.ty()} trust` });
       const reach = await run(['npm', 'ping'], { cwd: p.root, timeoutMs: 8000 }).catch(() => null);
@@ -331,6 +334,19 @@ export async function checkUpdate(p: Project | null, force = false, mode: 'proje
   }
   const brk = !!latest && newer && !(Number(current.split('.')[0]) === Number(latest.split('.')[0]) && (Number(current.split('.')[0]) > 0 || current.split('.')[1] === latest.split('.')[1]));
   return { current, latest, newer, channel: s.channel, checked: true, error, command, breaking: brk, notes: latest ? `https://github.com/magusoft-corp/treeyard/releases/tag/v${latest}` : undefined };
+}
+
+/**
+ * How a newer version would rewrite this project's treeyard.config.ts, asked of that version itself
+ * (fetched by npm with install scripts off; nothing in the project changes).
+ */
+export async function previewMigration(p: Project, version: string): Promise<{ applied: Array<{ id: string; describe: string }>; diff: Array<{ t: string; s: string }>; error?: string }> {
+  if (!/^\d+\.\d+\.\d+/.test(version)) throw new Error('Expected a version like 1.2.3');
+  const r = await run(['npm', 'exec', '--yes', '--ignore-scripts', `--package=treeyard@${version}`, '--', 'ty', 'migrate', '--check', '--json'], { cwd: p.root, timeoutMs: 120_000 }).catch((e: Error) => ({ code: 1, stdout: '', stderr: e.message }));
+  const line = r.stdout.split('\n').find((l) => l.startsWith('{'));
+  if (!line) return { applied: [], diff: [], error: `Couldn’t ask ${version}: ${(r.stderr || r.stdout).trim().split('\n').pop()}` };
+  const j = JSON.parse(line);
+  return { applied: j.applied, diff: j.diff };
 }
 
 // ---------- housekeeping ----------
