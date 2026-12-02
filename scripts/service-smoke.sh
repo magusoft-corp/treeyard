@@ -2,6 +2,8 @@
 # Installs the real machine service (systemd user service or launchd agent), checks that it answers and
 # serves a registered project, then uninstalls it. Meant for CI runners, not a developer's machine.
 set -euo pipefail
+set -x
+export PS4='+ $(date +%H:%M:%S) '
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TY="node $REPO/dist/cli.js"

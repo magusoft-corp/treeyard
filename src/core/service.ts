@@ -146,7 +146,7 @@ async function serviceManager(action: 'enable' | 'disable' | 'restart' | 'status
       status: [['launchctl', 'print', `${domain}/${LAUNCHD_LABEL}`]],
     };
     let last = { code: 0, stdout: '', stderr: '' };
-    for (const c of cmds[action]) last = await run(c);
+    for (const c of cmds[action]) last = await run(c, { timeoutMs: 30_000 });
     return { ok: last.code === 0, detail: (last.stdout || last.stderr).split('\n').find((l) => /state =/.test(l))?.trim() ?? (last.stderr.trim() || 'ok') };
   }
   if (!(await which('systemctl'))) return { ok: false, detail: 'systemctl not found; start `ty ui --machine` yourself' };
