@@ -26,6 +26,8 @@ export async function treeyardVersion(): Promise<string> {
 export interface Settings {
   updateCheck: boolean;
   channel: 'stable' | 'beta';
+  /** Machine service only: install patch releases at least 3 days old by itself. */
+  autoUpdate?: boolean;
 }
 
 export async function readSettings(): Promise<Settings> {
@@ -291,6 +293,8 @@ export interface UpdateInfo {
   checked: boolean;
   error?: string;
   command?: string;
+  breaking?: boolean;
+  notes?: string;
 }
 
 function semverGt(a: string, b: string): boolean {
@@ -301,7 +305,7 @@ function semverGt(a: string, b: string): boolean {
 }
 
 /** Asks the project's npm registry (private registries honoured) for the newest version; sends nothing about the project. */
-export async function checkUpdate(p: Project | null, force = false): Promise<UpdateInfo> {
+export async function checkUpdate(p: Project | null, force = false, mode: 'project' | 'machine' = 'project'): Promise<UpdateInfo> {
   const current = await treeyardVersion();
   const s = await readSettings();
   if (!s.updateCheck && !force) return { current, latest: null, newer: false, channel: s.channel, checked: false };
@@ -320,11 +324,13 @@ export async function checkUpdate(p: Project | null, force = false): Promise<Upd
   }
   const newer = !!latest && semverGt(latest, current);
   let command: string | undefined;
-  if (newer && p) {
+  if (newer && mode === 'machine') command = `ty service update ${latest}`;
+  else if (newer && p) {
     const ty = await p.ty();
     command = ty.startsWith('pnpm') ? `pnpm add -D treeyard@${latest}` : ty.startsWith('yarn') ? `yarn add -D treeyard@${latest}` : ty.startsWith('bun') ? `bun add -d treeyard@${latest}` : `npm install -D treeyard@${latest}`;
   }
-  return { current, latest, newer, channel: s.channel, checked: true, error, command };
+  const brk = !!latest && newer && !(Number(current.split('.')[0]) === Number(latest.split('.')[0]) && (Number(current.split('.')[0]) > 0 || current.split('.')[1] === latest.split('.')[1]));
+  return { current, latest, newer, channel: s.channel, checked: true, error, command, breaking: brk, notes: latest ? `https://github.com/magusoft-corp/treeyard/releases/tag/v${latest}` : undefined };
 }
 
 // ---------- housekeeping ----------

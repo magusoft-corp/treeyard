@@ -13,6 +13,8 @@ import { limits } from '../core/config.js';
 import { start as spawnProc, which, quote } from '../core/exec.js';
 import { readJournal } from '../core/journal.js';
 import type { Runtime } from '../core/registry.js';
+import { addProject, listProjects, pinnedVersion, projectId, removeProject } from '../core/projects.js';
+import { autoUpdate, compatible, machineInfo, machineRollback, machineUpdate } from '../core/service.js';
 
 const UI_DIR = fileURLToPath(new URL('../../ui/', import.meta.url));
 const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -36,16 +38,41 @@ export interface ServeOptions {
   host?: string;
   token?: string;
   quiet?: boolean;
+  /** Serve every registered project (the machine service) instead of one. */
+  machine?: boolean;
+  /** Project to show first. */
+  focus?: string;
 }
 
-export async function serve(initial: Project, o: ServeOptions) {
-  let project = initial;
-  const reload = async () => {
-    project = await Project.open(initial.root);
-    return project;
+export async function serve(initial: Project | null, o: ServeOptions) {
+  const projects = new Map<string, Project>();
+  const load = async () => {
+    const entries = o.machine ? await listProjects() : [];
+    const roots = [...(initial ? [initial.root] : []), ...entries.map((e) => e.root)];
+    for (const root of [...new Set(roots)]) {
+      const id = projectId(root);
+      if (projects.has(id)) continue;
+      const p = root === initial?.root ? initial : await Project.open(root).catch(() => null);
+      if (p) projects.set(id, p);
+    }
+    for (const id of [...projects.keys()]) if (o.machine && !entries.some((e) => e.id === id) && projects.get(id) !== initial) projects.delete(id);
+  };
+  await load();
+  const defaultId = () => (o.focus && projects.has(o.focus) ? o.focus : [...projects.keys()][0]);
+  const pick = (url: URL): { id: string; p: Project } => {
+    const id = url.searchParams.get('project') || defaultId();
+    const p = id ? projects.get(id) : undefined;
+    if (!p || !id) throw Object.assign(new Error(o.machine ? 'No such project; add one with ty project add <path>' : 'No project'), { status: 404 });
+    return { id, p };
+  };
+  const reload = async (id: string) => {
+    const p = await Project.open(projects.get(id)!.root);
+    projects.set(id, p);
+    return p;
   };
   const token = o.token ?? randomBytes(24).toString('hex');
   const ops = new Map<string, Op>();
+  const compatibleProject = new Map<string, boolean>();
   let port = o.port;
   let mem: { limit: number; used: number; perStack: Record<string, number> } = { limit: 0, used: 0, perStack: {} };
   let memAt = 0;
@@ -58,18 +85,19 @@ export async function serve(initial: Project, o: ServeOptions) {
   const updateInfo = () => {
     if (Date.now() - updAt > 3600_000) {
       updAt = Date.now();
-      M.checkUpdate(project).then((u) => (upd = u), () => {});
+      M.checkUpdate([...projects.values()][0] ?? null).then((u) => (upd = u), () => {});
     }
     return upd;
   };
-  let diskInfo: Record<string, { folder: number; volumes: number }> = {};
-  let diskAt = 0;
-  const diskSizes = () => {
-    if (Date.now() - diskAt > 5 * 60_000 && project.loaded) {
-      diskAt = Date.now();
-      M.disk(project).then((d) => (diskInfo = d), () => {});
+  const diskInfo = new Map<string, { at: number; sizes: Record<string, { folder: number; volumes: number }> }>();
+  const diskSizes = (id: string, p: Project) => {
+    const e = diskInfo.get(id) ?? { at: 0, sizes: {} };
+    if (Date.now() - e.at > 5 * 60_000 && p.loaded) {
+      e.at = Date.now();
+      diskInfo.set(id, e);
+      M.disk(p).then((d) => (e.sizes = d), () => {});
     }
-    return diskInfo;
+    return e.sizes;
   };
   const memory = () => {
     if (Date.now() - memAt > 8000) void refreshMem();
@@ -138,8 +166,7 @@ export async function serve(initial: Project, o: ServeOptions) {
     };
   };
 
-  const state = async () => {
-    const p = project;
+  const state = async (id: string, p: Project) => {
     const docker = await dockerInfo();
     let registryError: string | null = null;
     const ws = p.loaded
@@ -165,7 +192,17 @@ export async function serve(initial: Project, o: ServeOptions) {
       failed: failed.map((w) => w.key),
       trust: trust ? { trusted: trust.trusted, firstTime: trust.firstTime, changes: trust.changes } : null,
       memory: m,
-      disk: diskSizes(),
+      disk: diskSizes(id, p),
+      mode: o.machine ? 'machine' : 'project',
+      projectId: id,
+      projects: await Promise.all(
+        [...projects.entries()].map(async ([pid, x]) => {
+          const pin = await pinnedVersion(x.root);
+          const version = await M.treeyardVersion();
+          return { id: pid, name: x.name, root: x.root, pinned: pin.installed ?? pin.range ?? null, compatible: !o.machine || compatible(pin.installed ?? pin.range, version) };
+        }),
+      ),
+      machine: o.machine ? await machineInfo() : null,
       limits: p.loaded ? limits(p.loaded.config) : null,
       orphans: orphanList.length,
       update,
@@ -176,19 +213,47 @@ export async function serve(initial: Project, o: ServeOptions) {
   };
 
   const route = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
-    const p = project;
     const m = req.method ?? 'GET';
     const path = url.pathname;
     const body = m === 'POST' ? await readBody(req) : {};
+    // Machine-wide routes: projects and updates of the machine service.
+    if (path === '/api/projects' && m === 'POST') {
+      const e = await addProject(String(body.path), (await Project.open(String(body.path))).name);
+      await load();
+      return send(res, 200, e);
+    }
+    if (path === '/api/projects/remove' && m === 'POST') {
+      await removeProject(String(body.id));
+      projects.delete(String(body.id));
+      return send(res, 200, { ok: true });
+    }
+    if (path === '/api/machine/update' && m === 'POST') {
+      if (!o.machine) return send(res, 400, { error: 'Updates install from the UI only in the machine service; in a project, bump the dev dependency' });
+      const busy = [...ops.values()].some((x) => !x.done);
+      if (busy) return send(res, 409, { error: 'Waiting for running operations to finish' });
+      return send(res, 202, { op: newOp('update', undefined, (emit) => machineUpdate(String(body.version), { ack: !!body.ack }, (l) => emit({ type: 'line', line: l }), [...projects.values()].map((x) => x.root))).id });
+    }
+    if (path === '/api/machine/rollback' && m === 'POST') {
+      if (!o.machine) return send(res, 400, { error: 'Only the machine service rolls back' });
+      return send(res, 202, { op: newOp('rollback', undefined, (emit) => machineRollback((l) => emit({ type: 'line', line: l }))).id });
+    }
+    const { id, p } = pick(url);
     const wsm = /^\/api\/workspaces\/([^/]+)(?:\/([a-z-]+))?$/.exec(path);
     const key = wsm ? decodeURIComponent(wsm[1]) : '';
     const action = wsm?.[2] ?? '';
 
-    if (path === '/api/state' && m === 'GET') return send(res, 200, await state());
+    if (path === '/api/state' && m === 'GET') return send(res, 200, await state(id, p));
     if (path === '/api/reload' && m === 'POST') {
-      await reload();
-      return send(res, 200, { ok: true, configError: project.configError });
+      const np = await reload(id);
+      return send(res, 200, { ok: true, configError: np.configError });
     }
+    if (!compatibleProject.get(id)) {
+      const pin = await pinnedVersion(p.root);
+      const ok = !o.machine || compatible(pin.installed ?? pin.range, await M.treeyardVersion());
+      compatibleProject.set(id, ok);
+    }
+    if (m === 'POST' && compatibleProject.get(id) === false)
+      return send(res, 409, { error: `${p.name} pins treeyard ${(await pinnedVersion(p.root)).installed ?? '?'}, outside this machine service's ${await M.treeyardVersion()}; upgrade the project or the service` });
     if (path === '/api/new' && m === 'GET') {
       const c = p.config;
       const mem = memory();
@@ -345,7 +410,7 @@ export async function serve(initial: Project, o: ServeOptions) {
       return send(res, 200, { ok: true });
     }
     if (path === '/api/updates' && m === 'GET') {
-      upd = await M.checkUpdate(p, url.searchParams.get('force') === '1');
+      upd = await M.checkUpdate(p, url.searchParams.get('force') === '1', o.machine ? 'machine' : 'project');
       updAt = Date.now();
       return send(res, 200, upd);
     }
@@ -374,7 +439,8 @@ export async function serve(initial: Project, o: ServeOptions) {
           res.writeHead(403);
           return res.end('Wrong session token; start it again with ty ui');
         }
-        res.writeHead(302, { 'set-cookie': `ty_session=${token}; HttpOnly; SameSite=Strict; Path=/`, location: '/' });
+        const focus = url.searchParams.get('project');
+        res.writeHead(302, { 'set-cookie': `ty_session=${token}; HttpOnly; SameSite=Strict; Path=/`, location: focus && /^[a-f0-9]+$/.test(focus) ? `/?project=${focus}` : '/' });
         return res.end();
       }
       if (!authed(req)) {
@@ -396,7 +462,7 @@ export async function serve(initial: Project, o: ServeOptions) {
       });
       res.end(data);
     } catch (e) {
-      if (!res.headersSent) send(res, 500, { error: (e as Error).message });
+      if (!res.headersSent) send(res, (e as { status?: number }).status ?? 500, { error: (e as Error).message });
       else res.end();
     }
   });
@@ -408,13 +474,14 @@ export async function serve(initial: Project, o: ServeOptions) {
   port = (server.address() as { port: number }).port;
   void refreshMem();
   const link = `http://127.0.0.1:${port}/?t=${token}`;
-  if (!o.quiet) console.log(`Treeyard UI for ${project.name}: ${link}\nPress Ctrl+C to stop.`);
+  if (!o.quiet) console.log(`Treeyard UI for ${o.machine ? `${projects.size} project${projects.size === 1 ? '' : 's'}` : (initial?.name ?? '')}: ${link}\nPress Ctrl+C to stop.`);
   if (o.open) {
     const opener = platform() === 'darwin' ? 'open' : 'xdg-open';
     if (await which(opener)) spawnProc([opener, link]).on('error', () => {}).unref();
   }
   const hk = setInterval(() => {
-    if (project.loaded) M.housekeep(project).catch(() => {});
+    for (const p of projects.values()) if (p.loaded) M.housekeep(p).catch(() => {});
+    if (o.machine) void autoUpdate((l) => !o.quiet && console.log(l), [...projects.values()].map((x) => x.root), () => [...ops.values()].some((x) => !x.done)).catch(() => {});
   }, 5 * 60_000);
   hk.unref();
   return { server, port, token, link, close: () => new Promise<void>((r) => server.close(() => r())) };

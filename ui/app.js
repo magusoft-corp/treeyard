@@ -4,8 +4,11 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const GB = (b) => (b / 1024 ** 3).toFixed(1);
 const MEM = (b) => (b >= 1024 ** 3 ? `${GB(b)} GB` : `${Math.max(1, Math.round(b / 1024 ** 2))} MB`);
 
+let PROJECT = new URLSearchParams(location.search).get('project') || '';
+const withProject = (path) => (PROJECT ? `${path}${path.includes('?') ? '&' : '?'}project=${encodeURIComponent(PROJECT)}` : path);
+
 async function api(path, body, method) {
-  const r = await fetch(path, body === undefined && !method ? {} : { method: method ?? 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+  const r = await fetch(withProject(path), body === undefined && !method ? {} : { method: method ?? 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error ?? `${r.status} ${r.statusText}`);
   return j;
@@ -14,7 +17,7 @@ const get = (p) => api(p);
 const post = (p, b) => api(p, b ?? {});
 
 function stream(opId, onEvent) {
-  const es = new EventSource(`/api/ops/${opId}/events`);
+  const es = new EventSource(withProject(`/api/ops/${opId}/events`));
   return new Promise((resolve) => {
     let result = null;
     let done = null;
@@ -127,6 +130,7 @@ async function refresh() {
     S.st = S.st ?? null;
     return renderOffline(e);
   }
+  if (!PROJECT && S.st.projectId) PROJECT = S.st.projectId;
   if (!S.meta && !S.st.project.configError) S.meta = await get('/api/new').catch(() => null);
   if (S.selected && !ws().some((w) => w.key === S.selected)) S.selected = null;
   if (!S.selected && !narrow() && ws().length) S.selected = ws()[0].key;
@@ -165,10 +169,63 @@ function renderOffline(e) {
 
 // ---------- sidebar ----------
 
+function switchProject(id) {
+  PROJECT = id;
+  history.replaceState(null, '', `/?project=${encodeURIComponent(id)}`);
+  Object.assign(S, { meta: null, selected: null, details: {}, out: {}, cmdOut: {}, prs: {}, views: {}, tab: 'services', view: 'worktrees' });
+  refresh();
+}
+
+function openProjects(btn) {
+  const m = $('#menu');
+  const r = btn.getBoundingClientRect();
+  const st = S.st;
+  const machine = st.mode === 'machine';
+  m.innerHTML =
+    st.projects
+      .map(
+        (p) => `<button type="button" data-p="${esc(p.id)}"><span class="logo" style="width:18px;height:18px;border-radius:5px;display:grid;place-items:center;font-size:10px;font-weight:700;background:${p.compatible ? 'var(--accent)' : 'var(--yellow)'};color:var(--accent-fg);flex:none">${esc(p.name[0]?.toUpperCase() ?? '?')}</span><span style="display:grid;min-width:0"><span>${esc(p.name)}${p.compatible ? '' : ' <span class="note" style="color:var(--yellow)">version mismatch</span>'}</span><span class="note" style="overflow-wrap:anywhere">${esc(p.root)}${p.pinned ? ` · ${esc(p.pinned)}` : ''}</span></span>${p.id === st.projectId ? '<span class="kbd">✓</span>' : ''}</button>`,
+      )
+      .join('') +
+    (machine ? '<hr><button type="button" data-p="add">Add project…</button>' : '') +
+    `<div class="note" style="padding:6px 8px;border-top:1px solid var(--line);margin-top:4px">${machine ? `Machine service ${esc(st.machine?.version ?? st.version)} serves every registered project.` : `This is ${esc(st.project.name)}’s own UI. Run <span class="mono">ty service install</span> for one UI across projects.`}</div>`;
+  m.hidden = false;
+  m.style.top = r.bottom + 4 + 'px';
+  m.style.left = r.left + 'px';
+  m.style.width = '320px';
+  m.querySelectorAll('[data-p]').forEach(
+    (b) =>
+      (b.onclick = () => {
+        m.hidden = true;
+        m.style.width = '';
+        if (b.dataset.p === 'add') return openAddProject();
+        if (b.dataset.p !== st.projectId) switchProject(b.dataset.p);
+      }),
+  );
+}
+
+function openAddProject() {
+  modal(`<div class="mh">Add project</div><div class="mb"><label class="nw-key" style="grid-template-columns:60px minmax(0,1fr)"><span>Folder</span><input class="nw-in mono" id="apPath" placeholder="/home/you/code/project" spellcheck="false"></label>
+    <div class="note">A folder with a <span class="mono">treeyard.config.ts</span>. CLI <span class="mono">ty project add &lt;path&gt;</span></div></div>
+    <div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Cancel</button><button class="btn primary" type="button" id="apGo">Add</button></div>`);
+  $('#apGo').onclick = async () => {
+    try {
+      const e = await post('/api/projects', { path: $('#apPath').value.trim() });
+      $('#rmScrim').hidden = true;
+      toast(`${ICON.ok} Added ${esc(e.name)}`);
+      switchProject(e.id);
+    } catch (err) {
+      fail(err);
+    }
+  };
+}
+
 function renderSide() {
   const st = S.st;
   document.querySelectorAll('.nav[data-view]').forEach((b) => b.setAttribute('aria-current', b.dataset.view === S.view ? 'page' : 'false'));
   $('#projName').textContent = st.project.name;
+  $('#projMode').textContent = st.mode === 'machine' ? `${st.projects.length} projects` : '';
+  $('#projMode').hidden = st.mode !== 'machine';
   $('#projLogo').textContent = st.project.name[0]?.toUpperCase() ?? 'T';
   $('#mProj').textContent = st.project.name;
   $('#nProj').textContent = st.project.name;
@@ -203,6 +260,8 @@ function banners() {
   const st = S.st;
   const items = [];
   if (!st.docker.ok) items.push(['err', `<b>Docker isn’t running.</b> Stacks can’t start or report status. Start Docker Desktop, OrbStack or Colima; Treeyard reconnects on its own.`, '']);
+  const me = st.projects?.find((p) => p.id === st.projectId);
+  if (me && !me.compatible) items.push(['warn', `<b>Version mismatch.</b> ${esc(st.project.name)} pins treeyard ${esc(me.pinned)}, outside this machine service’s ${esc(st.version)}. You can look, but changes are off; run <span class="mono">ty ui</span> in the project to use its own copy, or update one side.`, '']);
   if (st.registryError) items.push(['err', `<b>Version mismatch.</b> ${esc(st.registryError)}. Existing stacks keep running; update this project’s treeyard to manage them.`, '']);
   if (st.project.configError) items.push(['err', `<b>treeyard.config.ts doesn’t load:</b> <span class="mono">${esc(st.project.configError)}</span>. Existing stacks keep running; creating workspaces is off until it’s fixed.`, '<button class="btn" type="button" id="reloadCfg">Reload</button>']);
   return items;
@@ -279,10 +338,20 @@ function renderList() {
   } else if (S.view === 'updates') {
     const s = S.st.settings;
     p.innerHTML = `${head('Updates')}<div class="scroll" style="padding:16px;display:grid;gap:14px;align-content:start">${banner}
-      <p class="muted" style="margin:0">Treeyard is a dev dependency of this project, pinned in <span class="mono">package.json</span>, so everyone runs the same version. Updating changes the project files; you commit that like any other change.</p>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install mode</span><span class="chip">${S.st.mode === 'machine' ? 'Machine service' : 'Project'}</span></div>
+      <p class="muted" style="margin:0">${S.st.mode === 'machine' ? 'Treeyard runs as a machine service for every registered project. It installs new versions next to the current one, checks their health before switching, and keeps the old one for rollback.' : 'Treeyard is a dev dependency of this project, pinned in <span class="mono">package.json</span>, so everyone runs the same version. Updating changes the project files; you commit that like any other change.'}</p>
       <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Check for updates<div class="note">Sends only the package name to your npm registry; never project names or paths</div></span><button class="switch" type="button" role="switch" id="uCheck" aria-checked="${s.updateCheck}" aria-label="Check for updates"></button></div>
       <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Channel</span><span class="seg" role="group" aria-label="Channel"><button type="button" data-ch="stable" aria-pressed="${s.channel === 'stable'}">Stable</button><button type="button" data-ch="beta" aria-pressed="${s.channel === 'beta'}">Beta</button></span></div>
-      <p class="note" style="margin:0">Settings live in <span class="mono">~/.treeyard/config.json</span>.</p></div>`;
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install patch releases automatically<div class="note">${S.st.mode === 'machine' ? 'Patch releases only, never younger than 3 days, and only while nothing runs; minor and major versions always ask' : 'Not available in a project: the version is pinned with the project'}</div></span><button class="switch" type="button" role="switch" id="uAuto" aria-checked="${S.st.mode === 'machine' && !!s.autoUpdate}" aria-label="Install patch releases automatically" ${S.st.mode === 'machine' ? '' : 'disabled'}></button></div>
+      <p class="note" style="margin:0">Settings live in <span class="mono">~/.treeyard/config.json</span>.</p>
+      ${S.st.machine?.history?.length ? `<div class="sect"><h3>History</h3><div class="files">${S.st.machine.history.map((h) => `<div><span class="mono" style="width:56px">${esc(h.version)}</span><span class="muted">${esc(new Date(h.at).toLocaleDateString())} · ${esc(h.status)}</span></div>`).join('')}</div></div>` : ''}</div>`;
+    const ua = $('#uAuto');
+    if (ua)
+      ua.onclick = async () => {
+        if (S.st.mode !== 'machine') return;
+        await post('/api/settings', { autoUpdate: !S.st.settings.autoUpdate }).catch(fail);
+        refresh();
+      };
     p.querySelectorAll('[data-ch]').forEach(
       (b) =>
         (b.onclick = async () => {
@@ -812,7 +881,7 @@ function renderTab(w, det) {
       if (S.logES) S.logES.close();
       const term = $('#logTerm');
       term.innerHTML = '';
-      const es = new EventSource(`/api/workspaces/${k}/logs?service=${encodeURIComponent(n)}&follow=${S.logFollow ? 1 : 0}`);
+      const es = new EventSource(withProject(`/api/workspaces/${k}/logs?service=${encodeURIComponent(n)}&follow=${S.logFollow ? 1 : 0}`));
       S.logES = es;
       let any = false;
       es.onmessage = (m) => {
@@ -1020,14 +1089,57 @@ function renderUpdatesDetail() {
             ? `<div class="callout"><div class="grow">${esc(u.error)}. That’s not a failure; Treeyard keeps working.</div></div>`
             : !u.newer
               ? `<div class="callout"><div class="grow">${ICON.ok} You’re on the latest ${esc(u.channel)} version.</div></div>`
-              : `<div class="callout"><div class="grow"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">Treeyard ${esc(u.latest)}</b><span class="chip">${esc(u.channel)}</span></div>
-            <p style="margin:8px 0">Read the release notes on npm or GitHub before updating; a breaking change may need a config change.</p>
-            <div class="sect" style="margin-top:6px"><h3>Update this project</h3>
-              <div class="vsc" style="padding:0;width:auto"><div class="cmd"><code id="uCmd">${esc(u.command ?? '')}</code><button class="btn" type="button" id="uCopy">Copy</button></div></div>
-              <div class="note">Run it in the main checkout, then commit <span class="mono">package.json</span> and the lock file. Other root worktrees keep their own pinned version until they merge it.</div></div></div></div>`
+              : `<div class="callout"><div class="grow"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">Treeyard ${esc(u.latest)}</b><span class="chip">${esc(u.channel)}</span>${u.notes ? `<a class="link" href="${esc(u.notes)}" target="_blank" rel="noopener">Release notes ${ICON.ext}</a>` : ''}</div>
+            ${u.breaking ? `<div class="callout warn" style="margin-top:8px">${ICON.orphan}<div class="grow"><b>Breaking change.</b> ${esc(u.latest)} may need changes to treeyard.config.ts; read the release notes first.<label class="note" style="display:flex;gap:6px;align-items:center;margin-top:6px"><input type="checkbox" id="uAck"> I’ve read the breaking change</label></div></div>` : '<p style="margin:8px 0">Read the release notes before updating.</p>'}
+            ${
+              S.st.mode === 'machine'
+                ? `<div class="note" style="margin-top:8px">${S.st.ops.length ? `<span style="color:var(--yellow)">Waiting: ${S.st.ops.length} operation${S.st.ops.length > 1 ? 's are' : ' is'} running. Stacks keep running either way.</span>` : 'Running stacks keep running.'}</div>
+              <ol class="steps" id="uSteps" style="margin-top:10px" hidden>${['Verify signatures and provenance; install scripts are skipped', `Install ${u.latest} next to ${S.st.version}`, 'Health check: the new version loads every project', 'Back up the registry; the new version reads its format', 'Switch over and restart the service'].map((x) => `<li>${ICON.none}<span>${esc(x)}</span></li>`).join('')}</ol>
+              <div class="term" id="uLog" style="height:auto;max-height:200px" hidden></div>
+              <div class="acts"><button class="btn primary" type="button" id="uGo" ${u.breaking || S.st.ops.length ? 'disabled' : ''}>Update to ${esc(u.latest)}</button></div>`
+                : `<div class="sect" style="margin-top:6px"><h3>Update this project</h3>
+              <div class="vsc" style="padding:0;width:auto"><div class="cmd"><code id="uCmd">${esc(u.command ?? '')}</code><button class="btn" type="button" id="uCopy" ${u.breaking ? 'disabled' : ''}>Copy</button></div></div>
+              <div class="note">Run it in the main checkout, then commit <span class="mono">package.json</span> and the lock file. Other root worktrees keep their own pinned version until they merge it.</div></div>`
+            }</div></div>`
       }
-      <div class="cli">CLI <code>${esc(ty())} update --check</code></div>
+      ${S.st.machine?.previous ? `<div class="callout"><div class="grow">Previous version <span class="mono">${esc(S.st.machine.previous)}</span> is still installed.<div class="acts"><button class="btn" type="button" id="uBack">Roll back to ${esc(S.st.machine.previous)}</button></div></div></div>` : ''}
+      <div class="cli">CLI <code>${S.st.mode === 'machine' ? 'ty service update · ty service rollback' : `${esc(ty())} update --check`}</code></div>
     </div></div>`;
+  const ack = $('#uAck');
+  const go = $('#uGo');
+  if (ack)
+    ack.onchange = () => {
+      if (go) go.disabled = !ack.checked || S.st.ops.length > 0;
+      if ($('#uCopy')) $('#uCopy').disabled = !ack.checked;
+    };
+  const machineOp = (path, body, okMsg) => {
+    modalBusy = false;
+    if (go) go.disabled = true;
+    $('#uLog').hidden = false;
+    $('#uLog').textContent = '';
+    post(path, body)
+      .then(({ op }) =>
+        stream(op, (e) => {
+          if (e.type === 'line') {
+            $('#uLog').textContent += e.line + '\n';
+            const lis = $('#uSteps')?.querySelectorAll('li') ?? [];
+            const idx = /verif|install/.test(e.line) ? (/verif/.test(e.line) ? 0 : 1) : /health/.test(e.line) ? 2 : /backed up/.test(e.line) ? 3 : /switched|rolled back/.test(e.line) ? 4 : -1;
+            for (let i = 0; i <= idx && $('#uSteps'); i++) lis[i].firstElementChild.outerHTML = ICON.ok;
+          }
+        }),
+      )
+      .then(({ done }) => {
+        toast(done?.ok ? okMsg : `${ICON.fail} ${esc(done?.error ?? 'Update failed')}; Treeyard stayed on ${esc(S.st.version)}`, { error: !done?.ok });
+        setTimeout(() => location.reload(), done?.ok ? 4000 : 0);
+      }, fail);
+  };
+  if (go)
+    go.onclick = () => {
+      $('#uSteps').hidden = false;
+      machineOp('/api/machine/update', { version: u.latest, ack: !!ack?.checked }, `${ICON.ok} Updated to ${esc(u.latest)}; the service restarts`);
+    };
+  const back = $('#uBack');
+  if (back) back.onclick = () => machineOp('/api/machine/rollback', {}, `${ICON.ok} Rolled back to ${esc(S.st.machine.previous)}; workspaces created meanwhile are kept`);
   $('#uNow').onclick = async () => {
     try {
       S.views.updates = await get('/api/updates?force=1');
@@ -1096,7 +1208,7 @@ function openMenu(btn, w) {
   );
 }
 document.addEventListener('click', (e) => {
-  if (!e.target.closest('#menu') && !e.target.closest('#moreBtn')) $('#menu').hidden = true;
+  if (!e.target.closest('#menu') && !e.target.closest('#moreBtn') && !e.target.closest('#projBtn')) $('#menu').hidden = true;
   if (!e.target.closest('#vsc') && !e.target.closest('#vscBtn') && !e.target.closest('#rdyCode') && !e.target.closest('[data-m="editor"]')) $('#vsc').hidden = true;
 });
 
@@ -1835,6 +1947,10 @@ document.addEventListener('keydown', (e) => {
 });
 document.querySelectorAll('.nav[data-view]').forEach((b) => (b.onclick = () => go(b.dataset.view)));
 $('#docBtn').onclick = openDoctor;
+$('#projBtn').onclick = (e) => {
+  e.stopPropagation();
+  if (S.st) openProjects(e.currentTarget);
+};
 $('#keysBtn').onclick = openKeys;
 $('#mNew').onclick = () => openNew();
 

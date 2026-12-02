@@ -13,6 +13,7 @@ import { renderTemplate } from './templates.js';
 import { isOurs, startHost, stopHost, tailFile } from './host.js';
 import { copyVolume, createVolume, removeVolume, sharedSnapshotVolume, SNAP_LABEL, snapshotKey, snapshotVolumes, volumeExists, workspaceSnapshotVolume } from './snapshots.js';
 import { LABEL } from './compose.js';
+import { addProject } from './projects.js';
 import { buildImage, imageExists, imageHash, imageTag } from './images.js';
 import { configTrusted, fsReader, review, trust, trustedFiles, type Reader, type TrustReview } from './trust.js';
 import { run, type RunResult, quote, which } from './exec.js';
@@ -516,6 +517,7 @@ export class Project {
       services: p.services,
       cache: rec.cache,
     });
+    await addProject(this.root, this.config.name).catch(() => {});
     const j = newJournal('create', this.config.name, p.key, steps, { start: input.start !== false });
     await saveJournal(j);
     return holding(p.key, 'create', () => this.runCreate(j, progress, signal));

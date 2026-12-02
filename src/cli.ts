@@ -778,13 +778,148 @@ program
 
 program
   .command('ui')
-  .description('open the local web UI')
-  .option('-p, --port <port>', 'port on 127.0.0.1 (default: a free one)')
+  .description('open the local web UI (the machine service’s, when it runs and fits this project)')
+  .option('-p, --port <port>', 'port on 127.0.0.1 (default: a free one; 7700 with --machine)')
   .option('--no-open', 'don’t open a browser')
+  .option('--machine', 'serve every registered project, as the machine service does')
+  .option('--local', 'always run this project’s own UI, even when the machine service runs')
+  .option('--health-check', 'load every registered project and exit (used before switching versions)')
   .action(async (o) => {
     const { serve } = await import('./ui/server.js');
+    const S = await import('./core/service.js');
+    const P = await import('./core/projects.js');
+    const open = async (link: string) => {
+      const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
+      if (o.open && (await which(opener))) spawnProc([opener, link]).on('error', () => {}).unref();
+    };
+    if (o.healthCheck) {
+      const ui = await serve(null, { port: 0, open: false, quiet: true, machine: true });
+      const res = await fetch(`http://127.0.0.1:${ui.port}/api/state`, { headers: { cookie: `ty_session=${ui.token}` } });
+      await ui.close();
+      if (!res.ok && res.status !== 404) fail(`state returned ${res.status}`);
+      console.log(`${(await P.listProjects()).length} projects load; version ${await treeyardVersion()}`);
+      process.exit(0);
+    }
+    if (o.machine) {
+      const st = await S.serviceState();
+      await serve(null, { port: o.port ? Number(o.port) : st.port, open: o.open, machine: true, token: st.token });
+      return;
+    }
     const p = await project();
+    if (!o.local) {
+      const svc = await S.serviceStatus().catch(() => null);
+      if (svc?.running && svc.url) {
+        const pin = await P.pinnedVersion(p.root);
+        if (S.compatible(pin.installed ?? pin.range, svc.version ?? '')) {
+          const e = await P.addProject(p.root, p.name);
+          const link = `${svc.url}&project=${e.id}`;
+          console.log(`The machine service (${svc.version}) serves ${p.name}: ${link}`);
+          await open(link);
+          return;
+        }
+        console.log(c.yellow(`! The machine service runs ${svc.version}, outside this project’s ${pin.installed ?? pin.range}; using this project’s own copy. Upgrade the project or the service to share one UI.`));
+      }
+    }
     await serve(p, { port: o.port ? Number(o.port) : 0, open: o.open });
+  });
+
+const projectCmd = program.command('project').description('projects the machine service shows');
+projectCmd
+  .command('add')
+  .argument('[path]', 'folder with a treeyard.config.ts', '.')
+  .action(async (path: string) => {
+    const P = await import('./core/projects.js');
+    const p = await Project.open(path);
+    const e = await P.addProject(p.root, p.name).catch(fail);
+    console.log(`${ok} Registered ${e.name} (${e.root})`);
+  });
+projectCmd
+  .command('rm')
+  .argument('<id-or-path>')
+  .action(async (x: string) => {
+    const P = await import('./core/projects.js');
+    await P.removeProject(x).catch(fail);
+    console.log(`${ok} Unregistered; its workspaces are untouched`);
+  });
+projectCmd
+  .command('ls')
+  .option('--json')
+  .action(async (o) => {
+    const P = await import('./core/projects.js');
+    const list = await P.listProjects();
+    if (o.json) return console.log(JSON.stringify(list, null, 2));
+    if (!list.length) return console.log('No projects registered. ty project add <path>');
+    for (const e of list) {
+      const pin = await P.pinnedVersion(e.root);
+      console.log(`${e.id}  ${e.name.padEnd(20)} ${c.dim(e.root)}  ${pin.installed ?? pin.range ?? ''}`);
+    }
+  });
+
+const service = program.command('service').description('the machine service: one UI for every project, running in the background');
+service
+  .command('install')
+  .description('install this version under ~/.treeyard/versions and run it as a systemd user service or launchd agent')
+  .option('--from <tgz-or-dir>', 'install from a package file or folder instead of this copy')
+  .option('--version <version>', 'install this version from the npm registry (signatures and provenance verified)')
+  .action(async (o) => {
+    const S = await import('./core/service.js');
+    const r = await S.installService({ source: o.from, version: o.version }, (l) => console.log(c.dim(l))).catch(fail);
+    console.log(`${ok} Treeyard ${r.version} runs as a machine service: ${r.url}`);
+  });
+service
+  .command('uninstall')
+  .action(async () => {
+    const S = await import('./core/service.js');
+    await S.uninstallService((l) => console.log(c.dim(l))).catch(fail);
+    console.log(`${ok} Machine service removed`);
+  });
+service
+  .command('status')
+  .option('--json')
+  .action(async (o) => {
+    const S = await import('./core/service.js');
+    const st = await S.serviceStatus();
+    const info = await S.machineInfo();
+    if (o.json) return console.log(JSON.stringify({ ...st, ...info }, null, 2));
+    console.log(st.installed ? `${st.running ? ok : no} ${st.running ? 'Running' : 'Not running'} · ${st.version ?? '?'} · ${st.detail}${st.url ? `\n  ${st.url}` : ''}` : 'Not installed. ty service install');
+    if (info.previous) console.log(c.dim(`  previous version ${info.previous} kept for rollback`));
+    if (info.autoUpdate) console.log(c.dim('  installs patch releases automatically'));
+  });
+service
+  .command('update')
+  .description('verify, install next to the current version, health check, switch over and restart')
+  .argument('[version]', 'version to install (default: the newest on your channel)')
+  .option('--from <tgz-or-dir>', 'install from a package file or folder')
+  .option('-y, --yes', 'confirm a breaking change')
+  .action(async (version: string | undefined, o) => {
+    const S = await import('./core/service.js');
+    const P = await import('./core/projects.js');
+    let target = version;
+    if (!target && !o.from) {
+      const u = await checkUpdate(null, true, 'machine');
+      if (u.error) fail(u.error);
+      if (!u.newer || !u.latest) return console.log(`${ok} The machine service is on the latest ${u.channel} version.`);
+      target = u.latest;
+      if (u.breaking) console.log(c.yellow(`! ${target} has breaking changes; read ${u.notes} first.`));
+    }
+    const roots = (await P.listProjects()).map((x) => x.root);
+    const r = await S.machineUpdate(target ?? '', { ack: o.yes, source: o.from }, (l) => console.log(c.dim(l)), roots).catch(fail);
+    console.log(`${ok} Updated the machine service to ${r.version}`);
+  });
+service
+  .command('rollback')
+  .action(async () => {
+    const S = await import('./core/service.js');
+    const r = await S.machineRollback((l) => console.log(c.dim(l))).catch(fail);
+    console.log(`${ok} Rolled back to ${r.version}`);
+  });
+service
+  .command('auto')
+  .argument('<on|off>')
+  .description('install patch releases (at least 3 days old) automatically')
+  .action(async (v: string) => {
+    const s = await writeSettings({ autoUpdate: v === 'on' });
+    console.log(`Automatic patch updates ${s.autoUpdate ? 'on' : 'off'}`);
   });
 
 program.addOption(new Option('--cwd <dir>').hideHelp());
