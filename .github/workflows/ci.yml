@@ -27,7 +27,7 @@ jobs:
       - run: git --version && (docker version --format '{{.Server.Version}}' || true)
       - run: npm ci
       - run: npm run typecheck
-      - name: Spike: nested root-plus-submodule worktrees
+      - name: "Spike: nested root-plus-submodule worktrees"
         run: scripts/spike-nested-worktrees.sh "$RUNNER_TEMP"
       - name: Install Chromium for the UI test
         if: runner.os == 'Linux'
