@@ -73,6 +73,7 @@ const S = {
   views: {},
   pat: {},
   cmdOut: {},
+  prs: {},
   sig: '',
 };
 const ws = () => S.st?.workspaces ?? [];
@@ -375,6 +376,7 @@ function renderDetail() {
         <div class="prop"><span class="k">Memory</span><span class="v">${running && memB ? MEM(memB) : '—'}</span></div>
         <div class="prop"><span class="k">Disk</span><span class="v">${(() => { const dk = S.st.disk?.[w.key]; return dk ? `${MEM(dk.folder + dk.volumes)} <span class="muted">+ shared images</span>` : '<span class="muted">measuring…</span>'; })()}</span></div>
         <div class="prop"><span class="k">Caches</span><span class="v"><button class="link" type="button" id="shLink">${w.cache ? 'Images reused' : 'Built for this workspace'}</button></span></div>
+        ${S.meta?.debug ? `<div class="prop"><span class="k">Debug</span><span class="v"><button class="btn sm" type="button" id="dbgBtn">Write attach config</button></span></div>` : ''}
       </div>` : ''}
       <div class="pgrp"><h4>Branches<button class="btn sm" type="button" id="fetchBtn" style="margin-left:auto">Fetch</button></h4>
         ${[det.root, ...det.repos]
@@ -434,6 +436,13 @@ function renderDetail() {
       fail(e);
     }
   };
+  const dbg = $('#dbgBtn');
+  if (dbg)
+    dbg.onclick = () =>
+      post(`/api/workspaces/${encodeURIComponent(w.key)}/debug`).then(
+        (x) => toast(`${ICON.ok} Wrote ${x.configs.length} attach config${x.configs.length > 1 ? 's' : ''} into ${esc(w.key)}.code-workspace: ${x.configs.map((c) => esc(c.name)).join(', ')}`),
+        fail,
+      );
   const sl = $('#shLink');
   if (sl)
     sl.onclick = () => {
@@ -878,10 +887,21 @@ function renderTab(w, det) {
     };
   } else {
     const files = (ch) => (ch?.length ? `<div class="files">${ch.map((c) => `<div><span class="m">${esc(c.code)}</span>${esc(c.file)}</div>`).join('')}</div>` : '<span class="muted">Clean</span>');
+    const pr = (name) => `<span data-pr="${esc(name)}"></span>`;
     b.innerHTML =
-      `<div class="sect"><h3>root <span class="muted">· ${esc(det.root.branch ?? 'detached')}</span> <span class="note">submodule pointers ignored</span></h3>${files(det.root.changes)}</div>` +
-      det.repos.map((r) => `<div class="sect"><h3>${esc(r.name)} <span class="muted">· ${esc(r.branch ?? 'detached')}</span>${r.unpushed ? ` <span class="chip">${r.unpushed} unpushed</span>` : ''}</h3>${files(r.changes)}</div>`).join('') +
-      `<div class="cli">Commits, pushes and pull requests stay with you; Treeyard never writes to git beyond worktrees.</div>`;
+      `<div class="inline"><button class="btn" type="button" id="diffBtn">Diff against base, all repos</button></div>` +
+      `<div class="sect"><h3>root <span class="muted">· ${esc(det.root.branch ?? 'detached')}</span> ${pr('root')} <span class="note">submodule pointers ignored</span></h3>${files(det.root.changes)}</div>` +
+      det.repos.map((r) => `<div class="sect"><h3>${esc(r.name)} <span class="muted">· ${esc(r.branch ?? 'detached')}</span>${r.unpushed ? ` <span class="chip">${r.unpushed} unpushed</span>` : ''} ${pr(r.name)}</h3>${files(r.changes)}</div>`).join('') +
+      `<div class="cli">CLI <code>${esc(ty())} diff ${esc(w.key)}</code> · <code>${esc(ty())} pr ${esc(w.key)}</code> · commits, pushes and pull requests stay with you; Treeyard never writes to git beyond worktrees.</div>`;
+    $('#diffBtn').onclick = () => openDiff(w);
+    (S.prs[w.key] ? Promise.resolve(S.prs[w.key]) : get(`/api/workspaces/${k}/prs`).then((x) => (S.prs[w.key] = x)))
+      .then((list) => {
+        for (const x of list) {
+          const el = b.querySelector(`[data-pr="${CSS.escape(x.repo)}"]`);
+          if (el) el.innerHTML = x.pr ? `<a class="chip" href="${esc(x.pr.url)}" target="_blank" rel="noopener">PR #${x.pr.number} · ${esc(x.pr.state)} · ${esc(x.pr.checks)}${x.pr.review ? ` · ${esc(x.pr.review)}` : ''} ${ICON.ext}</a>` : '<span class="note">no PR yet</span>';
+        }
+      })
+      .catch(() => {});
   }
 }
 
@@ -1026,6 +1046,7 @@ function renderUpdatesDetail() {
 
 let modalBusy = false;
 function modal(html) {
+  $('#rmBox').style.width = '';
   $('#rmBox').innerHTML = html;
   $('#rmScrim').hidden = false;
   const c = $('#mClose');
@@ -1047,7 +1068,8 @@ function openMenu(btn, w) {
   const r = btn.getBoundingClientRect();
   const stack = hasStack(w);
   m.innerHTML = `<button type="button" data-m="editor">Open in VS Code…<span class="kbd">E</span></button>
-    <button type="button" data-m="agent">Open agent here</button><hr>
+    <button type="button" data-m="agent">Open agent here</button>
+    <button type="button" data-m="term">Open terminal here</button><hr>
     <button type="button" data-m="env">Copy environment as JSON</button>
     <button type="button" data-m="copy">Copy folder path</button><hr>
     ${stack && S.meta ? '<button type="button" data-m="seed">Re-seed test data</button>' : ''}
@@ -1064,6 +1086,7 @@ function openMenu(btn, w) {
         const k = b.dataset.m;
         if (k === 'editor') setTimeout(() => openVsc($('#vscBtn'), w));
         if (k === 'agent') openAgent(w);
+        if (k === 'term') post(`/api/workspaces/${encodeURIComponent(w.key)}/terminal`).then((x) => toast(`Opened a terminal in ${esc(w.key)}: <span class="mono">${esc(x.command)}</span>`), fail);
         if (k === 'env') openEnv(w);
         if (k === 'seed') act(w, 'seed');
         if (k === 'addrepo') openAddRepo(w);
@@ -1084,6 +1107,20 @@ async function openEnv(w) {
     modal(`<div class="mh">Environment for agents and scripts</div><div class="mb"><pre class="term" style="height:auto;max-height:50vh;margin:0">${esc(text)}</pre>
       <div class="cli">CLI <code>${esc(ty())} env ${esc(w.key)} --json</code></div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button><button class="btn primary" type="button" id="envCopy">Copy</button></div>`);
     $('#envCopy').onclick = () => copy(text);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function openDiff(w) {
+  modal(`<div class="mh">Diff of ${esc(w.key)} against each base</div><div class="mb"><div class="muted">${ICON.busy} Collecting…</div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
+  try {
+    const list = await get(`/api/workspaces/${encodeURIComponent(w.key)}/diff`);
+    const color = (l) => (l.startsWith('+') && !l.startsWith('+++') ? `<span class="g">${esc(l)}</span>` : l.startsWith('-') && !l.startsWith('---') ? `<span class="r">${esc(l)}</span>` : l.startsWith('@@') || l.startsWith('diff ') ? `<span class="d">${esc(l)}</span>` : esc(l));
+    const body = list.map((d) => `<div class="sect"><h3>${esc(d.repo)} <span class="muted">against ${esc(d.base)}</span></h3>${d.patch ? `<pre class="term" style="height:auto;max-height:45vh;margin:0">${d.patch.split('\n').slice(0, 4000).map(color).join('\n')}</pre>` : '<span class="muted">No changes</span>'}</div>`).join('');
+    if ($('#rmScrim').hidden) return;
+    modal(`<div class="mh">Diff of ${esc(w.key)} against each base</div><div class="mb">${body}<div class="cli">CLI <code>${esc(ty())} diff ${esc(w.key)}</code></div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
+    $('#rmBox').style.width = 'min(1000px, 100%)';
   } catch (e) {
     fail(e);
   }

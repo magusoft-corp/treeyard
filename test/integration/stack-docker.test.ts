@@ -100,6 +100,9 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     expect(holder.listening).toBe(true);
     expect((await fetch(`http://127.0.0.1:${api}/health`)).status).toBe(200);
     expect((await p.env('DOCK-2')).ports.API_PORT).toBe(api);
+    const file = await p.codeWorkspaceFile('DOCK-2');
+    const ws = JSON.parse(readFileSync(file, 'utf8'));
+    expect(ws.launch.configurations).toEqual([{ name: 'Attach to api (DOCK-2)', type: 'node', request: 'attach', address: '127.0.0.1', port: st.block!.lo + 29, localRoot: '${workspaceFolder}/services/api', remoteRoot: '/app' }]);
   });
 
   it('switches services between Docker, host and off', async () => {

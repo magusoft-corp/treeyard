@@ -15,7 +15,8 @@ import { copyVolume, createVolume, removeVolume, sharedSnapshotVolume, SNAP_LABE
 import { LABEL } from './compose.js';
 import { buildImage, imageExists, imageHash, imageTag } from './images.js';
 import { configTrusted, fsReader, review, trust, trustedFiles, type Reader, type TrustReview } from './trust.js';
-import { run, type RunResult, quote } from './exec.js';
+import { run, type RunResult, quote, which } from './exec.js';
+import { platform } from 'node:os';
 import { paths } from './paths.js';
 
 export interface RepoChoice {
@@ -1803,7 +1804,10 @@ export class Project {
     const w = await this.record(key);
     const file = join(w.path, `${w.key}.code-workspace`);
     const folders = [{ name: `${w.key} (root)`, path: '.' }, ...w.repos.map((r) => ({ name: `${w.key}/${r.name}`, path: r.path }))];
-    await writeFile(file, JSON.stringify({ folders, settings: { 'git.detectSubmodules': false } }, null, 2) + '\n');
+    const configurations = await this.launchConfigs(key);
+    const ws: Record<string, unknown> = { folders, settings: { 'git.detectSubmodules': false } };
+    if (configurations.length) ws.launch = { version: '0.2.0', configurations };
+    await writeFile(file, JSON.stringify(ws, null, 2) + '\n');
     return file;
   }
 
@@ -1811,6 +1815,86 @@ export class Project {
     const w = await this.record(key);
     const target = mode === 'folder' ? join(w.path, (w.repos.find((r) => r.name === repo) ?? w.repos[0])?.path ?? '') : join(w.path, `${w.key}.code-workspace`);
     return ['code', ...(reuse ? ['-r'] : []), target];
+  }
+
+  /** One diff of every repo against its base: committed work since the merge base plus uncommitted changes. */
+  async diff(key: string, opts: { stat?: boolean } = {}): Promise<Array<{ repo: string; base: string; patch: string }>> {
+    const w = await this.record(key);
+    const out: Array<{ repo: string; base: string; patch: string }> = [];
+    for (const r of [w.root, ...w.repos]) {
+      const p = r.name === ROOT ? w.path : join(w.path, r.path);
+      if (!(await exists(p))) continue;
+      const main = r.name === ROOT ? this.root : join(this.root, r.path);
+      const base = await G.resolveBase(main, r.base).catch(() => r.base);
+      const mb = (await G.git(p, ['merge-base', base, 'HEAD'])).stdout.trim() || base;
+      const args = ['diff', '--no-color', ...(opts.stat ? ['--stat'] : []), ...(r.name === ROOT ? ['--ignore-submodules=all'] : []), mb];
+      const res = await G.git(p, args);
+      const untracked = (await G.git(p, ['ls-files', '--others', '--exclude-standard'])).stdout.split('\n').filter(Boolean);
+      const extra = untracked.filter((f) => !(r.name === ROOT && this.ownFiles(w).includes(f))).map((f) => (opts.stat ? ` ${f} | new, untracked` : `new untracked file: ${f}`));
+      out.push({ repo: r.name, base, patch: [res.stdout.trimEnd(), ...extra].filter(Boolean).join('\n') });
+    }
+    return out;
+  }
+
+  /** Pull request of each repo's branch, read-only through the GitHub CLI; null where gh is missing or no PR exists. */
+  async pullRequests(key: string): Promise<Array<{ repo: string; branch: string; pr: null | { number: number; state: string; title: string; url: string; checks: string; review: string } }>> {
+    const w = await this.record(key);
+    const out: Array<{ repo: string; branch: string; pr: null | { number: number; state: string; title: string; url: string; checks: string; review: string } }> = [];
+    const gh = await which('gh');
+    for (const r of [w.root, ...w.repos]) {
+      if (!r.branch) continue;
+      if (!gh) {
+        out.push({ repo: r.name, branch: r.branch, pr: null });
+        continue;
+      }
+      const cwd = r.name === ROOT ? this.root : join(this.root, r.path);
+      const res = await run(['gh', 'pr', 'view', r.branch, '--json', 'number,state,title,url,statusCheckRollup,reviewDecision'], { cwd, timeoutMs: 15_000 }).catch(() => null);
+      if (!res || res.code !== 0) {
+        out.push({ repo: r.name, branch: r.branch, pr: null });
+        continue;
+      }
+      const j = JSON.parse(res.stdout) as { number: number; state: string; title: string; url: string; statusCheckRollup?: Array<{ conclusion?: string; state?: string; status?: string }>; reviewDecision?: string };
+      const rollup = j.statusCheckRollup ?? [];
+      const failing = rollup.filter((x) => ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED'].includes(String(x.conclusion ?? x.state))).length;
+      const pending = rollup.filter((x) => x.status && x.status !== 'COMPLETED').length;
+      const checks = !rollup.length ? 'no checks' : failing ? `${failing} failing` : pending ? 'checks running' : 'checks passing';
+      out.push({ repo: r.name, branch: r.branch, pr: { number: j.number, state: j.state.toLowerCase(), title: j.title, url: j.url, checks, review: (j.reviewDecision ?? '').toLowerCase().replace(/_/g, ' ') } });
+    }
+    return out;
+  }
+
+  /** Debugger attach configurations for this workspace's ports, as VS Code launch entries. */
+  async launchConfigs(key: string): Promise<Array<Record<string, unknown>>> {
+    const w = await this.record(key);
+    const c = (await this.configOf(w, false)).config;
+    const env = this.envFor(w, c);
+    return (c.debug ?? []).map((d) => {
+      const port = Number(env[d.port]);
+      const base: Record<string, unknown> = { name: `${d.name} (${w.key})`, type: d.type, request: 'attach' };
+      if (/python|debugpy/.test(d.type)) base.connect = { host: '127.0.0.1', port };
+      else Object.assign(base, { address: '127.0.0.1', port });
+      return { ...base, ...(d.extra ?? {}) };
+    });
+  }
+
+  /** The terminal command for "Open terminal here", or null when none is found. */
+  async terminalCommand(key: string): Promise<{ argv: string[]; cwd: string } | null> {
+    const w = await this.record(key);
+    const c = (await this.configOf(w, false)).config;
+    if (c.terminal) return { argv: c.terminal.run.map((a) => renderTemplate(a, this.envFor(w, c), 'terminal.run')), cwd: w.path };
+    if (platform() === 'darwin') return { argv: ['open', '-a', 'Terminal', w.path], cwd: w.path };
+    const candidates: Array<[string, string[]]> = [
+      ['gnome-terminal', [`--working-directory=${w.path}`]],
+      ['konsole', ['--workdir', w.path]],
+      ['kitty', ['--directory', w.path]],
+      ['wezterm', ['start', '--cwd', w.path]],
+      ['alacritty', ['--working-directory', w.path]],
+      ['xfce4-terminal', [`--working-directory=${w.path}`]],
+      ['foot', [`--working-directory=${w.path}`]],
+      ['x-terminal-emulator', []],
+    ];
+    for (const [bin, args] of candidates) if (await which(bin)) return { argv: [bin, ...args], cwd: w.path };
+    return null;
   }
 
   async agentCommand(key: string): Promise<{ argv: string[]; cwd: string }> {

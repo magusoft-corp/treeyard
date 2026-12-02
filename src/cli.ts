@@ -667,6 +667,60 @@ program
   });
 
 program
+  .command('diff')
+  .description('one diff of every repo against its base, uncommitted changes included')
+  .argument('<key>')
+  .option('--stat', 'only the file summary')
+  .action(async (key: string, o) => {
+    const p = await project();
+    const list = await p.diff(normalizeKey(key), { stat: o.stat }).catch(fail);
+    for (const d of list) {
+      console.log(c.bold(`\n── ${d.repo} against ${d.base}`));
+      if (!d.patch) console.log(c.dim('no changes'));
+      for (const l of d.patch.split('\n').filter((x, i, a) => x || i < a.length - 1))
+        console.log(l.startsWith('+') && !l.startsWith('+++') ? c.green(l) : l.startsWith('-') && !l.startsWith('---') ? c.red(l) : l.startsWith('@@') ? c.cyan(l) : l);
+    }
+  });
+
+program
+  .command('pr')
+  .description('pull request status of each branch, read-only through the GitHub CLI')
+  .argument('<key>')
+  .option('--json')
+  .action(async (key: string, o) => {
+    const p = await project();
+    const list = await p.pullRequests(normalizeKey(key)).catch(fail);
+    if (o.json) return console.log(JSON.stringify(list, null, 2));
+    if (!(await which('gh'))) console.log(c.yellow('! gh isn’t on your PATH; install the GitHub CLI to see pull requests.'));
+    for (const x of list) console.log(`${x.repo.padEnd(12)} ${x.branch.padEnd(40)} ${x.pr ? `#${x.pr.number} ${x.pr.state} · ${x.pr.checks}${x.pr.review ? ` · ${x.pr.review}` : ''}  ${c.dim(x.pr.url)}` : c.dim('no PR')}`);
+  });
+
+program
+  .command('debug')
+  .description('write debugger attach configs into the workspace’s VS Code file')
+  .argument('<key>')
+  .action(async (key: string) => {
+    const p = await project();
+    key = normalizeKey(key);
+    const configs = await p.launchConfigs(key).catch(fail);
+    if (!configs.length) fail('No debug entries in treeyard.config.ts (see `debug`)');
+    const file = await p.codeWorkspaceFile(key);
+    console.log(`${ok} Wrote ${configs.length} attach config${configs.length > 1 ? 's' : ''} into ${file}`);
+    for (const x of configs) console.log(c.dim(`  ${x.name}: ${x.type} on 127.0.0.1:${(x.port as number) ?? (x.connect as { port: number })?.port}`));
+  });
+
+program
+  .command('terminal')
+  .description('open a terminal in the workspace root')
+  .argument('<key>')
+  .action(async (key: string) => {
+    const p = await project();
+    const t = await p.terminalCommand(normalizeKey(key)).catch(fail);
+    if (!t) fail('No terminal found; set `terminal: { run: [...] }` in treeyard.config.ts');
+    spawnProc(t.argv, { cwd: t.cwd, inherit: true }).unref();
+  });
+
+program
   .command('agent')
   .description('start the configured agent in the workspace root, so its instructions and hooks load')
   .argument('<key>')

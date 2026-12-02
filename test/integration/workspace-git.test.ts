@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { Project, TrustError } from '../../src/core/project.js';
@@ -249,6 +249,25 @@ describe('workspaces on git (no Docker needed)', () => {
     await p.setPort('PORT-1', 'API_PORT', lo + 1);
     expect((await p.record('PORT-1')).portOverrides).toEqual({});
     await p.remove('PORT-1');
+  });
+
+  it('shows one diff against base across repos, and no PR without GitHub', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const p = await trusted(main);
+    const w = await p.create({ key: 'DIFF-1', repos: [{ name: 'api' }] });
+    writeFileSync(join(w.path, 'services/api/server.js'), 'changed\n');
+    git(join(w.path, 'services/api'), 'commit', '-qam', 'change api');
+    writeFileSync(join(w.path, 'notes.md'), 'hello\n');
+    const d = await p.diff('DIFF-1');
+    expect(d.map((x) => [x.repo, x.base])).toEqual([['root', 'origin/main'], ['api', 'origin/main']]);
+    expect(d[0].patch).toBe('new untracked file: notes.md');
+    expect(d[1].patch).toMatch(/^\+changed$/m);
+    expect((await p.diff('DIFF-1', { stat: true }))[1].patch).toMatch(/server\.js/);
+    expect((await p.pullRequests('DIFF-1')).every((x) => x.pr === null)).toBe(true);
+    rmSync(join(w.path, 'notes.md'));
+    git(join(w.path, 'services/api'), 'switch', '-q', '-c', 'keep');
+    await p.remove('DIFF-1');
   });
 
   it('never gives two processes the same port block', () => {

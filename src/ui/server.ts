@@ -200,6 +200,7 @@ export async function serve(initial: Project, o: ServeOptions) {
         services: Object.entries(c.compose?.services ?? {}).map(([name, s]) => ({ name, optional: s.optional ?? null, host: !!s.host, memory: s.memory ?? null })),
         memoryFree: mem.limit ? Math.max(0, mem.limit - mem.used) : null,
         cache: c.cache ?? true,
+        debug: (c.debug ?? []).length,
         ty: await p.ty(),
       });
     }
@@ -244,6 +245,8 @@ export async function serve(initial: Project, o: ServeOptions) {
       if (action === 'env' && m === 'GET') return send(res, 200, await p.env(key));
       if (action === 'commands' && m === 'GET') return send(res, 200, await p.commandsOf(key));
       if (action === 'snapshots' && m === 'GET') return send(res, 200, await p.listSnapshots(key));
+      if (action === 'diff' && m === 'GET') return send(res, 200, await p.diff(key, { stat: url.searchParams.get('stat') === '1' }));
+      if (action === 'prs' && m === 'GET') return send(res, 200, await p.pullRequests(key));
       if (action === 'journal' && m === 'GET') return send(res, 200, await readJournal(p.config.name, key));
       if (action === 'logs' && m === 'GET') {
         const write = sse(res);
@@ -300,6 +303,17 @@ export async function serve(initial: Project, o: ServeOptions) {
           const code = await which('code');
           if (code && body.open) spawnProc(argv).unref();
           return send(res, 200, { command: quote(argv), codePath: code, opened: !!(code && body.open) });
+        }
+        case 'debug': {
+          const configs = await p.launchConfigs(key);
+          if (!configs.length) return send(res, 400, { error: 'No debug entries in treeyard.config.ts' });
+          return send(res, 200, { file: await p.codeWorkspaceFile(key), configs });
+        }
+        case 'terminal': {
+          const t = await p.terminalCommand(key);
+          if (!t) return send(res, 400, { error: 'No terminal found; set terminal.run in treeyard.config.ts' });
+          spawnProc(t.argv, { cwd: t.cwd }).on('error', () => {}).unref();
+          return send(res, 200, { command: quote(t.argv) });
         }
         case 'agent': {
           const a = await p.agentCommand(key);
