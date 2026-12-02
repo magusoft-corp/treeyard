@@ -234,6 +234,23 @@ describe('workspaces on git (no Docker needed)', () => {
     expect((await p.plan({ key: 'api-fix' })).problems.join()).toMatch(/already used by fix/);
   });
 
+  it('moves a host port inside the block and refuses anything else', async () => {
+    const name = 'tport' + Math.random().toString(36).slice(2, 6);
+    const cfg = gitOnlyConfig(name).replace("files: [{ copy: 'local.secrets', target: 'config/local.env' }],", "compose: { files: ['none.yml'], services: { api: { ports: { API_PORT: 1, DB_PORT: 6 } } } },");
+    const { main } = fixture({ config: cfg });
+    const p = await trusted(main);
+    const w = await p.create({ key: 'PORT-1', start: false });
+    const lo = 20000 + w.slot! * 100;
+    await p.setPort('PORT-1', 'API_PORT', lo + 50);
+    expect((await p.env('PORT-1')).ports).toEqual({ API_PORT: lo + 50, DB_PORT: lo + 6 });
+    await expect(p.setPort('PORT-1', 'API_PORT', lo + 6)).rejects.toThrow(/already used by DB_PORT/);
+    await expect(p.setPort('PORT-1', 'API_PORT', lo + 100)).rejects.toThrow(/block/);
+    await expect(p.setPort('PORT-1', 'NOPE', lo + 7)).rejects.toThrow(/Unknown port/);
+    await p.setPort('PORT-1', 'API_PORT', lo + 1);
+    expect((await p.record('PORT-1')).portOverrides).toEqual({});
+    await p.remove('PORT-1');
+  });
+
   it('never gives two processes the same port block', () => {
     const { home } = fixture({ config: gitOnlyConfig() });
     const script = `

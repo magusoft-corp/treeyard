@@ -517,12 +517,22 @@ program
   .description('choose where a service runs: docker, host (prints the command) or off')
   .argument('<key>')
   .argument('<service>')
-  .requiredOption('--run <runtime>', 'docker | host | off')
+  .option('--run <runtime>', 'docker | host | off')
+  .option('--port <ENV=port>', 'move a host port inside the workspace’s block, e.g. API_PORT=20150')
   .action(async (key: string, service: string, o) => {
     const p = await project();
-    if (!['docker', 'host', 'off'].includes(o.run)) fail('--run must be docker, host or off');
-    await p.setRuntime(normalizeKey(key), service, o.run).catch(fail);
-    console.log(`${ok} ${service} now ${o.run === 'off' ? 'off' : o.run === 'host' ? 'runs on your machine' : 'runs in Docker'}; applies on the next ty start ${normalizeKey(key)}`);
+    key = normalizeKey(key);
+    if (!o.run && !o.port) fail('Pass --run and/or --port');
+    if (o.run) {
+      if (!['docker', 'host', 'off'].includes(o.run)) fail('--run must be docker, host or off');
+      await p.setRuntime(key, service, o.run).catch(fail);
+      console.log(`${ok} ${service} now ${o.run === 'off' ? 'off' : o.run === 'host' ? 'runs on your machine' : 'runs in Docker'}; applies on the next ty start ${key}`);
+    }
+    if (o.port) {
+      const [env, val] = String(o.port).split('=');
+      await p.setPort(key, env, Number(val)).catch(fail);
+      console.log(`${ok} ${env} is now ${val}; applies on the next ty start ${key}`);
+    }
   });
 
 program

@@ -108,9 +108,19 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     st = await p.status('DOCK-2', { git: false });
     const api = st.services.find((s) => s.name === 'api')!;
     expect(api.runtime).toBe('host');
-    expect(api.state).toBeUndefined();
+    expect(api.state).toBe('running');
     expect(api.hostCommand).toMatch(/node server\.js$/);
     expect(st.services.find((s) => s.name === 'cache')!.state).toBe('running');
+    // The host process reaches the stack's Redis through its published port.
+    expect((await (await fetch(`http://127.0.0.1:${api.ports[0].port}/api/visits`)).json()) as object).toHaveProperty('visits');
+    const logs: string[] = [];
+    await p.logs('DOCK-2', 'api', { tail: 5 }, (l) => logs.push(l));
+    expect(logs.join('\n')).toContain('api listening on');
+    const pid = (await p.record('DOCK-2')).hosts!.api.pid;
+    await p.setRuntime('DOCK-2', 'api', 'docker');
+    await p.start('DOCK-2');
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect((await p.record('DOCK-2')).hosts).toEqual({});
     await expect(p.setRuntime('DOCK-2', 'web', 'host')).rejects.toThrow(/Unknown service|no host command/);
   });
 

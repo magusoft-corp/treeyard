@@ -20,4 +20,4 @@ http
       res.end(String(e.message));
     }
   })
-  .listen(port, () => console.log(`api listening on ${port}`));
+  .listen(port, process.env.HOST ?? '0.0.0.0', () => console.log(`api listening on ${port}`));

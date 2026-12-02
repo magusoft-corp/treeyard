@@ -624,7 +624,7 @@ function renderTab(w, det) {
       return `<tr class="${off ? 'offrow' : ''}">
         <td>${esc(s.name)}${s.optional ? `<div class="note">${esc(s.optional)} · opt-in</div>` : ''}${s.state && s.state !== 'running' && !off ? `<div class="note">${esc(s.state)}</div>` : ''}</td>
         <td data-label="Runs">${seg}</td>
-        <td data-label="Host port">${off ? '<span class="muted">—</span>' : ports.length ? ports.map((p) => `<span class="mono">127.0.0.1:${p.port}</span>`).join('<br>') : `<span class="muted" style="white-space:nowrap">${w.block ? 'internal' : 'internal only'}</span>`}</td>
+        <td data-label="Host port">${off ? '<span class="muted">—</span>' : ports.length ? ports.map((p) => `<div><input class="portin" value="${p.port}" data-port="${esc(p.env)}" data-was="${p.port}" inputmode="numeric" aria-label="${esc(s.name)} host port ${esc(p.env)}" title="${esc(p.env)} · block ${w.block ? `${w.block.lo}–${w.block.hi}` : ''}; Escape reverts"></div>`).join('') : `<span class="muted" style="white-space:nowrap">${w.block ? 'internal' : 'internal only'}</span>`}</td>
         <td>${http && !off && running && s.runtime === 'docker' && s.state === 'running' ? `<a class="link" href="http://localhost:${http.port}" target="_blank" rel="noopener">Open ${ICON.ext}</a>` : ''}</td></tr>`;
     };
     const G = [
@@ -633,7 +633,7 @@ function renderTab(w, det) {
       ['Optional', w.services.filter((s) => s.role === 'optional')],
     ];
     b.innerHTML = `
-      ${hostSvc.map((s) => `<div class="callout">${ICON.none}<div class="grow"><b>${esc(s.name)}</b> runs on your machine. Start it in a terminal:<div class="vsc" style="padding:0;width:auto;margin-top:6px"><div class="cmd"><code>${esc(s.hostCommand ?? '')}</code><button class="btn" type="button" data-copy="${esc(s.hostCommand ?? '')}">Copy</button></div></div></div></div>`).join('')}
+      ${hostSvc.map((s) => `<div class="callout">${ICON.none}<div class="grow"><b>${esc(s.name)}</b> runs on your machine${s.state === 'running' ? ', started and watched by Treeyard; its output is in the Logs tab' : '; Treeyard starts it with the stack'}. The command it runs:<div class="vsc" style="padding:0;width:auto;margin-top:6px"><div class="cmd"><code>${esc(s.hostCommand ?? '')}</code><button class="btn" type="button" data-copy="${esc(s.hostCommand ?? '')}">Copy</button></div></div></div></div>`).join('')}
       <div class="tablewrap"><table class="table"><thead><tr><th>Service</th><th>Runs</th><th>Host port</th><th></th></tr></thead><tbody>
       ${G.map(([g, list]) => {
         if (!list.length) return '';
@@ -664,6 +664,47 @@ function renderTab(w, det) {
           }
         }),
     );
+    b.querySelectorAll('[data-port]').forEach((x) => {
+      const err = (msg) => {
+        x.classList.add('bad');
+        x.setAttribute('aria-invalid', 'true');
+        let n = x.nextElementSibling;
+        if (!n || !n.classList.contains('perr')) {
+          n = document.createElement('div');
+          n.className = 'perr';
+          n.id = 'perr-' + x.dataset.port;
+          x.after(n);
+          x.setAttribute('aria-describedby', n.id);
+        }
+        n.textContent = msg;
+      };
+      x.onkeydown = (e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          x.value = x.dataset.was;
+          x.classList.remove('bad');
+          x.removeAttribute('aria-invalid');
+          if (x.nextElementSibling?.classList.contains('perr')) x.nextElementSibling.remove();
+        }
+        if (e.key === 'Enter') x.blur();
+      };
+      x.onchange = async () => {
+        const v = Number((x.value.match(/(\d{2,5})\s*$/) || [])[1]);
+        if (!v) return err(`Enter a port in this workspace’s block, ${w.block.lo}–${w.block.hi}`);
+        try {
+          await post(`/api/workspaces/${k}/port`, { env: x.dataset.port, port: v });
+          if (running) {
+            toast(`${ICON.busy} ${esc(x.dataset.port)} moves to :${v}; restarting what uses it…`);
+            runOp(post(`/api/workspaces/${k}/start`), w.key, (ok, e) => toast(ok ? `${ICON.ok} ${esc(w.key)}: ${esc(x.dataset.port)} answers on :${v}` : `${ICON.fail} ${esc(e)}`));
+          } else {
+            toast(`${esc(x.dataset.port)} is now :${v}; applies on the next start`);
+            refresh();
+          }
+        } catch (e) {
+          err(e.message);
+        }
+      };
+    });
     const it = $('#infraTgl');
     if (it)
       it.onclick = () => {
@@ -706,7 +747,7 @@ function renderTab(w, det) {
     $('#checkBtn').onclick = () => runTests(w, '', true);
     $('#seedBtn').onclick = () => act(w, 'seed');
   } else if (S.tab === 'logs') {
-    const svcs = w.services.filter((s) => s.runtime === 'docker');
+    const svcs = w.services.filter((s) => s.runtime === 'docker' || (s.runtime === 'host' && s.state));
     const sel = S.logSvc && svcs.some((s) => s.name === S.logSvc) ? S.logSvc : svcs[0]?.name;
     b.innerHTML = `<div class="inline"><label class="pick">Service <select id="logSel">${svcs.map((s) => `<option ${s.name === sel ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
       <label class="pick"><input type="checkbox" ${S.logFollow === false ? '' : 'checked'} id="follow"> Follow</label></div>
@@ -1727,7 +1768,7 @@ function render(force = true) {
 }
 
 // Keep focus on the same control across re-renders.
-const FOCUS_ATTRS = ['data-key', 'data-tab', 'data-rt', 'data-view', 'data-act', 'data-ch', 'data-fix', 'data-clr', 'data-prune'];
+const FOCUS_ATTRS = ['data-key', 'data-tab', 'data-port', 'data-cargs', 'data-rt', 'data-view', 'data-act', 'data-ch', 'data-fix', 'data-clr', 'data-prune'];
 function focusKey(el) {
   if (!el || el === document.body || el === document.documentElement) return null;
   if (el.id) return '#' + CSS.escape(el.id);

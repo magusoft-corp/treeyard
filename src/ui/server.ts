@@ -281,6 +281,8 @@ export async function serve(initial: Project, o: ServeOptions) {
           return send(res, 202, { op: newOp('add-repo', key, (emit) => p.addRepo(key, body as never, emit)).id });
         case 'set':
           return send(res, 200, await p.setRuntime(key, String(body.service), body.runtime as Runtime));
+        case 'port':
+          return send(res, 200, await p.setPort(key, String(body.env), Number(body.port)));
         case 'cache':
           return send(res, 200, await p.setCache(key, !!body.cache));
         case 'code': {

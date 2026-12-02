@@ -23,7 +23,7 @@ export default defineConfig({
   compose: {
     files: ['docker-compose.treeyard.yml'],
     services: {
-      api: { ports: { API_PORT: 1, API_DEBUG_PORT: 29 }, http: 'API_PORT', memory: 0.1, host: { run: ['node', 'server.js'], repo: 'api' } },
+      api: { ports: { API_PORT: 1, API_DEBUG_PORT: 29 }, http: 'API_PORT', memory: 0.1, host: { run: ['node', 'server.js'], repo: 'api', env: { PORT: '{{API_PORT}}', HOST: '127.0.0.1', REDIS_URL: 'redis://127.0.0.1:{{CACHE_PORT}}' } } },
       web: { ports: { WEB_PORT: 30 }, http: 'WEB_PORT', memory: 0.1 },
       cache: { ports: { CACHE_PORT: 79 }, memory: 0.05 },
       worker: { optional: 'Background worker', memory: 0.05 },

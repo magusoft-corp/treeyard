@@ -10,6 +10,7 @@ import { assignPorts, block, canBind, nextFreeInBlock, portHolder, slotOfPort, t
 import { dropWorkspace, findWorkspace, patchWorkspace, readRegistry, reserveWorkspace, usedSlots, type RepoRecord, type Runtime, type WorkspaceRecord } from './registry.js';
 import { clearJournal, journalAlive, makeLogger, newJournal, readJournal, rollbackSteps, runSteps, saveJournal, type Journal, type Logger, type Progress, type StepDef } from './journal.js';
 import { renderTemplate } from './templates.js';
+import { isOurs, startHost, stopHost, tailFile } from './host.js';
 import { buildImage, imageExists, imageHash, imageTag } from './images.js';
 import { configTrusted, fsReader, review, trust, trustedFiles, type Reader, type TrustReview } from './trust.js';
 import { run, type RunResult, quote } from './exec.js';
@@ -866,11 +867,46 @@ export class Project {
         log(`stopping services no longer selected: ${extra.join(', ')}`);
         await C.compose(ref, ['rm', '--stop', '--force', ...extra]);
       }
+      await this.syncHosts(await this.record(w.key), c, log);
       await this.touch(w.key);
       for (const h of c.hooks?.postStart ?? []) await this.runStepOk(w, c, h, log);
       return services;
     }
     throw new Error('Could not find free ports for the stack');
+  }
+
+  /** Starts host-mode services that aren't running and stops the ones no longer set to run on the host. */
+  async syncHosts(w: WorkspaceRecord, c: TreeyardConfig, log: Logger | ((l: string) => void)): Promise<void> {
+    const { host } = this.servicesFor(c, w.repos.map((r) => r.name), w.runtimes, w.optional);
+    const hosts = { ...(w.hosts ?? {}) };
+    for (const [svc, proc] of Object.entries(hosts)) {
+      if (host.includes(svc) && (await isOurs(proc))) continue;
+      if (await stopHost(proc)) log(`stopped ${svc} on the host (pid ${proc.pid})`);
+      delete hosts[svc];
+    }
+    const env = this.envFor(w, c);
+    for (const svc of host) {
+      if (hosts[svc]) continue;
+      const sc = c.compose!.services![svc];
+      const repo = sc.host!.repo ? w.repos.find((r) => r.name === sc.host!.repo) : null;
+      const cwd = repo ? join(w.path, repo.path) : w.path;
+      const extra = Object.fromEntries(Object.entries(sc.host!.env ?? {}).map(([k, v]) => [k, renderTemplate(v, env, `compose.services.${svc}.host.env.${k}`)]));
+      const argv = sc.host!.run.map((a) => renderTemplate(a, env, `compose.services.${svc}.host.run`));
+      for (const p of Object.keys(sc.ports ?? {}).map((e) => Number(env[e]))) if (p && !(await canBind(p))) throw new Error(`${svc} can't start on the host: port ${p} is in use`);
+      const proc = await startHost(argv, cwd, { ...env, ...extra }, join(paths.logs(c.name, w.key), `${svc}.host.log`));
+      log(`started ${svc} on the host: ${quote(argv)} (pid ${proc.pid})`);
+      hosts[svc] = proc;
+    }
+    await patchWorkspace(this.root, w.key, (x) => {
+      x.hosts = hosts;
+    });
+  }
+
+  private async stopHosts(w: WorkspaceRecord, log?: (l: string) => void): Promise<void> {
+    for (const [svc, proc] of Object.entries(w.hosts ?? {})) if (await stopHost(proc)) log?.(`stopped ${svc} on the host (pid ${proc.pid})`);
+    await patchWorkspace(this.root, w.key, (x) => {
+      x.hosts = {};
+    }).catch(() => {});
   }
 
   /** Infrastructure a host-run service needs: everything its compose twin depends on. */
@@ -880,6 +916,7 @@ export class Project {
   }
 
   async downStack(w: WorkspaceRecord, log: Logger): Promise<void> {
+    await this.stopHosts(w, log);
     const c = (await this.configOf(w).catch(() => null))?.config ?? this.loaded?.config;
     if (!c?.compose) return;
     const ref = this.stackRef(w, c);
@@ -1145,6 +1182,7 @@ export class Project {
     const w = await this.record(key);
     const c = (await this.configOf(w, false)).config;
     const ref = this.stackRef(w, c);
+    await this.stopHosts(w, onLine);
     const r = await C.compose(ref, ['stop'], { onLine: onLine ? (l) => onLine(l) : undefined });
     if (r.code !== 0) throw new Error(`docker compose stop failed: ${r.stderr.trim().split('\n').pop()}`);
   }
@@ -1348,6 +1386,11 @@ export class Project {
   async logs(key: string, service: string | undefined, opts: { follow?: boolean; tail?: number }, onLine: (l: string) => void, signal?: AbortSignal): Promise<number> {
     const w = await this.record(key);
     const c = (await this.configOf(w, false)).config;
+    const proc = service ? w.hosts?.[service] : undefined;
+    if (proc) {
+      await tailFile(proc.log, opts, onLine, signal);
+      return 0;
+    }
     const args = ['logs', '--no-color', '--timestamps', '--tail', String(opts.tail ?? 200)];
     if (opts.follow) args.push('--follow');
     if (service) args.push(service);
@@ -1377,6 +1420,28 @@ export class Project {
     if (!(await G.isGitRepo(cwd))) return false;
     const top = await G.git(cwd, ['rev-parse', '--show-toplevel']);
     return top.code === 0 && top.stdout.trim() === realpathSync(cwd);
+  }
+
+  /** Moves one of the workspace's host ports to another free port in its block. */
+  async setPort(key: string, env: string, port: number): Promise<WorkspaceRecord> {
+    const w = await this.record(key);
+    const c = (await this.configOf(w, false)).config;
+    const offsets = portOffsets(c);
+    if (!(env in offsets)) throw new Error(`Unknown port "${env}"; ports: ${Object.keys(offsets).join(', ')}`);
+    if (!w.slot) throw new Error(`${key} is internal only and has no host ports`);
+    const b = block(w.slot);
+    if (!Number.isInteger(port) || port < b.lo || port > b.hi) throw new Error(`Pick a port in this workspace’s block, ${b.lo}–${b.hi}`);
+    const current = assignPorts(w.slot, offsets, w.portOverrides);
+    const other = Object.entries(current).find(([k, v]) => v === port && k !== env);
+    if (other) throw new Error(`:${port} is already used by ${other[0]}`);
+    if (current[env] !== port && !(await canBind(port))) {
+      const h = await portHolder(port);
+      throw new Error(`:${port} is in use by ${h?.process ?? 'another process'}${h?.pid ? ` (pid ${h.pid})` : ''}`);
+    }
+    return patchWorkspace(this.root, key, (x) => {
+      if (port === b.lo + offsets[env]) delete x.portOverrides[env];
+      else x.portOverrides[env] = port;
+    });
   }
 
   async setCache(key: string, cache: boolean): Promise<WorkspaceRecord> {
@@ -1450,7 +1515,9 @@ export class Project {
     const sv = c ? this.servicesFor(c, w.repos.map((r) => r.name), w.runtimes, w.optional) : { compose: [], host: [] };
     const hasStack = sv.compose.length + sv.host.length > 0;
     const j = await readJournal(c?.name ?? this.name, w.key);
-    let state: WorkspaceState = !hasStack ? 'none' : containers.some((x) => x.state === 'running') ? 'running' : 'stopped';
+    const hostAlive: Record<string, boolean> = {};
+    for (const [svc, proc] of Object.entries(w.hosts ?? {})) hostAlive[svc] = await isOurs(proc);
+    let state: WorkspaceState = !hasStack ? 'none' : containers.some((x) => x.state === 'running') || Object.values(hostAlive).some(Boolean) ? 'running' : 'stopped';
     if (busyOps.has(w.key) || (j && journalAlive(j) && j.pid !== process.pid && j.steps.some((s) => s.status === 'running'))) state = 'busy';
     if (w.status === 'creating' || w.status === 'failed' || w.status === 'removing') {
       if (!(j && journalAlive(j) && j.steps.some((s) => s.status === 'running')) && !busyOps.has(w.key)) state = w.status === 'creating' ? 'failed' : w.status;
@@ -1481,7 +1548,7 @@ export class Project {
         if (!hasStack) continue;
         const role = sc.optional ? 'optional' : repo ? 'app' : 'infra';
         const runtime: Runtime = sc.optional && !w.optional.includes(sn) ? 'off' : (w.runtimes[sn] ?? 'docker');
-        const ct = containers.find((x) => x.service === sn);
+        const ct = runtime === 'host' ? (hostAlive[sn] ? { state: 'running' } : w.hosts?.[sn] ? { state: 'exited' } : undefined) : containers.find((x) => x.service === sn);
         services.push({
           name: sn,
           runtime,

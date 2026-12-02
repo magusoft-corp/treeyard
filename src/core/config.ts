@@ -70,7 +70,12 @@ export interface ServiceConfig {
   /** Expected memory in GB, for the "will it fit" check. */
   memory?: number;
   /** Lets the service run on the host instead; phase 1 prints this command and its environment. */
-  host?: { run: Argv; repo?: string };
+  host?: {
+    run: Argv;
+    repo?: string;
+    /** Environment for the host process; values may use {{VAR}}, e.g. { PORT: '{{API_PORT}}', REDIS_URL: 'redis://127.0.0.1:{{CACHE_PORT}}' }. */
+    env?: Record<string, string>;
+  };
 }
 
 export interface ImageConfig {

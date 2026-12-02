@@ -47,6 +47,8 @@ export interface WorkspaceRecord {
   generated: string[];
   images: Record<string, string>;
   lastTest?: TestRecord;
+  /** Host processes Treeyard started for services set to run on the host. */
+  hosts?: Record<string, { pid: number; started: string; log: string; argv: string[] }>;
 }
 
 export interface Registry {
