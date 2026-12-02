@@ -320,7 +320,7 @@ export async function checkUpdate(p: Project | null, force = false, mode: 'proje
       latest = JSON.parse(r.stdout.trim());
       if (Array.isArray(latest)) latest = latest[latest.length - 1] ?? null;
       await writeJsonAtomic(paths.updateCache(), { at: Date.now(), latest, channel: s.channel });
-    } else error = 'Can’t reach the npm registry, so Treeyard can’t check for updates';
+    } else error = /E404|404 Not Found/.test(r.stderr) ? 'Your npm registry has no published treeyard yet' : 'Can’t reach the npm registry, so Treeyard can’t check for updates';
   }
   const newer = !!latest && semverGt(latest, current);
   let command: string | undefined;

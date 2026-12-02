@@ -224,7 +224,7 @@ function renderSide() {
   const st = S.st;
   document.querySelectorAll('.nav[data-view]').forEach((b) => b.setAttribute('aria-current', b.dataset.view === S.view ? 'page' : 'false'));
   $('#projName').textContent = st.project.name;
-  $('#projMode').textContent = st.mode === 'machine' ? `${st.projects.length} projects` : '';
+  $('#projMode').textContent = st.mode === 'machine' ? `${st.projects.length} project${st.projects.length === 1 ? '' : 's'}` : '';
   $('#projMode').hidden = st.mode !== 'machine';
   $('#projLogo').textContent = st.project.name[0]?.toUpperCase() ?? 'T';
   $('#mProj').textContent = st.project.name;
@@ -250,7 +250,7 @@ function renderSide() {
     $('#memBar').style.width = '0';
     $('#memNote').textContent = 'Docker memory unknown';
   }
-  const line = !st.docker.ok ? ['var(--red)', 'Docker isn’t running'] : st.registryError ? ['var(--yellow)', `Treeyard ${st.version} · version mismatch`] : st.project.configError ? ['var(--red)', 'treeyard.config has an error'] : ['var(--green)', `Treeyard ${st.version} · project install`];
+  const line = !st.docker.ok ? ['var(--red)', 'Docker isn’t running'] : st.registryError ? ['var(--yellow)', `Treeyard ${st.version} · version mismatch`] : st.project.configError ? ['var(--red)', 'treeyard.config has an error'] : ['var(--green)', `Treeyard ${st.version} · ${st.mode === 'machine' ? 'machine service' : 'project install'}`];
   $('#svcLine').innerHTML = `<span style="width:6px;height:6px;border-radius:50%;background:${line[0]};flex:none"></span>${esc(line[1])}`;
 }
 
@@ -961,7 +961,7 @@ function renderTab(w, det) {
       `<div class="inline"><button class="btn" type="button" id="diffBtn">Diff against base, all repos</button></div>` +
       `<div class="sect"><h3>root <span class="muted">· ${esc(det.root.branch ?? 'detached')}</span> ${pr('root')} <span class="note">submodule pointers ignored</span></h3>${files(det.root.changes)}</div>` +
       det.repos.map((r) => `<div class="sect"><h3>${esc(r.name)} <span class="muted">· ${esc(r.branch ?? 'detached')}</span>${r.unpushed ? ` <span class="chip">${r.unpushed} unpushed</span>` : ''} ${pr(r.name)}</h3>${files(r.changes)}</div>`).join('') +
-      `<div class="cli">CLI <code>${esc(ty())} diff ${esc(w.key)}</code> · <code>${esc(ty())} pr ${esc(w.key)}</code> · commits, pushes and pull requests stay with you; Treeyard never writes to git beyond worktrees.</div>`;
+      `<div class="cli">CLI <code>${esc(ty())} diff ${esc(w.key)}</code> · <code>${esc(ty())} pr ${esc(w.key)}</code></div><p class="note" style="margin:0">Commits, pushes and pull requests stay with you; Treeyard never writes to git beyond worktrees.</p>`;
     $('#diffBtn').onclick = () => openDiff(w);
     (S.prs[w.key] ? Promise.resolve(S.prs[w.key]) : get(`/api/workspaces/${k}/prs`).then((x) => (S.prs[w.key] = x)))
       .then((list) => {
