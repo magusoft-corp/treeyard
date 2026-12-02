@@ -1,0 +1,192 @@
+import { describe, expect, it } from 'vitest';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { Project } from '../../src/core/project.js';
+import { readRegistry } from '../../src/core/registry.js';
+import { readJournal, StepFailed, type ProgressEvent } from '../../src/core/journal.js';
+import { fixture, git, gitOnlyConfig, REPO } from '../helpers.js';
+
+async function trusted(main: string): Promise<Project> {
+  const p = await Project.open(main);
+  await p.trust();
+  return p;
+}
+
+describe('workspaces on git (no Docker needed)', () => {
+  it('creates the nested layout from the main checkouts and removes it in order', async () => {
+    const name = 'tlayout' + Math.random().toString(36).slice(2, 6);
+    const { main, dir } = fixture({ config: gitOnlyConfig(name) });
+    writeFileSync(join(main, 'local.secrets'), 'TOKEN=dev\n');
+    const p = await trusted(main);
+    const events: ProgressEvent[] = [];
+    const w = await p.create({ key: 'SHOP-1', title: 'Round totals', repos: [{ name: 'api' }, { name: 'web', detached: true, branch: 'main' }] }, (e) => events.push(e));
+
+    expect(w.path).toBe(join(dir, 'treeyard', name, 'SHOP-1'));
+    expect(git(w.path, 'branch', '--show-current').trim()).toBe('feature/SHOP-1-round-totals');
+    const apiGit = readFileSync(join(w.path, 'services/api/.git'), 'utf8');
+    expect(apiGit).toContain(join(main, '.git/modules/services/api/worktrees'));
+    expect(git(join(w.path, 'services/api'), 'branch', '--show-current').trim()).toBe('feature/SHOP-1-round-totals');
+    expect(git(join(w.path, 'services/web'), 'branch', '--show-current').trim()).toBe('');
+    expect(readFileSync(join(w.path, 'config/local.env'), 'utf8')).toBe('TOKEN=dev\n');
+    expect(git(main, 'status', '--porcelain', '--ignore-submodules=all').trim()).toBe('?? local.secrets');
+    expect(events.filter((e) => e.type === 'step' && e.status === 'done').length).toBe(6);
+    expect((await readRegistry()).workspaces.map((x) => [x.key, x.slot, x.status])).toEqual([['SHOP-1', 1, 'ready']]);
+    expect(await readJournal(name, 'SHOP-1')).toBeNull();
+
+    // A commit in a repo worktree shows in the root only as a pointer, which removal ignores.
+    writeFileSync(join(w.path, 'services/api/new.txt'), 'x');
+    const plan1 = await p.removePlan('SHOP-1');
+    expect(plan1.dirty).toEqual([{ repo: 'api', changes: [{ code: '??', file: 'new.txt' }] }]);
+    await expect(p.remove('SHOP-1')).rejects.toThrow(/uncommitted changes/);
+    git(join(w.path, 'services/api'), 'add', '.');
+    git(join(w.path, 'services/api'), 'commit', '-qm', 'work');
+    const plan2 = await p.removePlan('SHOP-1');
+    expect(plan2.dirty).toEqual([]);
+    expect(plan2.unpushed).toEqual([{ repo: 'api', count: 1 }]);
+    expect(plan2.steps).toEqual(['Remove api worktree', 'Remove web worktree', 'Remove root worktree', 'Free ports 20100–20199']);
+
+    await p.remove('SHOP-1');
+    expect(existsSync(w.path)).toBe(false);
+    expect(git(main, 'worktree', 'list').trim().split('\n')).toHaveLength(1);
+    expect(git(join(main, 'services/api'), 'worktree', 'list').trim().split('\n')).toHaveLength(1);
+    expect(git(join(main, 'services/api'), 'branch', '--list', 'feature/SHOP-1-round-totals').trim()).not.toBe('');
+    expect((await readRegistry()).workspaces).toEqual([]);
+  });
+
+  it('refuses a branch that is checked out elsewhere and invalid keys', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    const p = await trusted(main);
+    const plan = await p.plan({ key: 'SHOP-2', repos: [{ name: 'api', branch: 'main' }] });
+    expect(plan.problems.join('\n')).toMatch(/main is checked out in the main checkout.*detached/);
+    expect((await p.plan({ key: 'bad key' })).keyError).toMatch(/ticket key/);
+    expect((await p.plan({ key: 'SHOP-2', repos: [{ name: 'nope' }] })).problems.join()).toMatch(/Unknown repo "nope"/);
+    expect((await p.plan({ key: 'SHOP-2', repos: [{ name: 'api', branch: 'a..b' }] })).problems.join()).toMatch(/isn’t a valid git branch name/);
+  });
+
+  it('uses an existing remote branch as a tracking branch', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const api = join(main, 'services/api');
+    git(api, 'switch', '-qc', 'feature/remote-one');
+    git(api, 'commit', '-q', '--allow-empty', '-m', 'remote work');
+    git(api, 'push', '-q', 'origin', 'feature/remote-one');
+    git(api, 'switch', '-q', 'main');
+    git(api, 'branch', '-qD', 'feature/remote-one');
+    const p = await trusted(main);
+    const plan = await p.plan({ key: 'SHOP-3', repos: [{ name: 'api', branch: 'origin/feature/remote-one' }] });
+    expect(plan.repos[0].describe).toBe('Existing branch origin/feature/remote-one, tracked');
+    const w = await p.create({ key: 'SHOP-3', repos: [{ name: 'api', branch: 'feature/remote-one' }] });
+    expect(git(join(w.path, 'services/api'), 'rev-parse', '--abbrev-ref', '@{u}').trim()).toBe('origin/feature/remote-one');
+    await p.remove('SHOP-3');
+  });
+
+  it('rolls back a failed create so nothing is left behind, or resumes after a fix', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    const p = await trusted(main);
+    const err = await p.create({ key: 'SHOP-4', repos: [{ name: 'api' }] }).catch((e) => e);
+    expect(err).toBeInstanceOf(StepFailed);
+    expect((err as StepFailed).step.id).toBe('files');
+    expect((await p.status('SHOP-4', { git: false })).state).toBe('failed');
+
+    await p.rollbackCreate('SHOP-4');
+    expect(existsSync(join(p.wsDir, 'SHOP-4'))).toBe(false);
+    expect(git(main, 'branch', '--list', 'feature/SHOP-4').trim()).toBe('');
+    expect(git(join(main, 'services/api'), 'branch', '--list', 'feature/SHOP-4').trim()).toBe('');
+    expect(git(main, 'worktree', 'list').trim().split('\n')).toHaveLength(1);
+    expect((await readRegistry()).workspaces).toEqual([]);
+    expect(await readJournal(p.config.name, 'SHOP-4')).toBeNull();
+
+    await p.create({ key: 'SHOP-5', repos: [{ name: 'api' }] }).catch(() => {});
+    writeFileSync(join(main, 'local.secrets'), 'fixed');
+    const w = await p.resumeCreate('SHOP-5');
+    expect(w.status).toBe('ready');
+    expect(readFileSync(join(w.path, 'config/local.env'), 'utf8')).toBe('fixed');
+    await p.remove('SHOP-5');
+  });
+
+  it('removes a root whose submodules someone initialised inside it, after checking them', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const p = await trusted(main);
+    const w = await p.create({ key: 'SHOP-6' });
+    git(w.path, 'submodule', 'update', '-q', '--init');
+    expect(existsSync(join(w.path, 'services/api/server.js'))).toBe(true);
+    await p.remove('SHOP-6');
+    expect(existsSync(w.path)).toBe(false);
+    expect(git(main, 'worktree', 'list').trim().split('\n')).toHaveLength(1);
+  });
+
+  it('adds a repo to an existing workspace', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const p = await trusted(main);
+    const w = await p.create({ key: 'SHOP-8' });
+    await p.addRepo('SHOP-8', { name: 'web', branch: 'feature/web-8' });
+    expect(git(join(w.path, 'services/web'), 'branch', '--show-current').trim()).toBe('feature/web-8');
+    expect((await p.record('SHOP-8')).repos.map((r) => r.name)).toEqual(['web']);
+    await expect(p.addRepo('SHOP-8', { name: 'web' })).rejects.toThrow(/already has web/);
+    const st = await p.status('SHOP-8');
+    expect(st.repos[0]).toMatchObject({ name: 'web', ahead: 0, behind: 0, baseRef: 'origin/main', changes: [] });
+    await p.remove('SHOP-8');
+  });
+
+  it('opens the project from inside a workspace', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const p = await trusted(main);
+    const w = await p.create({ key: 'SHOP-9', repos: [{ name: 'api' }] });
+    expect((await Project.open(join(w.path, 'services/api'))).root).toBe(main);
+    expect((await Project.open(w.path)).root).toBe(main);
+    await p.remove('SHOP-9');
+  });
+
+  it('refuses to run untrusted hooks and asks again when they change', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    const p = await Project.open(main);
+    await expect(p.create({ key: 'SHOP-10' })).rejects.toThrow(/haven’t been trusted/);
+    await p.trust();
+    writeFileSync(join(main, 'treeyard.config.ts'), gitOnlyConfig('tchanged').replace("name: 'tchanged'", "name: 'tchanged', hooks: { postCreate: [{ run: ['true'] }] }"));
+    const p2 = await Project.open(main);
+    const r = await p2.trustReview();
+    expect(r.trusted).toBe(false);
+    expect(r.changes[0].file).toBe('treeyard.config.ts');
+    expect(r.changes[0].diff.some((l) => l.t === '+' && l.s.includes('postCreate'))).toBe(true);
+  });
+
+  it('never gives two processes the same port block', () => {
+    const { home } = fixture({ config: gitOnlyConfig() });
+    const script = `
+      import { reserveWorkspace } from ${JSON.stringify(join(REPO, 'dist/core/registry.js'))};
+      const k = process.argv[1];
+      const w = await reserveWorkspace({ project: 'p', projectRoot: '/x', key: k, title: k, path: '/x/' + k, createdAt: '', lastActivity: '', status: 'ready', root: {}, repos: [], runtimes: {}, optional: [], cache: true, portOverrides: {}, generated: [], images: {} }, true);
+      console.log(w.slot);`;
+    const procs = Array.from({ length: 8 }, (_, i) =>
+      new Promise<string>((resolve, reject) => {
+        const c = spawn('node', ['--input-type=module', '-e', script, `K-${i}`], { env: { ...process.env, TREEYARD_HOME: home } });
+        let out = '';
+        c.stdout.on('data', (d) => (out += d));
+        c.stderr.on('data', (d) => (out += d));
+        c.on('close', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(out))));
+      }),
+    );
+    return Promise.all(procs).then((slots) => {
+      expect(new Set(slots).size).toBe(8);
+      expect(slots.map(Number).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    });
+  });
+
+  it('runs the CLI end to end without a stack', () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const ty = (...a: string[]) => execFileSync('node', [join(REPO, 'dist/cli.js'), ...a], { cwd: main, env: process.env }).toString();
+    expect(ty('add', 'SHOP-11', 'api=@main', 'web=main@detached', '--title', 'CLI run', '--trust')).toMatch(/SHOP-11 is ready/);
+    const ls = JSON.parse(ty('ls', '--json'));
+    expect(ls[0]).toMatchObject({ key: 'SHOP-11', title: 'CLI run', state: 'none', stack: null });
+    const env = JSON.parse(ty('env', 'SHOP-11', '--json'));
+    expect(env.repos.api).toBe(join(env.root, 'services/api'));
+    expect(env.branches).toEqual({ root: 'feature/SHOP-11-cli-run', api: 'feature/SHOP-11-cli-run', web: '(detached)' });
+    expect(ty('rm', 'SHOP-11', '--yes')).toMatch(/Removed SHOP-11/);
+    expect(JSON.parse(ty('ls', '--json'))).toEqual([]);
+  });
+});

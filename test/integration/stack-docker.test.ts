@@ -1,0 +1,119 @@
+import { afterAll, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { createServer, type Server } from 'node:net';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { Project } from '../../src/core/project.js';
+import { orphans, pruneOrphan } from '../../src/core/machine.js';
+import { fixture, hasDocker, REPO, uniqueName } from '../helpers.js';
+
+const docker = hasDocker();
+const name = uniqueName();
+const exampleConfig = readFileSync(join(REPO, 'examples/shop/root/treeyard.config.ts'), 'utf8').replace("name: 'shop'", `name: '${name}'`);
+
+const dockerLines = (...args: string[]) => execFileSync('docker', args).toString().split('\n').filter(Boolean);
+
+describe.skipIf(!docker)('workspace stacks on Docker', () => {
+  const holders: Server[] = [];
+  let p: Project;
+  let main: string;
+
+  afterAll(async () => {
+    for (const h of holders) h.close();
+    for (const k of ['DOCK-1', 'DOCK-2', 'DOCK-3']) await p?.remove(k).catch(() => {});
+    const imgs = dockerLines('images', '--filter', `label=dev.treeyard.project=${name}`, '--format', '{{.Repository}}:{{.Tag}}');
+    if (imgs.length) execFileSync('docker', ['image', 'rm', ...imgs]);
+  });
+
+  it('creates a workspace with its own stack, seeds it, tests it and removes everything', async () => {
+    ({ main } = fixture({ config: exampleConfig }));
+    p = await Project.open(main);
+    await p.trust();
+    const w = await p.create({ key: 'DOCK-1', title: 'Docker flow', repos: [{ name: 'api' }, { name: 'web' }] });
+    const st = await p.status('DOCK-1');
+    expect(st.state).toBe('running');
+    expect(st.stack).toBe(`ty-${name}-dock-1`);
+    const api = st.services.find((s) => s.name === 'api')!.ports[0].port;
+    const web = st.services.find((s) => s.name === 'web')!.ports[0].port;
+    expect([api, web]).toEqual([st.block!.lo + 1, st.block!.lo + 30]);
+    const visits = (await (await fetch(`http://127.0.0.1:${web}/api/visits`)).json()) as { greeting: string };
+    expect(visits.greeting).toBe('hello from the seeded test data');
+
+    // Every published port binds 127.0.0.1 only.
+    const published = dockerLines('ps', '--filter', `label=com.docker.compose.project=${st.stack}`, '--format', '{{.Ports}}').join(',');
+    expect(published).toMatch(/127\.0\.0\.1:\d+->/);
+    expect(published).not.toMatch(/0\.0\.0\.0|:::/);
+    // Containers and volumes carry the ownership labels prune relies on.
+    expect(dockerLines('ps', '--filter', `label=dev.treeyard.key=DOCK-1`, '--filter', `label=dev.treeyard.project=${name}`, '-q')).toHaveLength(3);
+    expect(dockerLines('volume', 'ls', '--filter', 'label=dev.treeyard.owned=true', '--filter', `label=com.docker.compose.project=${st.stack}`, '-q')).toHaveLength(1);
+    expect(readFileSync(join(w.path, 'config/local.env'), 'utf8')).toContain(`API_URL=http://127.0.0.1:${api}`);
+
+    const lines: string[] = [];
+    const t = await p.test('DOCK-1', 'test/health.test.js', (l) => lines.push(l));
+    expect(t).toMatchObject({ ok: true, summary: '1 / 1 passed' });
+    const checks = await p.check('DOCK-1', () => {});
+    expect(checks.ok).toBe(true);
+    expect(checks.results.map((r) => `${r.repo} · ${r.name}`)).toEqual(['root · compose config check', 'api · lint', 'api · test', 'web · lint']);
+
+    const logs: string[] = [];
+    await p.logs('DOCK-1', 'api', { tail: 20 }, (l) => logs.push(l));
+    expect(logs.join('\n')).toContain('api listening on 3000');
+
+    await p.stop('DOCK-1');
+    expect((await p.status('DOCK-1', { git: false })).state).toBe('stopped');
+    await p.start('DOCK-1');
+    expect((await p.status('DOCK-1', { git: false })).state).toBe('running');
+
+    await p.remove('DOCK-1');
+    expect(dockerLines('ps', '-a', '--filter', `label=com.docker.compose.project=${st.stack}`, '-q')).toEqual([]);
+    expect(dockerLines('volume', 'ls', '--filter', `label=com.docker.compose.project=${st.stack}`, '-q')).toEqual([]);
+    expect(existsSync(w.path)).toBe(false);
+  });
+
+  it('moves a port another process holds to the next free one in the block and never touches that process', async () => {
+    const plan = await p.plan({ key: 'DOCK-2', repos: [{ name: 'api' }] });
+    const taken = plan.block!.lo + 1;
+    const holder = createServer();
+    await new Promise<void>((r) => holder.listen(taken, '127.0.0.1', () => r()));
+    holders.push(holder);
+    await p.create({ key: 'DOCK-2', repos: [{ name: 'api' }] });
+    const st = await p.status('DOCK-2', { git: false });
+    const api = st.services.find((s) => s.name === 'api')!.ports[0].port;
+    expect(api).not.toBe(taken);
+    expect(api).toBeGreaterThan(plan.block!.lo);
+    expect(api).toBeLessThanOrEqual(plan.block!.hi);
+    expect(holder.listening).toBe(true);
+    expect((await fetch(`http://127.0.0.1:${api}/health`)).status).toBe(200);
+    expect((await p.env('DOCK-2')).ports.API_PORT).toBe(api);
+  });
+
+  it('switches services between Docker, host and off', async () => {
+    await p.setRuntime('DOCK-2', 'worker', 'docker');
+    await p.start('DOCK-2');
+    let st = await p.status('DOCK-2', { git: false });
+    expect(st.services.find((s) => s.name === 'worker')).toMatchObject({ runtime: 'docker', state: 'running' });
+    await p.setRuntime('DOCK-2', 'api', 'host');
+    await p.start('DOCK-2');
+    st = await p.status('DOCK-2', { git: false });
+    const api = st.services.find((s) => s.name === 'api')!;
+    expect(api.runtime).toBe('host');
+    expect(api.state).toBeUndefined();
+    expect(api.hostCommand).toMatch(/node server\.js$/);
+    expect(st.services.find((s) => s.name === 'cache')!.state).toBe('running');
+    await expect(p.setRuntime('DOCK-2', 'web', 'host')).rejects.toThrow(/Unknown service|no host command/);
+  });
+
+  it('lists a stack whose workspace folder vanished as orphaned, prunes only it, and still removes the workspace', async () => {
+    const w = await p.create({ key: 'DOCK-3' , repos: [{ name: 'web' }] });
+    rmSync(w.path, { recursive: true, force: true });
+    const list = await orphans();
+    const mine = list.filter((o) => o.project === name);
+    expect(mine.map((o) => o.composeProject)).toEqual([`ty-${name}-dock-3`]);
+    expect(mine[0].reason).toMatch(/was deleted/);
+    await pruneOrphan(`ty-${name}-dock-3`);
+    expect(dockerLines('ps', '-a', '--filter', `label=com.docker.compose.project=ty-${name}-dock-3`, '-q')).toEqual([]);
+    expect((await p.status('DOCK-2', { git: false })).state).toBe('running');
+    await p.remove('DOCK-3');
+    expect((await p.records()).map((r) => r.key)).toEqual(['DOCK-2']);
+  });
+});
