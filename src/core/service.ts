@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile, copyFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, symlink, writeFile, copyFile } from 'node:fs/promises';
 import { homedir, platform, tmpdir, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -287,7 +287,25 @@ export async function projectsOutOfRange(roots: string[], version: string): Prom
  * Updates the machine service: verify, install next to the current version, health check, back up the
  * registry, switch over and restart. The previous version stays for rollback; nothing is changed on failure.
  */
+/** Creates, removals and other changes running in any Treeyard process, from their journals. */
+export async function runningOperations(): Promise<string[]> {
+  const dir = join(paths.home(), 'journal');
+  const files = await readdir(dir).catch(() => [] as string[]);
+  const out: string[] = [];
+  for (const f of files) {
+    const j = await readJson<{ op: string; key: string; pid: number; steps: Array<{ status: string }> } | null>(join(dir, f), null);
+    if (!j || j.pid === process.pid || !j.steps.some((s) => s.status === 'running')) continue;
+    try {
+      process.kill(j.pid, 0);
+      out.push(`${j.op} of ${j.key}`);
+    } catch {}
+  }
+  return out;
+}
+
 export async function machineUpdate(target: string, opts: { ack?: boolean; source?: string }, log: (l: string) => void, roots: string[]): Promise<{ version: string }> {
+  const busy = await runningOperations();
+  if (busy.length) throw new Error(`Waiting for quiet: ${busy.join(', ')} is in progress. Stacks keep running either way; try again when it finishes`);
   const current = (await currentMachineVersion()) ?? JSON.parse(await readFile(join(runningPackageDir(), 'package.json'), 'utf8')).version;
   const version = opts.source ? null : target;
   if (version) {

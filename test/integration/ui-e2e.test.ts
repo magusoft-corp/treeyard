@@ -16,7 +16,7 @@ const browserPath = (() => {
 })();
 
 const name = uniqueName();
-const config = readFileSync(join(REPO, 'examples/shop/root/treeyard.config.ts'), 'utf8').replace("name: 'shop'", `name: '${name}'`);
+const config = readFileSync(join(REPO, 'examples/shop/root/treeyard.config.ts'), 'utf8').replace("name: 'shop'", `name: '${name}'`).replace('limits: { memoryPerStack: 0.5 }', 'limits: { memoryPerStack: 0.5, maxRunning: 50 }');
 
 describe.skipIf(!hasDocker() || !browserPath)('web UI end to end', () => {
   let browser: Browser;
@@ -61,6 +61,16 @@ describe.skipIf(!hasDocker() || !browserPath)('web UI end to end', () => {
     await page.click('#rdyTest');
     await expect.poll(() => page.textContent('#toast'), { timeout: 60_000 }).toMatch(/WEB-1: 3 \/ 3 passed/);
     expect(await page.textContent('#term')).toContain('# pass 3');
+
+    await page.click('[data-tab=commands]');
+    await page.locator('[data-crun]').first().waitFor();
+    const names = await page.locator('#tabBody td .mono').allTextContents();
+    expect(names).toEqual(['test', 'seed', 'visits', 'verify']);
+    expect(await page.isDisabled('[data-crun="2"]')).toBe(true);
+    expect(await page.textContent('#tabBody')).toContain("runs in web, which isn't part of this workspace");
+    await page.click('[data-crun="3"]');
+    await expect.poll(() => page.textContent('#toast'), { timeout: 60_000 }).toMatch(/WEB-1: verify finished/);
+    expect(await page.textContent('#cmdTerm')).toMatch(/seeded[\s\S]*# pass 3/);
 
     await page.click('[data-tab=logs]');
     await expect.poll(() => page.textContent('#logTerm'), { timeout: 15_000 }).toContain('api listening on 3000');

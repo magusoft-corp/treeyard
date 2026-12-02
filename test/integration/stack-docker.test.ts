@@ -9,7 +9,7 @@ import { fixture, hasDocker, REPO, uniqueName } from '../helpers.js';
 
 const docker = hasDocker();
 const name = uniqueName();
-const exampleConfig = readFileSync(join(REPO, 'examples/shop/root/treeyard.config.ts'), 'utf8').replace("name: 'shop'", `name: '${name}'`);
+const exampleConfig = readFileSync(join(REPO, 'examples/shop/root/treeyard.config.ts'), 'utf8').replace("name: 'shop'", `name: '${name}'`).replace('limits: { memoryPerStack: 0.5 }', 'limits: { memoryPerStack: 0.5, maxRunning: 50 }');
 
 const dockerLines = (...args: string[]) => execFileSync('docker', args).toString().split('\n').filter(Boolean);
 
