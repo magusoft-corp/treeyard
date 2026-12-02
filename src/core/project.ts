@@ -1,5 +1,5 @@
 import { copyFile, mkdir, readFile, rm, writeFile, readdir } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { ConfigError, keyPattern, limits, loadConfig, portOffsets, workspacesDir, type LoadedConfig, type RunSpec, type TreeyardConfig } from './config.js';
@@ -11,7 +11,7 @@ import { dropWorkspace, findWorkspace, patchWorkspace, readRegistry, reserveWork
 import { clearJournal, journalAlive, makeLogger, newJournal, readJournal, rollbackSteps, runSteps, saveJournal, type Journal, type Logger, type Progress, type StepDef } from './journal.js';
 import { renderTemplate } from './templates.js';
 import { buildImage, imageExists, imageHash, imageTag } from './images.js';
-import { review, trust, trustedFiles, type TrustReview } from './trust.js';
+import { configTrusted, fsReader, review, trust, trustedFiles, type Reader, type TrustReview } from './trust.js';
 import { run, type RunResult, quote } from './exec.js';
 import { paths } from './paths.js';
 
@@ -41,6 +41,10 @@ export interface PlannedRepo {
   base: string;
   detached: boolean;
   describe: string;
+  /** Commit-ish the worktree starts at. */
+  start?: string;
+  /** The ref a detached worktree checks out. */
+  ref?: string;
   error?: string;
 }
 
@@ -58,6 +62,9 @@ export interface CreatePlan {
   steps: string[];
   problems: string[];
   keyError?: string;
+  /** Whether the hooks, compose files and templates at the root's starting ref are trusted. */
+  trusted: boolean;
+  trustRef?: string;
   memoryNeeded: number;
 }
 
@@ -107,6 +114,26 @@ export interface WorkspaceStatus {
 
 const ROOT = 'root';
 const busyOps = new Map<string, string>();
+
+/** One operation per workspace at a time in this process; other processes are kept out by the journal. */
+function assertIdle(key: string): void {
+  const cur = busyOps.get(key);
+  if (cur) throw new Error(`${key} is busy (${cur}); wait for it to finish`);
+}
+
+function claim(key: string, op: string): void {
+  assertIdle(key);
+  busyOps.set(key, op);
+}
+
+async function holding<T>(key: string, op: string, fn: () => Promise<T>): Promise<T> {
+  claim(key, op);
+  try {
+    return await fn();
+  } finally {
+    busyOps.delete(key);
+  }
+}
 
 export function slugify(t: string): string {
   return (
@@ -189,40 +216,80 @@ export class Project {
     return w;
   }
 
-  /** The workspace's own config (its branch may change it); falls back to the main checkout's. */
-  async configOf(w: WorkspaceRecord): Promise<LoadedConfig> {
-    if (await exists(w.path)) {
-      try {
-        return await loadConfig(w.path);
-      } catch (e) {
-        if (!(e instanceof ConfigError)) throw e;
-        throw new ConfigError(`${w.key}: ${e.message}`);
-      }
+  private get configRel(): string {
+    return basename(this.loaded?.file ?? 'treeyard.config.ts');
+  }
+
+  private async mainConfigText(): Promise<string> {
+    return readFile(join(this.root, this.configRel), 'utf8').catch(() => '');
+  }
+
+  /**
+   * The workspace's own config (its branch may change it). A branch's config is code, so it is only loaded
+   * when its text is the main checkout's or was trusted; otherwise strict callers get a TrustError and
+   * others (status, lists) get the main checkout's config.
+   */
+  async configOf(w: WorkspaceRecord, strict = true): Promise<LoadedConfig> {
+    const main = this.loaded ?? (await loadConfig(this.root));
+    if (!(await exists(w.path))) return main;
+    const text = await readFile(join(w.path, this.configRel), 'utf8').catch(() => null);
+    if (text === null || text === (await this.mainConfigText())) return main;
+    if (!(await configTrusted(this.root, text))) {
+      if (!strict) return main;
+      throw new TrustError(`${w.key}'s branch changes ${this.configRel}, which hasn’t been trusted yet. Review it with \`${await this.ty()} trust ${w.key}\` (or in \`ty ui\`).`);
     }
-    return this.loaded ?? (await loadConfig(this.root));
+    try {
+      return await loadConfig(w.path);
+    } catch (e) {
+      if (!(e instanceof ConfigError)) throw e;
+      throw new ConfigError(`${w.key}: ${e.message}`);
+    }
   }
 
-  // ---------- trust ----------
-
-  async trustReview(w?: WorkspaceRecord): Promise<TrustReview & { root: string }> {
-    const l = w ? await this.configOf(w) : this.loaded!;
-    const root = w && (await exists(w.path)) ? w.path : this.root;
-    const files = await trustedFiles(root, l.file, l.config);
-    return { ...(await review(this.root, files)), root };
+  /** What to review: the main checkout, a workspace's files, or a git ref before it is checked out. */
+  private async trustSource(target?: WorkspaceRecord | { ref: string }): Promise<{ read: Reader; config: TreeyardConfig }> {
+    const main = this.loaded!;
+    if (!target) return { read: fsReader(this.root), config: main.config };
+    const read: Reader =
+      'ref' in target
+        ? async (path) => {
+            const r = await G.git(this.root, ['show', `${target.ref}:${path}`]);
+            return r.code === 0 ? r.stdout : '';
+          }
+        : (await exists(target.path))
+          ? fsReader(target.path)
+          : fsReader(this.root);
+    // Only a config whose text is trusted (or unchanged) may be executed to learn its file list.
+    if (!('ref' in target)) {
+      const l = await this.configOf(target, false);
+      return { read, config: l.config };
+    }
+    return { read, config: main.config };
   }
 
-  async trust(w?: WorkspaceRecord): Promise<void> {
-    const l = w ? await this.configOf(w) : this.loaded!;
-    const root = w && (await exists(w.path)) ? w.path : this.root;
-    await trust(this.root, await trustedFiles(root, l.file, l.config));
+  async trustReview(target?: WorkspaceRecord | { ref: string }): Promise<TrustReview> {
+    const { read, config } = await this.trustSource(target);
+    return review(this.root, await trustedFiles(read, this.configRel, config));
   }
 
-  async assertTrusted(w?: WorkspaceRecord): Promise<void> {
-    const r = await this.trustReview(w);
+  async trust(target?: WorkspaceRecord | { ref: string }): Promise<void> {
+    const { read, config } = await this.trustSource(target);
+    await trust(this.root, await trustedFiles(read, this.configRel, config), this.configRel);
+  }
+
+  async assertTrusted(target?: WorkspaceRecord | { ref: string }): Promise<void> {
+    const r = await this.trustReview(target);
     if (!r.trusted) {
-      const what = r.firstTime ? 'This project’s hooks, compose files and templates' : `Changed files: ${r.changes.map((c) => c.file).join(', ')}`;
-      throw new TrustError(`${what} haven’t been trusted yet. Review them with \`${await this.ty()} trust${w ? ` ${w.key}` : ''}\` (or in \`ty ui\`).`);
+      const what = r.firstTime ? 'This project’s hooks, compose files and templates' : `Changed files (${r.changes.map((c) => c.file).join(', ')})`;
+      const key = target && 'key' in target ? ` ${target.key}` : '';
+      throw new TrustError(`${what} haven’t been trusted yet. Review them with \`${await this.ty()} trust${key}\` (or in \`ty ui\`).`);
     }
+  }
+
+  /** The workspace's config after checking that everything it would run is trusted. */
+  async trustedConfig(w: WorkspaceRecord): Promise<TreeyardConfig> {
+    await this.assertTrusted(w);
+    return (await this.configOf(w)).config;
   }
 
   // ---------- planning ----------
@@ -262,6 +329,8 @@ export class Project {
 
     const owned = await C.ownedContainers();
     const stack = C.stackName(c.name, key || 'key');
+    const clash = reg.workspaces.find((x) => C.stackName(x.project, x.key) === stack && !(x.projectRoot === this.root && x.key === key));
+    if (key && clash) problems.push(`The stack name ${stack} is already used by ${clash.key} in ${clash.projectRoot}; pick another key`);
     if (key && owned.some((o) => o.composeProject === stack)) problems.push(`An orphaned stack still uses ${stack}; remove it first (\`ty prune\`)`);
 
     const wantPorts = input.ports !== false;
@@ -285,6 +354,8 @@ export class Project {
       try {
         const p = await G.planBranch(cwd, branch, base, detached);
         out.describe = p.describe;
+        out.start = p.start;
+        if (detached && branch) out.ref = branch;
         if (p.branch) {
           const at = await G.checkedOutAt(cwd, p.branch);
           const gitDir = (await G.git(cwd, ['rev-parse', '--path-format=absolute', '--git-dir'])).stdout.trim();
@@ -329,7 +400,12 @@ export class Project {
     }
     const blk = slot ? block(slot) : null;
     const steps = this.createSteps({ hasStack, start: input.start !== false, block: blk, root, repos, services: svc.compose }).map((s) => s.label);
-    return { key, title, folder, stack, slot, block: blk, root, repos, services: svc.compose, hostServices: svc.host, steps, problems, keyError, memoryNeeded };
+    let trusted = true;
+    if (root.start && !root.error && this.loaded) {
+      trusted = (await this.trustReview({ ref: root.start })).trusted;
+      if (!trusted) problems.unshift(`Review the hooks, compose files and templates on ${root.start} before Treeyard runs them (\`${await this.ty()} trust\`, or --trust)`);
+    }
+    return { key, title, folder, stack, slot, block: blk, root, repos, services: svc.compose, hostServices: svc.host, steps, problems, keyError, memoryNeeded, trusted, trustRef: root.start };
   }
 
   private createSteps(p: { hasStack: boolean; start: boolean; block: Block | null; root: PlannedRepo; repos: PlannedRepo[]; services: string[] }): Array<{ id: string; label: string }> {
@@ -385,11 +461,11 @@ export class Project {
 
   async create(input: CreateInput, progress?: Progress, signal?: AbortSignal): Promise<WorkspaceRecord> {
     if (!this.loaded) throw new ConfigError(this.configError ?? 'Config did not load');
-    await this.assertTrusted();
     const p = await this.plan(input);
+    if (!p.trusted) throw new TrustError(p.problems[0]);
     if (p.problems.length) throw new Error(p.problems.join('\n'));
     const now = new Date().toISOString();
-    const toRec = (r: PlannedRepo): RepoRecord => ({ name: r.name, path: r.path, branch: r.branch, base: r.base, detached: r.detached });
+    const toRec = (r: PlannedRepo): RepoRecord => ({ name: r.name, path: r.path, branch: r.branch, base: r.base, detached: r.detached, ref: r.ref });
     const owned = await C.ownedContainers();
     const orphanSlots = owned.flatMap((o) => o.ports.map(slotOfPort)).filter((s): s is number => s !== null);
     const rec = await reserveWorkspace(
@@ -424,14 +500,13 @@ export class Project {
     });
     const j = newJournal('create', this.config.name, p.key, steps, { start: input.start !== false });
     await saveJournal(j);
-    return this.runCreate(j, progress, signal);
+    return holding(p.key, 'create', () => this.runCreate(j, progress, signal));
   }
 
   private async runCreate(j: Journal, progress?: Progress, signal?: AbortSignal): Promise<WorkspaceRecord> {
     const log = await makeLogger(this.config.name, j.key, 'create', progress);
-    busyOps.set(j.key, 'create');
     try {
-      await runSteps(j, this.createDefs(), { key: j.key }, log, progress, signal);
+      await runSteps(j, this.createDefs(j), { key: j.key }, log, progress, signal);
       const w = await patchWorkspace(this.root, j.key, (w) => {
         w.status = 'ready';
       });
@@ -444,25 +519,28 @@ export class Project {
       }).catch(() => {});
       progress?.({ type: 'done', ok: false, error: (e as Error).message, logFile: log.file });
       throw e;
-    } finally {
-      busyOps.delete(j.key);
     }
   }
 
   async resumeCreate(key: string, progress?: Progress, signal?: AbortSignal): Promise<WorkspaceRecord> {
-    const j = await this.pendingJournal(key, 'create');
-    await patchWorkspace(this.root, key, (w) => {
-      w.status = 'creating';
+    return holding(key, 'create', async () => {
+      const j = await this.pendingJournal(key, 'create');
+      await patchWorkspace(this.root, key, (w) => {
+        w.status = 'creating';
+      });
+      return this.runCreate(j, progress, signal);
     });
-    return this.runCreate(j, progress, signal);
   }
 
   async rollbackCreate(key: string, progress?: Progress): Promise<void> {
-    const j = await this.pendingJournal(key, 'create');
+    claim(key, 'rollback');
+    const j = await this.pendingJournal(key, 'create').catch((e) => {
+      busyOps.delete(key);
+      throw e;
+    });
     const log = await makeLogger(this.config.name, key, 'create', progress);
-    busyOps.set(key, 'rollback');
     try {
-      await rollbackSteps(j, this.createDefs(), { key }, log, progress);
+      await rollbackSteps(j, this.createDefs(j), { key }, log, progress);
       await clearJournal(this.config.name, key);
       await rm(paths.logs(this.config.name, key), { recursive: true, force: true });
       progress?.({ type: 'done', ok: true, logFile: log.file });
@@ -481,23 +559,32 @@ export class Project {
     return j;
   }
 
-  private createDefs(): StepDef<{ key: string }>[] {
+  /** Repo step names come from the journal, so a later config change can't strand a workspace. */
+  private static repoSteps(j: Journal): string[] {
+    return j.steps.filter((s) => s.id.startsWith('repo:')).map((s) => s.id.slice(5));
+  }
+
+  private createDefs(j: Journal): StepDef<{ key: string }>[] {
     const self = this;
     const rec = (k: string) => self.record(k);
-    const addRepo = async (w: WorkspaceRecord, r: RepoRecord, log: Logger, created: Record<string, unknown>) => {
+    const addRepo = async (w: WorkspaceRecord, r: RepoRecord, log: Logger, created: Record<string, unknown>, persist: () => Promise<void>) => {
       const mainCwd = r.name === ROOT ? self.root : join(self.root, r.path);
       const target = r.name === ROOT ? w.path : join(w.path, r.path);
-      created.path = target;
-      created.mainCwd = mainCwd;
       const already = (await exists(join(target, '.git'))) && (await G.listWorktrees(mainCwd)).some((x) => x.path === target);
       if (already) log(`${target} is already a worktree; continuing`);
       else {
-        const plan = await G.planBranch(mainCwd, r.branch ?? '', r.base, r.detached);
+        const plan = await G.planBranch(mainCwd, r.branch ?? r.ref ?? '', r.base, r.detached);
         if (r.name === ROOT) await mkdir(dirname(target), { recursive: true });
+        created.path = target;
+        created.mainCwd = mainCwd;
         created.newBranch = plan.mode === 'new' || plan.mode === 'tracking' ? plan.branch : null;
+        created.start = (await G.gitOk(mainCwd, ['rev-parse', `${plan.start}^{commit}`])).trim();
+        await persist();
         log(`git -C ${mainCwd} worktree add … ${target} (${plan.describe})`);
         await G.addWorktree(mainCwd, target, plan);
       }
+      created.path ??= target;
+      created.mainCwd ??= mainCwd;
       created.start ??= (await G.gitOk(target, ['rev-parse', 'HEAD'])).trim();
       await patchWorkspace(self.root, w.key, (x) => {
         const t = r.name === ROOT ? x.root : x.repos.find((y) => y.name === r.name)!;
@@ -508,12 +595,18 @@ export class Project {
       const path = created.path as string | undefined;
       const mainCwd = created.mainCwd as string | undefined;
       if (!path || !mainCwd) return;
-      if (await exists(path)) {
-        const dirty = await G.changes(path, isRoot && w ? self.ownFiles(w) : []).catch(() => []);
+      const listed = (await G.listWorktrees(mainCwd)).some((x) => x.path === path);
+      if (listed && (await exists(path))) {
+        const dirty = await G.changes(path, isRoot && w ? self.ownFiles(w) : []);
         if (dirty.length) throw new Error(`${path} has uncommitted changes (${dirty.map((d) => d.file).slice(0, 5).join(', ')}); commit, stash or discard them, then roll back again`);
+        if ((await G.currentBranch(path)) === null) {
+          const lost = await G.unpushed(path, true);
+          if (lost) throw new Error(`${path} has ${lost} commit${lost > 1 ? 's' : ''} on a detached HEAD that no branch or remote has; create a branch for them, then roll back again`);
+        }
         if (isRoot && w) await self.prepareRootRemoval(w, log);
         await self.removeWorktree(mainCwd, path, log, isRoot);
-      } else await G.git(mainCwd, ['worktree', 'prune']);
+      } else if (listed) await G.forgetMissingWorktree(mainCwd, path);
+      else log(`${path} was never added as a worktree; nothing to remove`);
       const nb = created.newBranch as string | null;
       if (nb) {
         const tip = (await G.git(mainCwd, ['rev-parse', `refs/heads/${nb}`])).stdout.trim();
@@ -548,20 +641,20 @@ export class Project {
       {
         id: 'root',
         label: '',
-        run: async (ctx, log, created) => {
+        run: async (ctx, log, created, persist) => {
           const w = await rec(ctx.key);
-          await addRepo(w, w.root, log, created);
+          await addRepo(w, w.root, log, created, persist);
         },
         undo: async (ctx, log, created) => undoRepo(log, created, true, await rec(ctx.key).catch(() => null)),
       },
-      ...Object.keys(this.loaded?.config.repos ?? {}).map(
+      ...Project.repoSteps(j).map(
         (name): StepDef<{ key: string }> => ({
           id: `repo:${name}`,
           label: '',
-          run: async (ctx, log, created) => {
+          run: async (ctx, log, created, persist) => {
             const w = await rec(ctx.key);
             const r = w.repos.find((x) => x.name === name)!;
-            await addRepo(w, r, log, created);
+            await addRepo(w, r, log, created, persist);
           },
           undo: async (_ctx, log, created) => undoRepo(log, created, false, null),
         }),
@@ -571,7 +664,7 @@ export class Project {
         label: '',
         run: async (ctx, log) => {
           const w = await rec(ctx.key);
-          await self.writeFiles(w, (await self.configOf(w)).config, log);
+          await self.writeFiles(w, (await self.trustedConfig(w)), log);
         },
         undo: async (ctx) => {
           const w = await rec(ctx.key).catch(() => null);
@@ -583,7 +676,7 @@ export class Project {
         label: '',
         run: async (ctx, log) => {
           const w = await rec(ctx.key);
-          await self.checkStack(w, (await self.configOf(w)).config, log);
+          await self.checkStack(w, (await self.trustedConfig(w)), log);
         },
       },
       {
@@ -591,7 +684,7 @@ export class Project {
         label: '',
         run: async (ctx, log) => {
           const w = await rec(ctx.key);
-          await self.prepareImages(w, (await self.configOf(w)).config, log);
+          await self.prepareImages(w, (await self.trustedConfig(w)), log);
         },
       },
       {
@@ -610,7 +703,7 @@ export class Project {
         label: '',
         run: async (ctx, log) => {
           const w = await rec(ctx.key);
-          const c = (await self.configOf(w)).config;
+          const c = (await self.trustedConfig(w));
           for (const s of c.seed ?? []) await self.runSpecOk(w, c, s, log);
         },
       },
@@ -619,7 +712,7 @@ export class Project {
         label: '',
         run: async (ctx, log) => {
           const w = await rec(ctx.key);
-          const c = (await self.configOf(w)).config;
+          const c = (await self.trustedConfig(w));
           for (const s of c.hooks?.postCreate ?? []) await self.runSpecOk(w, c, s, log);
         },
       },
@@ -724,8 +817,7 @@ export class Project {
   }
 
   async startStack(w0: WorkspaceRecord, log: Logger, opts: { skipImages?: boolean; force?: boolean } = {}): Promise<string[]> {
-    const loaded = await this.configOf(w0);
-    const c = loaded.config;
+    const c = await this.trustedConfig(w0);
     const { compose: wanted } = this.servicesFor(
       c,
       w0.repos.map((r) => r.name),
@@ -807,6 +899,7 @@ export class Project {
   // ---------- add a repo later ----------
 
   async addRepo(key: string, choice: RepoChoice, progress?: Progress): Promise<WorkspaceRecord> {
+    assertIdle(key);
     const w = await this.record(key);
     if (w.repos.some((r) => r.name === choice.name)) throw new Error(`${key} already has ${choice.name}`);
     const rc = this.repoConf(choice.name);
@@ -839,12 +932,17 @@ export class Project {
     for (const r of [w.root, ...w.repos]) {
       const p = r.name === ROOT ? w.path : join(w.path, r.path);
       if (!(await exists(p))) continue;
-      const ch = await G.changes(p, r.name === ROOT ? this.ownFiles(w) : []).catch(() => []);
-      if (ch.length) dirty.push({ repo: r.name, changes: ch });
-      if (!r.detached) {
+      const ch = await G.changes(p, r.name === ROOT ? this.ownFiles(w) : []);
+      const detached = (await G.currentBranch(p)) === null;
+      if (detached) {
+        const lost = await G.unpushed(p, true);
+        if (lost) ch.push({ code: '!', file: `${lost} commit${lost > 1 ? 's' : ''} on a detached HEAD that no branch or remote has; create a branch for them` });
+      } else {
         const n = await G.unpushed(p).catch(() => 0);
         if (n) unpushedList.push({ repo: r.name, count: n });
       }
+      if (r.name === ROOT) for (const x of await G.initialisedSubmoduleWork(p, w.repos.map((y) => y.path))) ch.push({ code: '!', file: `submodule ${x}` });
+      if (ch.length) dirty.push({ repo: r.name, changes: ch });
     }
     const merged = await this.mergedState(w);
     const steps = this.removeSteps(w).map((s) => s.label);
@@ -875,6 +973,10 @@ export class Project {
   }
 
   async remove(key: string, opts: { resume?: boolean } = {}, progress?: Progress): Promise<void> {
+    return holding(key, 'remove', () => this.removeHeld(key, opts, progress));
+  }
+
+  private async removeHeld(key: string, opts: { resume?: boolean }, progress?: Progress): Promise<void> {
     const existing = await readJournal(this.config.name, key);
     let j: Journal;
     if (existing && existing.op === 'remove') j = await this.pendingJournal(key, 'remove');
@@ -897,17 +999,14 @@ export class Project {
       w.status = 'removing';
     });
     const log = await makeLogger(this.config.name, key, 'remove', progress);
-    busyOps.set(key, 'remove');
     try {
-      await runSteps(j, this.removeDefs(), { key }, log, progress);
+      await runSteps(j, this.removeDefs(j), { key }, log, progress);
       await clearJournal(this.config.name, key);
       progress?.({ type: 'done', ok: true, logFile: log.file });
       await rm(paths.logs(this.config.name, key), { recursive: true, force: true });
     } catch (e) {
       progress?.({ type: 'done', ok: false, error: (e as Error).message, logFile: log.file });
       throw e;
-    } finally {
-      busyOps.delete(key);
     }
   }
 
@@ -930,17 +1029,17 @@ export class Project {
     }
     if (isRoot && /containing submodules/.test(r.stderr)) {
       log('git refused: the root has submodules initialised inside it; checking them before deleting the folder');
-      const sub = await G.git(path, ['submodule', 'foreach', '--quiet', '--recursive', 'git status --porcelain --untracked-files=all']);
-      if (sub.code !== 0 || sub.stdout.trim()) throw new Error(`A submodule initialised inside ${path} has changes; commit or discard them first`);
+      const work = await G.initialisedSubmoduleWork(path);
+      if (work.length) throw new Error(`Submodules initialised inside the root hold work that would be lost: ${work.join('; ')}. Commit and push it, or remove those submodules' changes first`);
       await rm(path, { recursive: true, force: true });
-      await G.gitOk(mainCwd, ['worktree', 'prune']);
-      log(`deleted ${path} after checks and pruned the worktree list`);
+      await G.forgetMissingWorktree(mainCwd, path);
+      log(`deleted ${path} after checks and dropped its worktree record`);
       return;
     }
     throw new Error(`git refused: ${r.stderr.trim()}`);
   }
 
-  private removeDefs(): StepDef<{ key: string }>[] {
+  private removeDefs(j: Journal): StepDef<{ key: string }>[] {
     const self = this;
     const rec = (k: string) => self.record(k);
     return [
@@ -949,7 +1048,8 @@ export class Project {
         label: '',
         run: async (ctx, log) => {
           const w = await rec(ctx.key);
-          const c = (await self.configOf(w).catch(() => self.loaded!)).config;
+          const c = await self.trustedConfig(w).catch(() => null);
+          if (!c) return log('skipped preRemove hooks: they aren’t trusted');
           for (const h of c.hooks?.preRemove ?? []) {
             const r = await self.runSpec(w, c, h, log).catch((e: Error) => ({ code: 1, stdout: '', stderr: e.message }));
             if (r.code !== 0) log(`preRemove hook failed (continuing): ${r.stderr.trim().split('\n').pop()}`);
@@ -961,7 +1061,7 @@ export class Project {
         label: '',
         run: async (ctx, log) => self.downStack(await rec(ctx.key), log),
       },
-      ...Object.keys(this.loaded?.config.repos ?? {}).map(
+      ...Project.repoSteps(j).map(
         (name): StepDef<{ key: string }> => ({
           id: `repo:${name}`,
           label: '',
@@ -972,12 +1072,13 @@ export class Project {
             const mainCwd = join(self.root, r.path);
             const p = join(w.path, r.path);
             if (!(await exists(join(p, '.git')))) {
-              await G.git(mainCwd, ['worktree', 'prune']);
+              await G.forgetMissingWorktree(mainCwd, p);
               log(`${p} is already gone`);
               return;
             }
             const dirty = await G.changes(p);
             if (dirty.length) throw new Error(`${name} has uncommitted changes: ${dirty.map((d) => d.file).slice(0, 8).join(', ')}`);
+            if ((await G.currentBranch(p)) === null && (await G.unpushed(p, true))) throw new Error(`${name} has commits on a detached HEAD that no branch or remote has; create a branch for them first`);
             await self.removeWorktree(mainCwd, p, log, false);
           },
         }),
@@ -988,12 +1089,13 @@ export class Project {
         run: async (ctx, log) => {
           const w = await rec(ctx.key);
           if (!(await exists(w.path))) {
-            await G.git(self.root, ['worktree', 'prune']);
+            await G.forgetMissingWorktree(self.root, w.path);
             log(`${w.path} is already gone`);
             return;
           }
           const dirty = await G.changes(w.path, self.ownFiles(w));
           if (dirty.length) throw new Error(`The root has uncommitted changes: ${dirty.map((d) => d.file).slice(0, 8).join(', ')}`);
+          if ((await G.currentBranch(w.path)) === null && (await G.unpushed(w.path, true))) throw new Error('The root has commits on a detached HEAD that no branch or remote has; create a branch for them first');
           await self.prepareRootRemoval(w, log);
           await self.removeWorktree(self.root, w.path, log, true);
           const parent = dirname(w.path);
@@ -1021,7 +1123,7 @@ export class Project {
         x.cache = opts.cache!;
       });
     const log = await makeLogger(this.config.name, key, 'start', onLine ? (e) => e.type === 'log' && onLine(e.line) : undefined);
-    busyOps.set(key, 'start');
+    claim(key, 'start');
     try {
       return await this.startStack(w, log, { force: opts.force });
     } finally {
@@ -1030,8 +1132,9 @@ export class Project {
   }
 
   async stop(key: string, onLine?: (l: string) => void): Promise<void> {
+    assertIdle(key);
     const w = await this.record(key);
-    const c = (await this.configOf(w)).config;
+    const c = (await this.configOf(w, false)).config;
     const ref = this.stackRef(w, c);
     const r = await C.compose(ref, ['stop'], { onLine: onLine ? (l) => onLine(l) : undefined });
     if (r.code !== 0) throw new Error(`docker compose stop failed: ${r.stderr.trim().split('\n').pop()}`);
@@ -1092,11 +1195,10 @@ export class Project {
 
   async test(key: string, pattern: string, onLine: (l: string) => void, signal?: AbortSignal): Promise<{ ok: boolean; code: number; summary: string }> {
     const w = await this.record(key);
-    await this.assertTrusted(w);
-    const c = (await this.configOf(w)).config;
+    const c = await this.trustedConfig(w);
     if (!c.test) throw new Error('No test command in treeyard.config.ts (set `test: { run: [...] }`)');
     if (c.test.service && !this.serviceActive(w, c, c.test.service)) throw new Error(`Tests run in ${c.test.service}, which isn't part of ${key}; add its repo with ty add-repo`);
-    busyOps.set(key, 'test');
+    claim(key, 'test');
     try {
       const r = await this.runSpec(w, c, c.test, onLine, pattern ? [pattern] : [], signal);
       const cancelled = signal?.aborted ?? false;
@@ -1114,10 +1216,9 @@ export class Project {
 
   async check(key: string, onLine: (l: string) => void, signal?: AbortSignal): Promise<{ ok: boolean; results: Array<{ repo: string; name: string; ok: boolean; ms: number }> }> {
     const w = await this.record(key);
-    await this.assertTrusted(w);
-    const c = (await this.configOf(w)).config;
+    const c = await this.trustedConfig(w);
     const results: Array<{ repo: string; name: string; ok: boolean; ms: number }> = [];
-    busyOps.set(key, 'check');
+    claim(key, 'check');
     try {
       if (c.compose) {
         const t0 = Date.now();
@@ -1151,10 +1252,9 @@ export class Project {
 
   async seed(key: string, onLine: (l: string) => void): Promise<void> {
     const w = await this.record(key);
-    await this.assertTrusted(w);
-    const c = (await this.configOf(w)).config;
+    const c = await this.trustedConfig(w);
     if (!c.seed?.length) throw new Error('No seed commands in treeyard.config.ts');
-    busyOps.set(key, 'seed');
+    claim(key, 'seed');
     try {
       for (const s of c.seed) await this.runSpecOk(w, c, s, onLine);
     } finally {
@@ -1164,7 +1264,7 @@ export class Project {
 
   async logs(key: string, service: string | undefined, opts: { follow?: boolean; tail?: number }, onLine: (l: string) => void, signal?: AbortSignal): Promise<number> {
     const w = await this.record(key);
-    const c = (await this.configOf(w)).config;
+    const c = (await this.configOf(w, false)).config;
     const args = ['logs', '--no-color', '--timestamps', '--tail', String(opts.tail ?? 200)];
     if (opts.follow) args.push('--follow');
     if (service) args.push(service);
@@ -1174,7 +1274,7 @@ export class Project {
 
   async setRuntime(key: string, service: string, runtime: Runtime): Promise<WorkspaceRecord> {
     const w = await this.record(key);
-    const c = (await this.configOf(w)).config;
+    const c = (await this.configOf(w, false)).config;
     const s = c.compose?.services?.[service];
     if (!s) throw new Error(`Unknown service "${service}"`);
     if (runtime === 'host' && !s.host) throw new Error(`${service} has no host command in treeyard.config.ts, so it can only run in Docker`);
@@ -1261,7 +1361,7 @@ export class Project {
   }
 
   async statusOf(w: WorkspaceRecord, opts: { git?: boolean }, states: Map<string, C.OwnedContainer[]>): Promise<WorkspaceStatus> {
-    const c = (this.loaded && (await this.configOf(w).catch(() => this.loaded)))?.config ?? this.loaded?.config;
+    const c = (this.loaded && (await this.configOf(w, false).catch(() => this.loaded)))?.config ?? this.loaded?.config;
     const name = c ? C.stackName(c.name, w.key) : '';
     const containers = states.get(name) ?? [];
     const sv = c ? this.servicesFor(c, w.repos.map((r) => r.name), w.runtimes, w.optional) : { compose: [], host: [] };
@@ -1281,7 +1381,7 @@ export class Project {
       out.baseRef = await G.resolveBase(main, r.base).catch(() => undefined);
       if (out.baseRef) Object.assign(out, await G.aheadBehind(p, out.baseRef));
       out.changes = await G.changes(p, r.name === ROOT ? this.ownFiles(w) : []).catch(() => []);
-      out.unpushed = r.detached ? 0 : await G.unpushed(p).catch(() => 0);
+      out.unpushed = await G.unpushed(p, r.detached).catch(() => 0);
       if (r.branch) out.merged = await G.mergedOrGone(main, r.branch, r.base, r.startCommit).catch(() => null);
       return out;
     };
@@ -1335,7 +1435,7 @@ export class Project {
 
   async env(key: string) {
     const w = await this.record(key);
-    const c = (await this.configOf(w)).config;
+    const c = (await this.configOf(w, false)).config;
     const st = await this.status(key, { git: false });
     const ty = await this.ty();
     const ports = w.slot ? assignPorts(w.slot, portOffsets(c), w.portOverrides) : {};

@@ -1002,21 +1002,22 @@ async function openDoctor() {
   }
 }
 
-async function openTrust(key) {
+async function openTrust(key, ref, after) {
   try {
-    const r = await get(`/api/trust${key ? `?key=${encodeURIComponent(key)}` : ''}`);
+    const r = await get(`/api/trust${key ? `?key=${encodeURIComponent(key)}` : ref ? `?ref=${encodeURIComponent(ref)}` : ''}`);
     if (!r) return;
     if (r.trusted) return toast('Already trusted');
     modal(`<div class="mh">Review before Treeyard runs it</div><div class="mb">
-      <p style="margin:0">${key ? `Files on ${esc(key)}’s branch. ` : ''}${r.firstTime ? 'Treeyard runs these files from the repo: hooks and commands in the config, compose files and templates.' : 'These files changed since you last trusted them.'} Treeyard won’t run them until you trust this version.</p>
+      <p style="margin:0">${key ? `Files on ${esc(key)}’s branch. ` : ref ? `Files at ${esc(ref)}, which the new workspace checks out. ` : ''}${r.firstTime ? 'Treeyard runs these files from the repo: hooks and commands in the config, compose files and templates.' : 'These files changed since you last trusted them.'} Treeyard won’t run them until you trust this version.</p>
       ${r.changes.map((c) => `<div class="sect"><h3 class="mono">${esc(c.file)}</h3><pre class="term" style="height:auto;max-height:40vh;margin:0">${c.diff.map((l) => (l.t === '+' ? `<span class="g">+ ${esc(l.s)}</span>` : l.t === '-' ? `<span class="r">- ${esc(l.s)}</span>` : `<span class="d">  ${esc(l.s)}</span>`)).join('\n')}</pre></div>`).join('')}
     </div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Not now</button><button class="btn primary" type="button" id="trustOk">Trust this version</button></div>`);
     $('#trustOk').onclick = async () => {
       try {
-        await post('/api/trust', key ? { key } : {});
+        await post('/api/trust', key ? { key } : ref ? { ref } : {});
         $('#rmScrim').hidden = true;
         toast('Trusted; Treeyard asks again if these files change');
-        refresh();
+        if (after) after();
+        else refresh();
       } catch (e) {
         fail(e);
       }
@@ -1296,8 +1297,17 @@ async function nPlan(st) {
     }
   }
   const probs = plan.problems.filter((x) => x !== plan.keyError || typedKey);
-  if (probs.length) L.push(`<span class="err"><b>Can’t create yet:</b> ${esc(probs[0])}${probs.length > 1 ? ` (and ${probs.length - 1} more, shown above)` : ''}</span>`);
+  if (probs.length) L.push(`<span class="err"><b>Can’t create yet:</b> ${esc(probs[0])}${probs.length > 1 ? ` (and ${probs.length - 1} more, shown above)` : ''}</span>${plan.trusted === false && plan.trustRef ? ' <button class="link" type="button" id="nTrust">Review…</button>' : ''}`);
   $('#nPreview').innerHTML = L.map((x) => `<div>${x}</div>`).join('');
+  const nt = $('#nTrust');
+  if (nt)
+    nt.onclick = () => {
+      $('#newScrim').hidden = true;
+      openTrust(null, plan.trustRef, () => {
+        $('#newScrim').hidden = false;
+        nPreview();
+      });
+    };
   $('#nCreate').disabled = !!plan.problems.length || !!N.op;
 }
 
@@ -1327,7 +1337,6 @@ async function openNew() {
     return;
   }
   if (S.st?.project.configError) return toast('Fix treeyard.config.ts first; creating workspaces is off until it loads', { error: true });
-  if (S.st?.trust && !S.st.trust.trusted) return openTrust();
   S.meta = await get('/api/new').catch((e) => (fail(e), null));
   if (!S.meta) return;
   N.opener = document.activeElement;

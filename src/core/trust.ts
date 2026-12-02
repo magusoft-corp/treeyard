@@ -1,16 +1,33 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join, relative, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { TreeyardConfig } from './config.js';
 import { paths } from './paths.js';
 import { readJson, writeJsonAtomic } from './fsutil.js';
 
+export type Reader = (path: string) => Promise<string>;
+
+export const fsReader =
+  (root: string): Reader =>
+  (p) =>
+    readFile(resolve(root, p), 'utf8').catch(() => '');
+
 /** Files from the repo that decide what Treeyard runs: the config (with its hooks), compose files and templates. */
-export async function trustedFiles(root: string, configFile: string, c: TreeyardConfig): Promise<Record<string, string>> {
-  const list = [relative(root, configFile), ...(c.compose?.files ?? []), ...(c.files ?? []).map((f) => f.template).filter((t): t is string => !!t)];
+export async function trustedFiles(read: Reader, configRel: string, c: TreeyardConfig): Promise<Record<string, string>> {
+  const list = [configRel, ...(c.compose?.files ?? []), ...(c.files ?? []).map((f) => f.template).filter((t): t is string => !!t)];
   const out: Record<string, string> = {};
-  for (const f of [...new Set(list)]) out[f] = await readFile(resolve(root, f), 'utf8').catch(() => '');
+  for (const f of [...new Set(list)]) out[f] = await read(f);
   return out;
+}
+
+export function textHash(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+/** Whether this exact config file text was part of a trusted version, so loading (executing) it is allowed. */
+export async function configTrusted(projectRoot: string, text: string): Promise<boolean> {
+  const s = await readJson<TrustStore>(paths.trust(), {});
+  return s[projectRoot]?.configs?.includes(textHash(text)) ?? false;
 }
 
 export function trustHash(files: Record<string, string>): string {
@@ -20,7 +37,7 @@ export function trustHash(files: Record<string, string>): string {
 }
 
 interface TrustStore {
-  [projectRoot: string]: { hashes: string[]; last?: string };
+  [projectRoot: string]: { hashes: string[]; configs?: string[]; last?: string };
 }
 
 export async function isTrusted(projectRoot: string, hash: string): Promise<boolean> {
@@ -28,12 +45,14 @@ export async function isTrusted(projectRoot: string, hash: string): Promise<bool
   return s[projectRoot]?.hashes.includes(hash) ?? false;
 }
 
-export async function trust(projectRoot: string, files: Record<string, string>): Promise<void> {
+export async function trust(projectRoot: string, files: Record<string, string>, configRel: string): Promise<void> {
   const hash = trustHash(files);
   const s = await readJson<TrustStore>(paths.trust(), {});
   const e = (s[projectRoot] ??= { hashes: [] });
   if (!e.hashes.includes(hash)) e.hashes.push(hash);
   e.hashes = e.hashes.slice(-50);
+  const ch = textHash(files[configRel] ?? '');
+  e.configs = [...(e.configs ?? []).filter((x) => x !== ch), ch].slice(-50);
   e.last = hash;
   await writeJsonAtomic(join(paths.trustSnapshots(), `${hash}.json`), files);
   await writeJsonAtomic(paths.trust(), s);

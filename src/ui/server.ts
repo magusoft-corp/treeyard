@@ -308,10 +308,11 @@ export async function serve(initial: Project, o: ServeOptions) {
     if (path === '/api/doctor' && m === 'GET') return send(res, 200, await M.doctor(p));
     if (path === '/api/trust' && m === 'GET') {
       const k = url.searchParams.get('key');
-      return send(res, 200, p.loaded ? await p.trustReview(k ? await p.record(k) : undefined) : null);
+      const ref = url.searchParams.get('ref');
+      return send(res, 200, p.loaded ? await p.trustReview(k ? await p.record(k) : ref ? { ref } : undefined) : null);
     }
     if (path === '/api/trust' && m === 'POST') {
-      await p.trust(body.key ? await p.record(String(body.key)) : undefined);
+      await p.trust(body.key ? await p.record(String(body.key)) : body.ref ? { ref: String(body.ref) } : undefined);
       return send(res, 200, { ok: true });
     }
     if (path === '/api/updates' && m === 'GET') {

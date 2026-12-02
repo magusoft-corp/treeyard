@@ -141,10 +141,11 @@ async function handleCreateFailure(p: Project, key: string, e: unknown, opts: { 
   }
 }
 
-async function ensureTrusted(p: Project, key?: string, yes?: boolean): Promise<void> {
-  const w = key ? await p.record(key) : undefined;
-  const r = await p.trustReview(w);
+async function ensureTrusted(p: Project, key?: string, yes?: boolean, ref?: string): Promise<void> {
+  const target = key ? await p.record(key) : ref ? { ref } : undefined;
+  const r = await p.trustReview(target);
   if (r.trusted) return;
+  if (ref) console.log(c.dim(`Files at ${ref}, which the new workspace checks out:`));
   console.log(c.bold(r.firstTime ? `Review before Treeyard runs ${p.name}'s hooks, compose files and templates:` : 'These files changed since you last trusted them:'));
   for (const ch of r.changes) {
     console.log(`\n${c.cyan(ch.file)}`);
@@ -155,8 +156,10 @@ async function ensureTrusted(p: Project, key?: string, yes?: boolean): Promise<v
     const a = await ask('\nTrust this version? [y/N] ');
     if (a !== 'y' && a !== 'yes') throw new TrustError('Not trusted; nothing ran.');
   }
-  await p.trust(w);
+  await p.trust(target);
   console.log(`${ok} Trusted; Treeyard asks again if these files change.`);
+  // A newly trusted branch config may list more files; show those too.
+  if (key) await ensureTrusted(p, key, yes);
 }
 
 const program = new Command();
@@ -235,7 +238,11 @@ program
         cache: o.cache === false ? false : undefined,
         start: o.start,
       };
-      const plan = await p.plan(input);
+      let plan = await p.plan(input);
+      if (!plan.trusted && plan.trustRef && !o.dryRun) {
+        await ensureTrusted(p, undefined, o.trust, plan.trustRef);
+        plan = await p.plan(input);
+      }
       console.log(`${c.bold(plan.key)} ${c.dim(`→ ${plan.folder}`)}`);
       for (const r of [plan.root, ...plan.repos]) console.log(`  ${r.name.padEnd(12)} ${r.branch ?? '(detached)'}  ${c.dim(r.error ?? r.describe)}`);
       if (plan.services.length || plan.hostServices.length)
@@ -252,7 +259,6 @@ program
         plan.steps.forEach((s, i) => console.log(c.dim(`  ${i + 1}. ${s}`)));
         return;
       }
-      await ensureTrusted(p, undefined, o.trust);
       console.log('');
       const t0 = Date.now();
       await p.create(input, progressPrinter(o.verbose)).catch((e) => handleCreateFailure(p, key, e, o));
