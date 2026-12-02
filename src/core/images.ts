@@ -75,8 +75,8 @@ export interface OwnedImage {
 }
 
 export async function ownedImages(): Promise<OwnedImage[]> {
-  const r = await run(['docker', 'images', '--filter', `label=${LABEL.owned}=true`, '--format', '{{json .}}']);
-  if (r.code !== 0) return [];
+  const r = await run(['docker', 'images', '--filter', `label=${LABEL.owned}=true`, '--format', '{{json .}}']).catch(() => null);
+  if (!r || r.code !== 0) return [];
   const rows = parseJsonLines(r.stdout);
   const out: OwnedImage[] = [];
   for (const i of rows) {

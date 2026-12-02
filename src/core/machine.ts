@@ -305,7 +305,7 @@ export async function housekeep(p: Project, opts: { stopIdle?: boolean } = { sto
 export async function memory(): Promise<{ limit: number; used: number; perStack: Record<string, number> }> {
   const info = await C.dockerInfo();
   if (!info.ok) return { limit: 0, used: 0, perStack: {} };
-  const r = await run(['docker', 'stats', '--no-stream', '--format', '{{json .}}'], { timeoutMs: 20_000 });
+  const r = (await run(['docker', 'stats', '--no-stream', '--format', '{{json .}}'], { timeoutMs: 20_000 }).catch(() => null)) ?? { code: 1, stdout: '', stderr: '' };
   let used = 0;
   const perStack: Record<string, number> = {};
   const owned = new Map((await C.ownedContainers()).map((c) => [c.id.slice(0, 12), c.composeProject]));

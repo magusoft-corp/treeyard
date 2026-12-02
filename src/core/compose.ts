@@ -196,8 +196,8 @@ export interface OwnedContainer {
 
 /** Containers labelled as owned by Treeyard, across every project on the machine. */
 export async function ownedContainers(): Promise<OwnedContainer[]> {
-  const r = await run(['docker', 'ps', '--all', '--filter', `label=${LABEL.owned}=true`, '--format', '{{json .}}'], { timeoutMs: 20_000 });
-  if (r.code !== 0) return [];
+  const r = await run(['docker', 'ps', '--all', '--filter', `label=${LABEL.owned}=true`, '--format', '{{json .}}'], { timeoutMs: 20_000 }).catch(() => null);
+  if (!r || r.code !== 0) return [];
   return parseJsonLines(r.stdout).map((c) => {
     const labels = Object.fromEntries(
       String(c.Labels ?? '')
@@ -241,8 +241,8 @@ export async function composeVersion(): Promise<string | null> {
 /** Memory use in bytes per container name. */
 export async function memoryByContainer(names: string[]): Promise<Record<string, number>> {
   if (!names.length) return {};
-  const r = await run(['docker', 'stats', '--no-stream', '--format', '{{json .}}', ...names], { timeoutMs: 15_000 });
-  if (r.code !== 0) return {};
+  const r = await run(['docker', 'stats', '--no-stream', '--format', '{{json .}}', ...names], { timeoutMs: 15_000 }).catch(() => null);
+  if (!r || r.code !== 0) return {};
   const out: Record<string, number> = {};
   for (const c of parseJsonLines(r.stdout)) out[String(c.Name)] = parseSize(String(c.MemUsage ?? '').split('/')[0] ?? '');
   return out;
