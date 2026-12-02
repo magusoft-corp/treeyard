@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { mkdtempSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { checkConfig, parseSize, stackName, withDependencies, type ResolvedConfig } from '../../src/core/compose.js';
 
 const input = { project: 'ty-shop-abc-1', root: '/ws/ABC-1', block: { lo: 20100, hi: 20199 }, readOnlyMounts: ['../shared'] };
@@ -60,6 +63,14 @@ describe('compose safety check', () => {
     expect(errs.some((e) => e.startsWith('rw:') && e.includes('read-only'))).toBe(true);
     expect(errs.some((e) => e.startsWith('bad:'))).toBe(true);
     expect(errs.some((e) => e.startsWith('sneaky:'))).toBe(true);
+  });
+
+  it('follows symlinks out of the workspace and rejects host-path volumes', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'ty-ws-'));
+    symlinkSync(tmpdir(), join(ws, 'escape'));
+    const errs = checkConfig(cfg({ a: { volumes: [{ type: 'bind', source: join(ws, 'escape', 'x'), target: '/x' }] } }, { volumes: { d: { name: 'ty-shop-abc-1_d', driver_opts: { type: 'none', o: 'bind', device: '/etc' } } } }), { ...input, root: ws });
+    expect(errs.some((e) => e.startsWith('a: bind mount'))).toBe(true);
+    expect(errs.some((e) => e.includes('driver_opts.device'))).toBe(true);
   });
 
   it('skips port checks for internal-only stacks, whose ports Treeyard resets', () => {

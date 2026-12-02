@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { Project } from '../../src/core/project.js';
-import { readRegistry } from '../../src/core/registry.js';
+import { Project, TrustError } from '../../src/core/project.js';
+import { readRegistry, reserveWorkspace } from '../../src/core/registry.js';
 import { readJournal, StepFailed, type ProgressEvent } from '../../src/core/journal.js';
 import { fixture, git, gitOnlyConfig, REPO } from '../helpers.js';
 
@@ -145,7 +145,7 @@ describe('workspaces on git (no Docker needed)', () => {
   it('refuses to run untrusted hooks and asks again when they change', async () => {
     const { main } = fixture({ config: gitOnlyConfig() });
     const p = await Project.open(main);
-    await expect(p.create({ key: 'SHOP-10' })).rejects.toThrow(/haven’t been trusted/);
+    await expect(p.create({ key: 'SHOP-10' })).rejects.toThrow(/Review the hooks, compose files and templates on origin\/main/);
     await p.trust();
     writeFileSync(join(main, 'treeyard.config.ts'), gitOnlyConfig('tchanged').replace("name: 'tchanged'", "name: 'tchanged', hooks: { postCreate: [{ run: ['true'] }] }"));
     const p2 = await Project.open(main);
@@ -153,6 +153,85 @@ describe('workspaces on git (no Docker needed)', () => {
     expect(r.trusted).toBe(false);
     expect(r.changes[0].file).toBe('treeyard.config.ts');
     expect(r.changes[0].diff.some((l) => l.t === '+' && l.s.includes('postCreate'))).toBe(true);
+  });
+
+  it('checks out the requested ref for a detached review, root included', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    git(main, 'switch', '-qc', 'pr-1');
+    git(main, 'commit', '-q', '--allow-empty', '-m', 'pr work');
+    const prHead = git(main, 'rev-parse', 'HEAD').trim();
+    git(main, 'switch', '-q', 'main');
+    const p = await trusted(main);
+    await p.trust({ ref: 'pr-1' });
+    const w = await p.create({ key: 'REV-1', root: { branch: 'pr-1', detached: true } });
+    expect(git(w.path, 'rev-parse', 'HEAD').trim()).toBe(prHead);
+    expect(git(w.path, 'branch', '--show-current').trim()).toBe('');
+    await p.remove('REV-1');
+  });
+
+  it('refuses to remove commits that only a detached HEAD or an initialised submodule holds', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const p = await trusted(main);
+    const w = await p.create({ key: 'LOSE-1', repos: [{ name: 'api', branch: 'main', detached: true }] });
+    git(join(w.path, 'services/api'), 'commit', '-q', '--allow-empty', '-m', 'fix on detached');
+    const plan = await p.removePlan('LOSE-1');
+    expect(plan.dirty[0].changes[0].file).toMatch(/1 commit on a detached HEAD/);
+    await expect(p.remove('LOSE-1')).rejects.toThrow(/uncommitted changes/);
+    git(join(w.path, 'services/api'), 'switch', '-qc', 'keep-fix');
+    expect((await p.removePlan('LOSE-1')).dirty).toEqual([]);
+    await p.remove('LOSE-1');
+
+    const w2 = await p.create({ key: 'LOSE-2' });
+    git(w2.path, 'submodule', 'update', '-q', '--init', 'services/web');
+    git(join(w2.path, 'services/web'), 'switch', '-qc', 'only-here');
+    git(join(w2.path, 'services/web'), 'commit', '-q', '--allow-empty', '-m', 'only here');
+    expect((await p.removePlan('LOSE-2')).dirty[0].changes.map((c) => c.file).join()).toMatch(/submodule services\/web/);
+    await expect(p.remove('LOSE-2')).rejects.toThrow();
+    expect(existsSync(join(w2.path, 'services/web'))).toBe(true);
+  });
+
+  it('never runs a branch config it has not trusted, and loads it once trusted', async () => {
+    const { main, dir } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const marker = join(dir, 'ran.txt');
+    const evil = readFileSync(join(main, 'treeyard.config.ts'), 'utf8').replace("import { defineConfig } from 'treeyard';", `import { defineConfig } from 'treeyard';\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'x');`);
+    git(main, 'switch', '-qc', 'evil');
+    writeFileSync(join(main, 'treeyard.config.ts'), evil);
+    git(main, 'commit', '-qam', 'evil config');
+    git(main, 'switch', '-q', 'main');
+    const p = await trusted(main);
+    const plan = await p.plan({ key: 'EVIL-1', root: { branch: 'evil' } });
+    expect(plan.trusted).toBe(false);
+    await expect(p.create({ key: 'EVIL-1', root: { branch: 'evil' } })).rejects.toBeInstanceOf(TrustError);
+    expect(existsSync(marker)).toBe(false);
+    const review = await p.trustReview({ ref: 'evil' });
+    expect(review.changes[0].diff.some((l) => l.t === '+' && l.s.includes('writeFileSync'))).toBe(true);
+    await p.trust({ ref: 'evil' });
+    await p.create({ key: 'EVIL-1', root: { branch: 'evil' } });
+    expect(existsSync(marker)).toBe(true);
+    await p.remove('EVIL-1');
+  });
+
+  it('still removes a workspace after its repo was renamed in the config', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const p = await trusted(main);
+    const w = await p.create({ key: 'REN-1', repos: [{ name: 'api' }] });
+    writeFileSync(join(main, 'treeyard.config.ts'), readFileSync(join(main, 'treeyard.config.ts'), 'utf8').replace('api: {', 'backend: {'));
+    const p2 = await Project.open(main);
+    await p2.trust();
+    await p2.remove('REN-1');
+    expect(existsSync(w.path)).toBe(false);
+  });
+
+  it('refuses keys whose stack name another workspace already uses', async () => {
+    const name = 'tclash' + Math.random().toString(36).slice(2, 6);
+    const { main } = fixture({ config: gitOnlyConfig(name) });
+    const p = await trusted(main);
+    await reserveWorkspace({ project: `${name}-api`, projectRoot: '/elsewhere', key: 'fix', title: 'fix', path: '/elsewhere/fix', createdAt: '', lastActivity: '', status: 'ready', root: { name: 'root', path: '', branch: 'x', base: 'main', detached: false }, repos: [], runtimes: {}, optional: [], cache: true, portOverrides: {}, generated: [], images: {} }, true);
+    expect((await p.plan({ key: 'api-fix' })).problems.join()).toMatch(/already used by fix/);
   });
 
   it('never gives two processes the same port block', () => {
