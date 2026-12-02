@@ -1,0 +1,1372 @@
+import { copyFile, mkdir, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { dirname, join, relative, resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { ConfigError, keyPattern, limits, loadConfig, portOffsets, workspacesDir, type LoadedConfig, type RunSpec, type TreeyardConfig } from './config.js';
+import { exists } from './fsutil.js';
+import * as G from './git.js';
+import * as C from './compose.js';
+import { assignPorts, block, canBind, nextFreeInBlock, portHolder, slotOfPort, type Block } from './ports.js';
+import { dropWorkspace, findWorkspace, patchWorkspace, readRegistry, reserveWorkspace, usedSlots, type RepoRecord, type Runtime, type WorkspaceRecord } from './registry.js';
+import { clearJournal, journalAlive, makeLogger, newJournal, readJournal, rollbackSteps, runSteps, saveJournal, type Journal, type Logger, type Progress, type StepDef } from './journal.js';
+import { renderTemplate } from './templates.js';
+import { buildImage, imageExists, imageHash, imageTag } from './images.js';
+import { review, trust, trustedFiles, type TrustReview } from './trust.js';
+import { run, type RunResult, quote } from './exec.js';
+import { paths } from './paths.js';
+
+export interface RepoChoice {
+  name: string;
+  branch?: string;
+  base?: string;
+  detached?: boolean;
+}
+
+export interface CreateInput {
+  key: string;
+  title?: string;
+  root?: Omit<RepoChoice, 'name'>;
+  repos?: RepoChoice[];
+  runtimes?: Record<string, Runtime>;
+  optional?: string[];
+  ports?: boolean;
+  cache?: boolean;
+  start?: boolean;
+}
+
+export interface PlannedRepo {
+  name: string;
+  path: string;
+  branch: string | null;
+  base: string;
+  detached: boolean;
+  describe: string;
+  error?: string;
+}
+
+export interface CreatePlan {
+  key: string;
+  title: string;
+  folder: string;
+  stack: string;
+  slot: number | null;
+  block: Block | null;
+  root: PlannedRepo;
+  repos: PlannedRepo[];
+  services: string[];
+  hostServices: string[];
+  steps: string[];
+  problems: string[];
+  keyError?: string;
+  memoryNeeded: number;
+}
+
+export type WorkspaceState = 'running' | 'busy' | 'stopped' | 'none' | 'creating' | 'failed' | 'removing';
+
+export interface ServiceStatus {
+  name: string;
+  runtime: Runtime;
+  optional?: string;
+  repo?: string;
+  role: 'app' | 'infra' | 'optional';
+  state?: string;
+  health?: string;
+  ports: Array<{ env: string; port: number; http: boolean }>;
+  hostCommand?: string;
+}
+
+export interface RepoStatus extends RepoRecord {
+  ahead?: number;
+  behind?: number;
+  baseRef?: string;
+  changes: G.Change[];
+  unpushed: number;
+  merged?: 'merged' | 'gone' | null;
+}
+
+export interface WorkspaceStatus {
+  key: string;
+  title: string;
+  path: string;
+  state: WorkspaceState;
+  stack: string | null;
+  slot: number | null;
+  block: Block | null;
+  createdAt: string;
+  lastActivity: string;
+  lastTest?: WorkspaceRecord['lastTest'];
+  root: RepoStatus;
+  repos: RepoStatus[];
+  services: ServiceStatus[];
+  cache: boolean;
+  images: Record<string, string>;
+  memory?: number;
+  idleStopAt?: string;
+  journal?: { op: string; failedStep?: string; error?: string; alive: boolean };
+}
+
+const ROOT = 'root';
+const busyOps = new Map<string, string>();
+
+export function slugify(t: string): string {
+  return (
+    t
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .split('-')
+      .slice(0, 4)
+      .join('-') || ''
+  );
+}
+
+/** Pulls a ticket key out of a pasted URL or branch name and upper-cases ticket keys. */
+export function normalizeKey(raw: string): string {
+  const t = raw.trim();
+  const m = /([A-Za-z][A-Za-z0-9]*-\d+)(?!.*[A-Za-z][A-Za-z0-9]*-\d+)/.exec(t);
+  if (/[/\s]/.test(t) && m) return m[1].toUpperCase();
+  return /^[A-Za-z][A-Za-z0-9]*-\d+$/.test(t) ? t.toUpperCase() : t;
+}
+
+export function defaultBranch(key: string, title?: string): string {
+  const s = title ? slugify(title) : '';
+  return `feature/${key}${s ? `-${s}` : ''}`;
+}
+
+export class Project {
+  private constructor(
+    readonly root: string,
+    readonly loaded: LoadedConfig | null,
+    readonly configError: string | null,
+  ) {}
+
+  /** Opens the project of `cwd`; from inside a workspace it resolves the main checkout. */
+  static async open(cwd: string): Promise<Project> {
+    const root = await mainRoot(cwd);
+    try {
+      return new Project(root, await loadConfig(root), null);
+    } catch (e) {
+      if (e instanceof ConfigError) return new Project(root, null, e.message);
+      throw e;
+    }
+  }
+
+  get config(): TreeyardConfig {
+    if (!this.loaded) throw new ConfigError(this.configError ?? 'treeyard.config.ts did not load');
+    return this.loaded.config;
+  }
+
+  get name(): string {
+    return this.loaded?.config.name ?? this.root.split('/').pop()!;
+  }
+
+  get wsDir(): string {
+    return workspacesDir(this.config, this.root);
+  }
+
+  stackName(key: string): string {
+    return C.stackName(this.config.name, key);
+  }
+
+  /** How to call ty in this project, for commands shown to people. */
+  async ty(): Promise<string> {
+    if (await exists(join(this.root, 'pnpm-lock.yaml'))) return 'pnpm ty';
+    if (await exists(join(this.root, 'yarn.lock'))) return 'yarn ty';
+    if (await exists(join(this.root, 'bun.lockb')) || (await exists(join(this.root, 'bun.lock')))) return 'bunx ty';
+    return 'npx ty';
+  }
+
+  // ---------- records ----------
+
+  async records(): Promise<WorkspaceRecord[]> {
+    const r = await readRegistry();
+    return r.workspaces.filter((w) => w.projectRoot === this.root);
+  }
+
+  async record(key: string): Promise<WorkspaceRecord> {
+    const w = findWorkspace(await readRegistry(), this.root, key);
+    if (!w) throw new Error(`No workspace ${key} in ${this.name}`);
+    return w;
+  }
+
+  /** The workspace's own config (its branch may change it); falls back to the main checkout's. */
+  async configOf(w: WorkspaceRecord): Promise<LoadedConfig> {
+    if (await exists(w.path)) {
+      try {
+        return await loadConfig(w.path);
+      } catch (e) {
+        if (!(e instanceof ConfigError)) throw e;
+        throw new ConfigError(`${w.key}: ${e.message}`);
+      }
+    }
+    return this.loaded ?? (await loadConfig(this.root));
+  }
+
+  // ---------- trust ----------
+
+  async trustReview(w?: WorkspaceRecord): Promise<TrustReview & { root: string }> {
+    const l = w ? await this.configOf(w) : this.loaded!;
+    const root = w && (await exists(w.path)) ? w.path : this.root;
+    const files = await trustedFiles(root, l.file, l.config);
+    return { ...(await review(this.root, files)), root };
+  }
+
+  async trust(w?: WorkspaceRecord): Promise<void> {
+    const l = w ? await this.configOf(w) : this.loaded!;
+    const root = w && (await exists(w.path)) ? w.path : this.root;
+    await trust(this.root, await trustedFiles(root, l.file, l.config));
+  }
+
+  async assertTrusted(w?: WorkspaceRecord): Promise<void> {
+    const r = await this.trustReview(w);
+    if (!r.trusted) {
+      const what = r.firstTime ? 'This project’s hooks, compose files and templates' : `Changed files: ${r.changes.map((c) => c.file).join(', ')}`;
+      throw new TrustError(`${what} haven’t been trusted yet. Review them with \`${await this.ty()} trust${w ? ` ${w.key}` : ''}\` (or in \`ty ui\`).`);
+    }
+  }
+
+  // ---------- planning ----------
+
+  private repoConf(name: string) {
+    const r = this.config.repos?.[name];
+    if (!r) throw new Error(`Unknown repo "${name}"; repos in treeyard.config.ts: ${Object.keys(this.config.repos ?? {}).join(', ') || 'none'}`);
+    return r;
+  }
+
+  servicesFor(c: TreeyardConfig, repos: string[], runtimes: Record<string, Runtime>, optional: string[]): { compose: string[]; host: string[] } {
+    const wanted = new Set<string>();
+    for (const r of repos) for (const s of c.repos?.[r]?.services ?? []) wanted.add(s);
+    for (const o of optional) if (c.compose?.services?.[o]) wanted.add(o);
+    const compose: string[] = [];
+    const host: string[] = [];
+    for (const s of wanted) {
+      const rt = runtimes[s] ?? 'docker';
+      if (rt === 'docker') compose.push(s);
+      else if (rt === 'host') host.push(s);
+    }
+    return { compose, host };
+  }
+
+  async plan(input: CreateInput): Promise<CreatePlan> {
+    const c = this.config;
+    const key = normalizeKey(input.key);
+    const title = input.title?.trim() || key;
+    const problems: string[] = [];
+    let keyError: string | undefined;
+    const reg = await readRegistry();
+    if (!key) keyError = 'Enter the ticket key';
+    else if (!keyPattern(c).test(key)) keyError = `Use a ticket key like ABC-123 or a lowercase slug`;
+    else if (findWorkspace(reg, this.root, key)) keyError = `${key} already has a workspace`;
+    else if (await exists(join(this.wsDir, key))) keyError = `${join(this.wsDir, key)} already exists; remove or rename it first`;
+    if (keyError) problems.push(keyError);
+
+    const owned = await C.ownedContainers();
+    const stack = C.stackName(c.name, key || 'key');
+    if (key && owned.some((o) => o.composeProject === stack)) problems.push(`An orphaned stack still uses ${stack}; remove it first (\`ty prune\`)`);
+
+    const wantPorts = input.ports !== false;
+    const orphanSlots = owned.flatMap((o) => o.ports.map(slotOfPort)).filter((s): s is number => s !== null);
+    let slot: number | null = null;
+    if (wantPorts) {
+      const used = new Set([...usedSlots(reg), ...orphanSlots]);
+      slot = 1;
+      while (used.has(slot)) slot++;
+    }
+    const folder = join(this.wsDir, key || 'KEY');
+    const planRepo = async (name: string, cwd: string, path: string, ch: Omit<RepoChoice, 'name'>, defBase: string): Promise<PlannedRepo> => {
+      const base = ch.base || defBase;
+      const detached = !!ch.detached;
+      const branch = G.normalizeBranch(ch.branch ?? (detached ? '' : defaultBranch(key || 'KEY', input.title)));
+      const out: PlannedRepo = { name, path, branch: detached ? null : branch, base, detached, describe: '' };
+      if (!detached) {
+        const e = G.branchError(branch);
+        if (e) return { ...out, error: e };
+      }
+      try {
+        const p = await G.planBranch(cwd, branch, base, detached);
+        out.describe = p.describe;
+        if (p.branch) {
+          const at = await G.checkedOutAt(cwd, p.branch);
+          if (at) out.error = `${p.branch} is checked out in ${at === cwd ? 'the main checkout' : at}, and Git won’t check a branch out twice. Choose “detached”.`;
+        }
+        if (detached && !branch) out.describe = `Detached at ${p.start}`;
+      } catch (e) {
+        out.error = (e as Error).message;
+      }
+      return out;
+    };
+    const root = await planRepo(ROOT, this.root, '', input.root ?? {}, c.base ?? 'main');
+    const repos: PlannedRepo[] = [];
+    for (const ch of input.repos ?? []) {
+      let rc;
+      try {
+        rc = this.repoConf(ch.name);
+      } catch (e) {
+        problems.push((e as Error).message);
+        continue;
+      }
+      const cwd = join(this.root, rc.path);
+      if (!(await G.isGitRepo(cwd)) || resolve(cwd) === resolve(this.root) || (await G.gitOk(cwd, ['rev-parse', '--show-toplevel'])).trim() !== realpathSync(cwd)) {
+        problems.push(`${ch.name}: ${rc.path} has no checkout in the main project; run \`git submodule update --init ${rc.path}\` there first`);
+        continue;
+      }
+      repos.push(await planRepo(ch.name, cwd, rc.path, ch, rc.base ?? c.base ?? 'main'));
+    }
+    for (const r of [root, ...repos]) if (r.error) problems.push(`${r.name}: ${r.error}`);
+
+    const svc = this.servicesFor(
+      c,
+      repos.map((r) => r.name),
+      input.runtimes ?? {},
+      input.optional ?? [],
+    );
+    const hasStack = svc.compose.length > 0 || svc.host.length > 0;
+    const memoryNeeded = svc.compose.reduce((a, s) => a + (c.compose?.services?.[s]?.memory ?? 0), 0) || (hasStack ? limits(c).memoryPerStack : 0);
+    const blk = slot ? block(slot) : null;
+    const steps = this.createSteps({ hasStack, start: input.start !== false, block: blk, root, repos, services: svc.compose }).map((s) => s.label);
+    return { key, title, folder, stack, slot, block: blk, root, repos, services: svc.compose, hostServices: svc.host, steps, problems, keyError, memoryNeeded };
+  }
+
+  private createSteps(p: { hasStack: boolean; start: boolean; block: Block | null; root: PlannedRepo; repos: PlannedRepo[]; services: string[] }): Array<{ id: string; label: string }> {
+    const c = this.config;
+    const s: Array<{ id: string; label: string }> = [];
+    s.push({ id: 'reserve', label: p.block ? `Reserve ports ${p.block.lo}–${p.block.hi} in the registry` : 'Register the workspace (internal only, no host ports)' });
+    s.push({ id: 'fetch', label: 'Fetch origin' });
+    s.push({ id: 'root', label: `Create root worktree (${p.root.detached ? p.root.describe.toLowerCase() : p.root.branch})` });
+    for (const r of p.repos) s.push({ id: `repo:${r.name}`, label: `Add ${r.name} worktree (${r.detached ? r.describe.toLowerCase() : r.branch})` });
+    if (c.files?.length) s.push({ id: 'files', label: 'Fill config templates and copy local secrets' });
+    if (p.hasStack) {
+      s.push({ id: 'check', label: 'Check the resolved compose config' });
+      if (p.start && p.services.length) {
+        if (Object.keys(c.images ?? {}).length) s.push({ id: 'images', label: 'Build or reuse service images' });
+        s.push({ id: 'start', label: `Start ${p.services.join(', ')}` });
+        if (c.seed?.length) s.push({ id: 'seed', label: 'Seed the test data' });
+        if (c.hooks?.postCreate?.length) s.push({ id: 'postCreate', label: 'Run postCreate hooks' });
+      }
+    }
+    return s;
+  }
+
+  // ---------- environment ----------
+
+  envFor(w: WorkspaceRecord, c: TreeyardConfig): Record<string, string> {
+    const name = C.stackName(c.name, w.key);
+    const env: Record<string, string> = {
+      TY_KEY: w.key,
+      TY_PROJECT: c.name,
+      TY_STACK: name,
+      TY_ROOT: w.path,
+      TY_MAIN_ROOT: this.root,
+      TY_NO_CACHE: w.cache ? '' : '1',
+      COMPOSE_PROJECT_NAME: name,
+    };
+    if (w.slot) {
+      const b = block(w.slot);
+      env.TY_PORT_LO = String(b.lo);
+      env.TY_PORT_HI = String(b.hi);
+      for (const [k, v] of Object.entries(assignPorts(w.slot, portOffsets(c), w.portOverrides))) env[k] = String(v);
+    } else for (const k of Object.keys(portOffsets(c))) env[k] = '0';
+    for (const [n, img] of Object.entries(c.images ?? {})) env[img.env] = w.images[n] ?? imageTag(c.name, n, 'unbuilt');
+    for (const r of w.repos) env[`TY_REPO_${r.name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`] = join(w.path, r.path);
+    if (c.compose) env.COMPOSE_FILE = [...c.compose.files.map((f) => resolve(w.path, f)), C.overridePath(name)].join(':');
+    return env;
+  }
+
+  stackRef(w: WorkspaceRecord, c: TreeyardConfig): C.StackRef {
+    return { name: C.stackName(c.name, w.key), dir: w.path, files: c.compose?.files ?? [], env: this.envFor(w, c) };
+  }
+
+  // ---------- create ----------
+
+  async create(input: CreateInput, progress?: Progress): Promise<WorkspaceRecord> {
+    if (!this.loaded) throw new ConfigError(this.configError ?? 'Config did not load');
+    await this.assertTrusted();
+    const p = await this.plan(input);
+    if (p.problems.length) throw new Error(p.problems.join('\n'));
+    const now = new Date().toISOString();
+    const toRec = (r: PlannedRepo): RepoRecord => ({ name: r.name, path: r.path, branch: r.branch, base: r.base, detached: r.detached });
+    const owned = await C.ownedContainers();
+    const orphanSlots = owned.flatMap((o) => o.ports.map(slotOfPort)).filter((s): s is number => s !== null);
+    const rec = await reserveWorkspace(
+      {
+        project: this.config.name,
+        projectRoot: this.root,
+        key: p.key,
+        title: p.title,
+        path: p.folder,
+        createdAt: now,
+        lastActivity: now,
+        status: 'creating',
+        root: toRec(p.root),
+        repos: p.repos.map(toRec),
+        runtimes: input.runtimes ?? {},
+        optional: input.optional ?? [],
+        cache: input.cache ?? this.config.cache ?? true,
+        portOverrides: {},
+        generated: [],
+        images: {},
+      },
+      input.ports !== false,
+      orphanSlots,
+    );
+    const steps = this.createSteps({
+      hasStack: p.services.length + p.hostServices.length > 0,
+      start: input.start !== false,
+      block: rec.slot ? block(rec.slot) : null,
+      root: p.root,
+      repos: p.repos,
+      services: p.services,
+    });
+    const j = newJournal('create', this.config.name, p.key, steps, { start: input.start !== false });
+    await saveJournal(j);
+    return this.runCreate(j, progress);
+  }
+
+  private async runCreate(j: Journal, progress?: Progress): Promise<WorkspaceRecord> {
+    const log = await makeLogger(this.config.name, j.key, 'create', progress);
+    busyOps.set(j.key, 'create');
+    try {
+      await runSteps(j, this.createDefs(), { key: j.key }, log, progress);
+      const w = await patchWorkspace(this.root, j.key, (w) => {
+        w.status = 'ready';
+      });
+      await clearJournal(this.config.name, j.key);
+      progress?.({ type: 'done', ok: true, logFile: log.file });
+      return w;
+    } catch (e) {
+      await patchWorkspace(this.root, j.key, (w) => {
+        w.status = 'failed';
+      }).catch(() => {});
+      progress?.({ type: 'done', ok: false, error: (e as Error).message, logFile: log.file });
+      throw e;
+    } finally {
+      busyOps.delete(j.key);
+    }
+  }
+
+  async resumeCreate(key: string, progress?: Progress): Promise<WorkspaceRecord> {
+    const j = await this.pendingJournal(key, 'create');
+    await patchWorkspace(this.root, key, (w) => {
+      w.status = 'creating';
+    });
+    return this.runCreate(j, progress);
+  }
+
+  async rollbackCreate(key: string, progress?: Progress): Promise<void> {
+    const j = await this.pendingJournal(key, 'create');
+    const log = await makeLogger(this.config.name, key, 'create', progress);
+    busyOps.set(key, 'rollback');
+    try {
+      await rollbackSteps(j, this.createDefs(), { key }, log, progress);
+      await clearJournal(this.config.name, key);
+      await rm(paths.logs(this.config.name, key), { recursive: true, force: true });
+      progress?.({ type: 'done', ok: true, logFile: log.file });
+    } catch (e) {
+      progress?.({ type: 'done', ok: false, error: (e as Error).message, logFile: log.file });
+      throw e;
+    } finally {
+      busyOps.delete(key);
+    }
+  }
+
+  private async pendingJournal(key: string, op: Journal['op']): Promise<Journal> {
+    const j = await readJournal(this.config.name, key);
+    if (!j || j.op !== op) throw new Error(`Nothing to resume: ${key} has no unfinished ${op}`);
+    if (j.pid !== process.pid && journalAlive(j) && j.steps.some((s) => s.status === 'running')) throw new Error(`${key} is being changed by process ${j.pid}`);
+    return j;
+  }
+
+  private createDefs(): StepDef<{ key: string }>[] {
+    const self = this;
+    const rec = (k: string) => self.record(k);
+    const addRepo = async (w: WorkspaceRecord, r: RepoRecord, log: Logger, created: Record<string, unknown>) => {
+      const mainCwd = r.name === ROOT ? self.root : join(self.root, r.path);
+      const target = r.name === ROOT ? w.path : join(w.path, r.path);
+      const plan = await G.planBranch(mainCwd, r.branch ?? '', r.base, r.detached);
+      if (r.name === ROOT) await mkdir(dirname(target), { recursive: true });
+      log(`git -C ${mainCwd} worktree add … ${target} (${plan.describe})`);
+      await G.addWorktree(mainCwd, target, plan);
+      created.path = target;
+      created.mainCwd = mainCwd;
+      created.newBranch = plan.mode === 'new' || plan.mode === 'tracking' ? plan.branch : null;
+      created.start = (await G.gitOk(target, ['rev-parse', 'HEAD'])).trim();
+      await patchWorkspace(self.root, w.key, (x) => {
+        const t = r.name === ROOT ? x.root : x.repos.find((y) => y.name === r.name)!;
+        t.startCommit = created.start as string;
+      });
+    };
+    const undoRepo = async (log: Logger, created: Record<string, unknown>, isRoot: boolean, w: WorkspaceRecord | null) => {
+      const path = created.path as string | undefined;
+      const mainCwd = created.mainCwd as string | undefined;
+      if (!path || !mainCwd) return;
+      if (await exists(path)) {
+        const dirty = await G.changes(path, isRoot && w ? self.ownFiles(w) : []).catch(() => []);
+        if (dirty.length) throw new Error(`${path} has uncommitted changes (${dirty.map((d) => d.file).slice(0, 5).join(', ')}); commit, stash or discard them, then roll back again`);
+        if (isRoot && w) await self.prepareRootRemoval(w, log);
+        await self.removeWorktree(mainCwd, path, log, isRoot);
+      } else await G.git(mainCwd, ['worktree', 'prune']);
+      const nb = created.newBranch as string | null;
+      if (nb) {
+        const tip = (await G.git(mainCwd, ['rev-parse', `refs/heads/${nb}`])).stdout.trim();
+        if (tip && tip === created.start) {
+          await G.git(mainCwd, ['branch', '-D', nb]);
+          log(`deleted branch ${nb}, which Treeyard created and which has no new commits`);
+        } else if (tip) log(`kept branch ${nb}: it has commits`);
+      }
+    };
+    return [
+      {
+        id: 'reserve',
+        label: '',
+        run: async () => {},
+        undo: async (ctx) => {
+          await dropWorkspace(self.root, ctx.key);
+          await rm(paths.stack(self.stackName(ctx.key)), { recursive: true, force: true });
+        },
+      },
+      {
+        id: 'fetch',
+        label: '',
+        run: async (ctx, log) => {
+          const w = await rec(ctx.key);
+          for (const r of [w.root, ...w.repos]) {
+            const cwd = r.name === ROOT ? self.root : join(self.root, r.path);
+            if (await G.fetch(cwd)) log(`fetched origin for ${r.name}`);
+            else log(`${r.name} has no origin remote; using local branches`);
+          }
+        },
+      },
+      {
+        id: 'root',
+        label: '',
+        run: async (ctx, log, created) => {
+          const w = await rec(ctx.key);
+          await addRepo(w, w.root, log, created);
+        },
+        undo: async (ctx, log, created) => undoRepo(log, created, true, await rec(ctx.key).catch(() => null)),
+      },
+      ...Object.keys(this.loaded?.config.repos ?? {}).map(
+        (name): StepDef<{ key: string }> => ({
+          id: `repo:${name}`,
+          label: '',
+          run: async (ctx, log, created) => {
+            const w = await rec(ctx.key);
+            const r = w.repos.find((x) => x.name === name)!;
+            await addRepo(w, r, log, created);
+          },
+          undo: async (_ctx, log, created) => undoRepo(log, created, false, null),
+        }),
+      ),
+      {
+        id: 'files',
+        label: '',
+        run: async (ctx, log) => {
+          const w = await rec(ctx.key);
+          await self.writeFiles(w, (await self.configOf(w)).config, log);
+        },
+        undo: async (ctx) => {
+          const w = await rec(ctx.key).catch(() => null);
+          if (w) for (const f of w.generated) await rm(join(w.path, f), { force: true });
+        },
+      },
+      {
+        id: 'check',
+        label: '',
+        run: async (ctx, log) => {
+          const w = await rec(ctx.key);
+          await self.checkStack(w, (await self.configOf(w)).config, log);
+        },
+      },
+      {
+        id: 'images',
+        label: '',
+        run: async (ctx, log) => {
+          const w = await rec(ctx.key);
+          await self.prepareImages(w, (await self.configOf(w)).config, log);
+        },
+      },
+      {
+        id: 'start',
+        label: '',
+        run: async (ctx, log) => {
+          await self.startStack(await rec(ctx.key), log, { skipImages: false });
+        },
+        undo: async (ctx, log) => {
+          const w = await rec(ctx.key).catch(() => null);
+          if (w) await self.downStack(w, log);
+        },
+      },
+      {
+        id: 'seed',
+        label: '',
+        run: async (ctx, log) => {
+          const w = await rec(ctx.key);
+          const c = (await self.configOf(w)).config;
+          for (const s of c.seed ?? []) await self.runSpecOk(w, c, s, log);
+        },
+      },
+      {
+        id: 'postCreate',
+        label: '',
+        run: async (ctx, log) => {
+          const w = await rec(ctx.key);
+          const c = (await self.configOf(w)).config;
+          for (const s of c.hooks?.postCreate ?? []) await self.runSpecOk(w, c, s, log);
+        },
+      },
+    ];
+  }
+
+  /** Paths Treeyard wrote into the root worktree, excluded from the cleanliness check. */
+  ownFiles(w: WorkspaceRecord): string[] {
+    return [...w.generated, `${w.key}.code-workspace`];
+  }
+
+  private async writeFiles(w: WorkspaceRecord, c: TreeyardConfig, log: Logger): Promise<void> {
+    const env = this.envFor(w, c);
+    const generated = new Set(w.generated);
+    for (const f of c.files ?? []) {
+      const owner = w.repos.find((r) => f.target === r.path || f.target.startsWith(r.path + '/'));
+      const inSkippedRepo = Object.values(c.repos ?? {}).some((r) => f.target.startsWith(r.path + '/')) && !owner;
+      if (inSkippedRepo) {
+        log(`skipped ${f.target}: its repo isn't in this workspace`);
+        continue;
+      }
+      const repoCwd = owner ? join(w.path, owner.path) : w.path;
+      const rel = owner ? relative(owner.path, f.target) : f.target;
+      if (!(await G.isIgnored(repoCwd, rel))) throw new Error(`${f.target} must be git-ignored (and not tracked) before Treeyard writes it; add it to .gitignore`);
+      const dest = join(w.path, f.target);
+      await mkdir(dirname(dest), { recursive: true });
+      if (f.template) {
+        const text = await readFile(join(w.path, f.template), 'utf8');
+        await writeFile(dest, renderTemplate(text, env, f.template), { mode: 0o600 });
+        log(`wrote ${f.target} from ${f.template}`);
+      } else {
+        const src = join(this.root, typeof f.copy === 'string' ? f.copy : f.target);
+        if (!(await exists(src))) throw new Error(`${relative(this.root, src)} doesn't exist in the main checkout, so it can't be copied`);
+        await copyFile(src, dest);
+        log(`copied ${f.target} from the main checkout`);
+      }
+      generated.add(f.target);
+    }
+    await patchWorkspace(this.root, w.key, (x) => {
+      x.generated = [...generated];
+    });
+  }
+
+  private async checkStack(w: WorkspaceRecord, c: TreeyardConfig, log: Logger): Promise<C.ResolvedConfig> {
+    const ref = this.stackRef(w, c);
+    const cfg = await C.resolvedConfig(ref);
+    const errs = C.checkConfig(cfg, {
+      project: ref.name,
+      root: w.path,
+      block: w.slot ? block(w.slot) : null,
+      readOnlyMounts: c.compose?.readOnlyMounts ?? [],
+    });
+    if (errs.length) throw new Error(`The compose config isn't safe to run:\n  ${errs.join('\n  ')}`);
+    await C.writeOverride(ref, cfg, { project: c.name, key: w.key }, !w.slot);
+    log(`compose config ok: ${Object.keys(cfg.services).length} services, ports bind 127.0.0.1${w.slot ? ` in ${block(w.slot).lo}–${block(w.slot).hi}` : ' (internal only)'}`);
+    return cfg;
+  }
+
+  private async prepareImages(w: WorkspaceRecord, c: TreeyardConfig, log: Logger): Promise<void> {
+    const images: Record<string, string> = {};
+    for (const [name, img] of Object.entries(c.images ?? {})) {
+      if (!(await exists(join(w.path, img.dockerfile)))) {
+        log(`skipped image ${name}: ${img.dockerfile} isn't in this workspace`);
+        continue;
+      }
+      const hash = await imageHash(w.path, img, log);
+      const tag = imageTag(c.name, name, hash, w.cache ? undefined : w.key);
+      if (w.cache && (await imageExists(tag))) log(`reusing image ${tag}`);
+      else await buildImage(w.path, img, tag, { project: c.name, key: w.key, hash, noCache: !w.cache }, log);
+      images[name] = tag;
+    }
+    await patchWorkspace(this.root, w.key, (x) => {
+      x.images = images;
+    });
+  }
+
+  /** Moves ports held by other processes to the next free port in the block. Returns true when something moved. */
+  private async resolvePortConflicts(w: WorkspaceRecord, c: TreeyardConfig, cfg: C.ResolvedConfig, services: string[], log: Logger): Promise<boolean> {
+    if (!w.slot) return false;
+    const ref = this.stackRef(w, c);
+    const ours = new Set((await C.ps(ref)).filter((x) => x.state === 'running').flatMap((x) => x.publishers.map((p) => p.published)));
+    const ports = assignPorts(w.slot, portOffsets(c), w.portOverrides);
+    const published = new Set(services.flatMap((s) => (cfg.services[s]?.ports ?? []).map((p) => Number(p.published))));
+    const overrides = { ...w.portOverrides };
+    let moved = false;
+    for (const [env, port] of Object.entries(ports)) {
+      if (!published.has(port) || ours.has(port) || (await canBind(port))) continue;
+      const holder = await portHolder(port);
+      const taken = [...Object.values(ports), ...Object.values(overrides)];
+      const next = nextFreeInBlock(w.slot, taken, Object.values(portOffsets(c)));
+      if (!next) throw new Error(`Port ${port} is taken and the block has no free port left`);
+      log(`port ${port} (${env}) is in use by ${holder?.process ?? 'another process'}${holder?.pid ? ` (pid ${holder.pid})` : ''}, not started by Treeyard; moving ${env} to ${next}`);
+      overrides[env] = next;
+      ports[env] = next;
+      moved = true;
+    }
+    if (moved)
+      await patchWorkspace(this.root, w.key, (x) => {
+        x.portOverrides = overrides;
+      });
+    return moved;
+  }
+
+  async startStack(w0: WorkspaceRecord, log: Logger, opts: { skipImages?: boolean; force?: boolean } = {}): Promise<string[]> {
+    const loaded = await this.configOf(w0);
+    const c = loaded.config;
+    const { compose: wanted } = this.servicesFor(
+      c,
+      w0.repos.map((r) => r.name),
+      w0.runtimes,
+      w0.optional,
+    );
+    if (!wanted.length && !this.servicesFor(c, w0.repos.map((r) => r.name), w0.runtimes, w0.optional).host.length) throw new Error(`${w0.key} has no services to start`);
+    if (!opts.force) await this.assertCapacity(w0);
+    if (!opts.skipImages && Object.keys(c.images ?? {}).length) await this.prepareImages(w0, c, log);
+    let w = await this.record(w0.key);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (c.files?.length) await this.writeFiles(w, c, log);
+      w = await this.record(w.key);
+      const cfg = await this.checkStack(w, c, log);
+      const services = C.withDependencies(
+        cfg,
+        wanted.length ? wanted : this.hostDeps(c, cfg, w),
+      );
+      if (await this.resolvePortConflicts(w, c, cfg, services, log)) {
+        w = await this.record(w.key);
+        continue;
+      }
+      const ref = this.stackRef(w, c);
+      log(`docker compose up ${services.join(' ')}`);
+      const r = await C.compose(ref, ['up', '-d', '--wait', '--wait-timeout', '600', ...services], { onLine: (l) => l.trim() && log(l), timeoutMs: 15 * 60_000 });
+      if (r.code !== 0) {
+        if (/address already in use|port is already allocated|bind: /i.test(r.stderr) && attempt < 2) {
+          log('a port was taken at bind time; looking for a free one');
+          await this.resolvePortConflicts(w, c, cfg, services, log);
+          w = await this.record(w.key);
+          continue;
+        }
+        throw new Error(`docker compose up failed: ${(r.stderr || r.stdout).trim().split('\n').slice(-4).join(' ')}`);
+      }
+      const extra = (await C.ps(ref)).filter((x) => x.state === 'running' && !services.includes(x.service)).map((x) => x.service);
+      if (extra.length) {
+        log(`stopping services no longer selected: ${extra.join(', ')}`);
+        await C.compose(ref, ['rm', '--stop', '--force', ...extra]);
+      }
+      await this.touch(w.key);
+      for (const h of c.hooks?.postStart ?? []) await this.runSpecOk(w, c, h, log);
+      return services;
+    }
+    throw new Error('Could not find free ports for the stack');
+  }
+
+  /** Infrastructure a host-run service needs: everything its compose twin depends on. */
+  private hostDeps(c: TreeyardConfig, cfg: C.ResolvedConfig, w: WorkspaceRecord): string[] {
+    const { host } = this.servicesFor(c, w.repos.map((r) => r.name), w.runtimes, w.optional);
+    return host.flatMap((h) => Object.keys(cfg.services[h]?.depends_on ?? {}));
+  }
+
+  async downStack(w: WorkspaceRecord, log: Logger): Promise<void> {
+    const c = (await this.configOf(w).catch(() => null))?.config ?? this.loaded?.config;
+    if (!c?.compose) return;
+    const ref = this.stackRef(w, c);
+    const ov = C.overridePath(ref.name);
+    if (!(await exists(ov))) await mkdir(dirname(ov), { recursive: true }).then(() => writeFile(ov, 'services: {}\n'));
+    log(`docker compose down --volumes ${ref.name}`);
+    const files = (await exists(w.path)) ? ref : { ...ref, files: [] };
+    let r = await C.compose(files, ['down', '--volumes', '--remove-orphans', '--timeout', '20'], { onLine: (l) => l.trim() && log(l) });
+    if (r.code !== 0) {
+      log('compose files unavailable; removing by project label');
+      r = await run(['docker', 'compose', '-p', ref.name, 'down', '--volumes', '--remove-orphans', '--timeout', '20']);
+      if (r.code !== 0) throw new Error(`docker compose down failed: ${r.stderr.trim().split('\n').pop()}`);
+    }
+    for (const tag of Object.values(w.images)) if (tag.includes(`:${w.key.toLowerCase()}-`)) await run(['docker', 'image', 'rm', tag]);
+  }
+
+  private async assertCapacity(w: WorkspaceRecord): Promise<void> {
+    const c = this.config;
+    const max = limits(c).maxRunning;
+    const running = new Set((await C.ownedContainers()).filter((x) => x.state === 'running').map((x) => x.composeProject));
+    running.delete(this.stackName(w.key));
+    if (max > 0 && running.size >= max)
+      throw new Error(`${running.size} stacks are already running (limit ${max}: ${[...running].join(', ')}). Stop one first, or pass --force`);
+  }
+
+  // ---------- add a repo later ----------
+
+  async addRepo(key: string, choice: RepoChoice, progress?: Progress): Promise<WorkspaceRecord> {
+    const w = await this.record(key);
+    if (w.repos.some((r) => r.name === choice.name)) throw new Error(`${key} already has ${choice.name}`);
+    const rc = this.repoConf(choice.name);
+    const cwd = join(this.root, rc.path);
+    const base = choice.base || rc.base || this.config.base || 'main';
+    const branch = G.normalizeBranch(choice.branch ?? (choice.detached ? '' : defaultBranch(key, w.title === key ? undefined : w.title)));
+    if (!choice.detached && G.branchError(branch)) throw new Error(G.branchError(branch));
+    const log = await makeLogger(this.config.name, key, 'add-repo', progress);
+    await G.fetch(cwd).catch((e) => log(`fetch failed: ${(e as Error).message}`));
+    const plan = await G.planBranch(cwd, branch, base, !!choice.detached);
+    if (plan.branch && (await G.checkedOutAt(cwd, plan.branch))) throw new Error(`${plan.branch} is already checked out; choose “detached”`);
+    const target = join(w.path, rc.path);
+    progress?.({ type: 'plan', steps: [{ id: 'repo', label: `Add ${choice.name} worktree (${plan.describe})`, status: 'running' }] });
+    await G.addWorktree(cwd, target, plan);
+    const start = (await G.gitOk(target, ['rev-parse', 'HEAD'])).trim();
+    const out = await patchWorkspace(this.root, key, (x) => {
+      x.repos.push({ name: choice.name, path: rc.path, branch: plan.branch, base, detached: !!choice.detached, startCommit: start });
+    });
+    progress?.({ type: 'step', index: 0, id: 'repo', status: 'done' });
+    progress?.({ type: 'done', ok: true, logFile: log.file });
+    return out;
+  }
+
+  // ---------- remove ----------
+
+  async removePlan(key: string) {
+    const w = await this.record(key);
+    const dirty: Array<{ repo: string; changes: G.Change[] }> = [];
+    const unpushedList: Array<{ repo: string; count: number }> = [];
+    for (const r of [w.root, ...w.repos]) {
+      const p = r.name === ROOT ? w.path : join(w.path, r.path);
+      if (!(await exists(p))) continue;
+      const ch = await G.changes(p, r.name === ROOT ? this.ownFiles(w) : []).catch(() => []);
+      if (ch.length) dirty.push({ repo: r.name, changes: ch });
+      if (!r.detached) {
+        const n = await G.unpushed(p).catch(() => 0);
+        if (n) unpushedList.push({ repo: r.name, count: n });
+      }
+    }
+    const merged = await this.mergedState(w);
+    const steps = this.removeSteps(w).map((s) => s.label);
+    const volumes = await this.stackVolumes(w);
+    return { key, title: w.title, path: w.path, stack: this.hasStackConfig(w) ? this.stackName(key) : null, volumes, dirty, unpushed: unpushedList, merged, steps };
+  }
+
+  private hasStackConfig(w: WorkspaceRecord): boolean {
+    const c = this.loaded?.config;
+    if (!c?.compose) return false;
+    const s = this.servicesFor(c, w.repos.map((r) => r.name), w.runtimes, w.optional);
+    return s.compose.length + s.host.length > 0;
+  }
+
+  private async stackVolumes(w: WorkspaceRecord): Promise<string[]> {
+    const r = await run(['docker', 'volume', 'ls', '--filter', `label=com.docker.compose.project=${this.stackName(w.key)}`, '--format', '{{.Name}}']).catch(() => null);
+    return r && r.code === 0 ? r.stdout.split('\n').filter(Boolean) : [];
+  }
+
+  private removeSteps(w: WorkspaceRecord): Array<{ id: string; label: string }> {
+    const s: Array<{ id: string; label: string }> = [];
+    if (this.loaded?.config.hooks?.preRemove?.length) s.push({ id: 'preRemove', label: 'Run preRemove hooks' });
+    if (this.hasStackConfig(w) || this.loaded?.config.compose) s.push({ id: 'stack', label: `Stop ${this.stackName(w.key)} and remove its volumes` });
+    for (const r of w.repos) s.push({ id: `repo:${r.name}`, label: `Remove ${r.name} worktree` });
+    s.push({ id: 'root', label: 'Remove root worktree' });
+    s.push({ id: 'ports', label: w.slot ? `Free ports ${block(w.slot).lo}–${block(w.slot).hi}` : 'Unregister the workspace' });
+    return s;
+  }
+
+  async remove(key: string, opts: { resume?: boolean } = {}, progress?: Progress): Promise<void> {
+    const existing = await readJournal(this.config.name, key);
+    let j: Journal;
+    if (existing && existing.op === 'remove') j = await this.pendingJournal(key, 'remove');
+    else if (existing && existing.op === 'create' && !opts.resume) {
+      const w = await this.record(key);
+      if (w.status === 'creating' && journalAlive(existing)) throw new Error(`${key} is still being created by process ${existing.pid}`);
+      j = newJournal('remove', this.config.name, key, this.removeSteps(w));
+    } else {
+      if (opts.resume) throw new Error(`Nothing to resume: ${key} has no unfinished removal`);
+      const w = await this.record(key);
+      const plan = await this.removePlan(key);
+      if (plan.dirty.length)
+        throw new Error(
+          `Can’t remove ${key}: uncommitted changes. Commit, stash or discard them first (submodule pointers in the root are ignored):\n${plan.dirty.flatMap((d) => d.changes.map((c) => `  ${c.code} ${d.repo === ROOT ? '' : d.repo + '/'}${c.file}`)).join('\n')}`,
+        );
+      j = newJournal('remove', this.config.name, key, this.removeSteps(w));
+    }
+    await saveJournal(j);
+    await patchWorkspace(this.root, key, (w) => {
+      w.status = 'removing';
+    });
+    const log = await makeLogger(this.config.name, key, 'remove', progress);
+    busyOps.set(key, 'remove');
+    try {
+      await runSteps(j, this.removeDefs(), { key }, log, progress);
+      await clearJournal(this.config.name, key);
+      progress?.({ type: 'done', ok: true, logFile: log.file });
+      await rm(paths.logs(this.config.name, key), { recursive: true, force: true });
+    } catch (e) {
+      progress?.({ type: 'done', ok: false, error: (e as Error).message, logFile: log.file });
+      throw e;
+    } finally {
+      busyOps.delete(key);
+    }
+  }
+
+  private async prepareRootRemoval(w: WorkspaceRecord, log: Logger): Promise<void> {
+    for (const f of this.ownFiles(w)) await rm(join(w.path, f), { force: true });
+    for (const sp of await G.submodulePaths(w.path)) {
+      const p = join(w.path, sp);
+      if (!(await exists(p))) {
+        await mkdir(p, { recursive: true });
+        log(`restored the empty submodule folder ${sp}`);
+      }
+    }
+  }
+
+  private async removeWorktree(mainCwd: string, path: string, log: Logger, isRoot: boolean): Promise<void> {
+    const r = await G.git(mainCwd, ['worktree', 'remove', path]);
+    if (r.code === 0) {
+      log(`removed worktree ${path}`);
+      return;
+    }
+    if (isRoot && /containing submodules/.test(r.stderr)) {
+      log('git refused: the root has submodules initialised inside it; checking them before deleting the folder');
+      const sub = await G.git(path, ['submodule', 'foreach', '--quiet', '--recursive', 'git status --porcelain --untracked-files=all']);
+      if (sub.code !== 0 || sub.stdout.trim()) throw new Error(`A submodule initialised inside ${path} has changes; commit or discard them first`);
+      await rm(path, { recursive: true, force: true });
+      await G.gitOk(mainCwd, ['worktree', 'prune']);
+      log(`deleted ${path} after checks and pruned the worktree list`);
+      return;
+    }
+    throw new Error(`git refused: ${r.stderr.trim()}`);
+  }
+
+  private removeDefs(): StepDef<{ key: string }>[] {
+    const self = this;
+    const rec = (k: string) => self.record(k);
+    return [
+      {
+        id: 'preRemove',
+        label: '',
+        run: async (ctx, log) => {
+          const w = await rec(ctx.key);
+          const c = (await self.configOf(w).catch(() => self.loaded!)).config;
+          for (const h of c.hooks?.preRemove ?? []) {
+            const r = await self.runSpec(w, c, h, log).catch((e: Error) => ({ code: 1, stdout: '', stderr: e.message }));
+            if (r.code !== 0) log(`preRemove hook failed (continuing): ${r.stderr.trim().split('\n').pop()}`);
+          }
+        },
+      },
+      {
+        id: 'stack',
+        label: '',
+        run: async (ctx, log) => self.downStack(await rec(ctx.key), log),
+      },
+      ...Object.keys(this.loaded?.config.repos ?? {}).map(
+        (name): StepDef<{ key: string }> => ({
+          id: `repo:${name}`,
+          label: '',
+          run: async (ctx, log) => {
+            const w = await rec(ctx.key);
+            const r = w.repos.find((x) => x.name === name);
+            if (!r) return;
+            const mainCwd = join(self.root, r.path);
+            const p = join(w.path, r.path);
+            if (!(await exists(join(p, '.git')))) {
+              await G.git(mainCwd, ['worktree', 'prune']);
+              log(`${p} is already gone`);
+              return;
+            }
+            const dirty = await G.changes(p);
+            if (dirty.length) throw new Error(`${name} has uncommitted changes: ${dirty.map((d) => d.file).slice(0, 8).join(', ')}`);
+            await self.removeWorktree(mainCwd, p, log, false);
+          },
+        }),
+      ),
+      {
+        id: 'root',
+        label: '',
+        run: async (ctx, log) => {
+          const w = await rec(ctx.key);
+          if (!(await exists(w.path))) {
+            await G.git(self.root, ['worktree', 'prune']);
+            log(`${w.path} is already gone`);
+            return;
+          }
+          const dirty = await G.changes(w.path, self.ownFiles(w));
+          if (dirty.length) throw new Error(`The root has uncommitted changes: ${dirty.map((d) => d.file).slice(0, 8).join(', ')}`);
+          await self.prepareRootRemoval(w, log);
+          await self.removeWorktree(self.root, w.path, log, true);
+          const parent = dirname(w.path);
+          if ((await readdir(parent).catch(() => ['x'])).length === 0) await rm(parent, { recursive: true, force: true });
+        },
+      },
+      {
+        id: 'ports',
+        label: '',
+        run: async (ctx) => {
+          await dropWorkspace(self.root, ctx.key);
+          await rm(paths.stack(self.stackName(ctx.key)), { recursive: true, force: true });
+        },
+      },
+    ];
+  }
+
+  // ---------- stack commands ----------
+
+  async start(key: string, opts: { cache?: boolean; force?: boolean } = {}, onLine?: (l: string) => void): Promise<string[]> {
+    let w = await this.record(key);
+    await this.assertTrusted(w);
+    if (opts.cache !== undefined && opts.cache !== w.cache)
+      w = await patchWorkspace(this.root, key, (x) => {
+        x.cache = opts.cache!;
+      });
+    const log = await makeLogger(this.config.name, key, 'start', onLine ? (e) => e.type === 'log' && onLine(e.line) : undefined);
+    busyOps.set(key, 'start');
+    try {
+      return await this.startStack(w, log, { force: opts.force });
+    } finally {
+      busyOps.delete(key);
+    }
+  }
+
+  async stop(key: string, onLine?: (l: string) => void): Promise<void> {
+    const w = await this.record(key);
+    const c = (await this.configOf(w)).config;
+    const ref = this.stackRef(w, c);
+    const r = await C.compose(ref, ['stop'], { onLine: onLine ? (l) => onLine(l) : undefined });
+    if (r.code !== 0) throw new Error(`docker compose stop failed: ${r.stderr.trim().split('\n').pop()}`);
+  }
+
+  async touch(key: string): Promise<void> {
+    await patchWorkspace(this.root, key, (w) => {
+      w.lastActivity = new Date().toISOString();
+    }).catch(() => {});
+  }
+
+  /** Runs a command spec: in a service with `docker compose exec`, or on the host in the repo's worktree. */
+  async runSpec(w: WorkspaceRecord, c: TreeyardConfig, s: RunSpec, log: Logger | ((l: string) => void), extraArgs: string[] = [], signal?: AbortSignal): Promise<RunResult> {
+    const env = { ...this.envFor(w, c), ...s.env };
+    const onLine = (l: string) => log(l);
+    if (s.service) {
+      if (!this.serviceActive(w, c, s.service)) return { code: 0, stdout: '', stderr: `skipped: ${s.service} doesn't run in Docker in this workspace` };
+      const ref = this.stackRef(w, c);
+      const envArgs = Object.entries(s.env ?? {}).flatMap(([k, v]) => ['-e', `${k}=${v}`]);
+      log(`$ docker compose exec ${s.service} ${quote([...s.run, ...extraArgs])}`);
+      return C.compose(ref, ['exec', '-T', ...envArgs, s.service, ...s.run, ...extraArgs], { onLine, signal });
+    }
+    const repo = s.repo ? w.repos.find((r) => r.name === s.repo) : null;
+    if (s.repo && !repo) return { code: 0, stdout: '', stderr: `skipped: ${s.repo} isn't in this workspace` };
+    const cwd = repo ? join(w.path, repo.path) : w.path;
+    log(`$ ${quote([...s.run, ...extraArgs])}${repo ? `  (in ${repo.name})` : ''}`);
+    return run([...s.run, ...extraArgs], { cwd, env, onLine, signal });
+  }
+
+  /** Whether a compose service runs in this workspace's stack (app services by repo, optional ones by choice, infrastructure when any app runs). */
+  serviceActive(w: WorkspaceRecord, c: TreeyardConfig, service: string): boolean {
+    const sv = this.servicesFor(c, w.repos.map((r) => r.name), w.runtimes, w.optional);
+    if (sv.compose.includes(service)) return true;
+    const sc = c.compose?.services?.[service];
+    if (!sc || sc.optional) return false;
+    const isApp = Object.values(c.repos ?? {}).some((r) => r.services?.includes(service));
+    return !isApp && sv.compose.length + sv.host.length > 0;
+  }
+
+  async runSpecOk(w: WorkspaceRecord, c: TreeyardConfig, s: RunSpec, log: Logger | ((l: string) => void)): Promise<void> {
+    const r = await this.runSpec(w, c, s, log);
+    if (r.code === 0 && r.stderr.startsWith('skipped:')) log(r.stderr);
+    if (r.code !== 0) throw new Error(`${quote(s.run)} exited with ${r.code}: ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' ')}`);
+  }
+
+  async test(key: string, pattern: string, onLine: (l: string) => void, signal?: AbortSignal): Promise<{ ok: boolean; code: number; summary: string }> {
+    const w = await this.record(key);
+    await this.assertTrusted(w);
+    const c = (await this.configOf(w)).config;
+    if (!c.test) throw new Error('No test command in treeyard.config.ts (set `test: { run: [...] }`)');
+    if (c.test.service && !this.serviceActive(w, c, c.test.service)) throw new Error(`Tests run in ${c.test.service}, which isn't part of ${key}; add its repo with ty add-repo`);
+    busyOps.set(key, 'test');
+    try {
+      const r = await this.runSpec(w, c, c.test, onLine, pattern ? [pattern] : [], signal);
+      const cancelled = signal?.aborted ?? false;
+      const summary = cancelled ? 'cancelled' : summarizeTests(r.stdout + '\n' + r.stderr, r.code === 0);
+      if (!cancelled)
+        await patchWorkspace(this.root, key, (x) => {
+          x.lastTest = { pattern, ok: r.code === 0, summary, at: new Date().toISOString() };
+          x.lastActivity = new Date().toISOString();
+        });
+      return { ok: r.code === 0 && !cancelled, code: r.code, summary };
+    } finally {
+      busyOps.delete(key);
+    }
+  }
+
+  async check(key: string, onLine: (l: string) => void, signal?: AbortSignal): Promise<{ ok: boolean; results: Array<{ repo: string; name: string; ok: boolean; ms: number }> }> {
+    const w = await this.record(key);
+    await this.assertTrusted(w);
+    const c = (await this.configOf(w)).config;
+    const results: Array<{ repo: string; name: string; ok: boolean; ms: number }> = [];
+    busyOps.set(key, 'check');
+    try {
+      if (c.compose) {
+        const t0 = Date.now();
+        try {
+          const log = Object.assign((l: string) => onLine(`  ${l}`), { file: '' }) as Logger;
+          await this.checkStack(w, c, log);
+          results.push({ repo: ROOT, name: 'compose config check', ok: true, ms: Date.now() - t0 });
+          onLine(`root · compose config check  ✓`);
+        } catch (e) {
+          results.push({ repo: ROOT, name: 'compose config check', ok: false, ms: Date.now() - t0 });
+          onLine(`root · compose config check  ✕ ${(e as Error).message}`);
+        }
+      }
+      const groups: Array<[string, Record<string, RunSpec>]> = [[ROOT, c.checks ?? {}], ...w.repos.map((r): [string, Record<string, RunSpec>] => [r.name, Object.fromEntries(Object.entries(c.repos?.[r.name]?.checks ?? {}).map(([k, v]) => [k, { repo: r.name, ...v }]))])];
+      for (const [repo, checks] of groups) {
+        for (const [name, spec] of Object.entries(checks)) {
+          if (signal?.aborted) break;
+          const t0 = Date.now();
+          const r = await this.runSpec(w, c, spec, (l) => onLine(`  ${l}`), [], signal);
+          const ok = r.code === 0;
+          results.push({ repo, name, ok, ms: Date.now() - t0 });
+          onLine(`${repo} · ${name}  ${ok ? '✓' : '✕'}  ${Math.round((Date.now() - t0) / 1000)} s`);
+        }
+      }
+      await this.touch(key);
+      return { ok: results.every((r) => r.ok) && !signal?.aborted, results };
+    } finally {
+      busyOps.delete(key);
+    }
+  }
+
+  async seed(key: string, onLine: (l: string) => void): Promise<void> {
+    const w = await this.record(key);
+    await this.assertTrusted(w);
+    const c = (await this.configOf(w)).config;
+    if (!c.seed?.length) throw new Error('No seed commands in treeyard.config.ts');
+    busyOps.set(key, 'seed');
+    try {
+      for (const s of c.seed) await this.runSpecOk(w, c, s, onLine);
+    } finally {
+      busyOps.delete(key);
+    }
+  }
+
+  async logs(key: string, service: string | undefined, opts: { follow?: boolean; tail?: number }, onLine: (l: string) => void, signal?: AbortSignal): Promise<number> {
+    const w = await this.record(key);
+    const c = (await this.configOf(w)).config;
+    const args = ['logs', '--no-color', '--timestamps', '--tail', String(opts.tail ?? 200)];
+    if (opts.follow) args.push('--follow');
+    if (service) args.push(service);
+    const r = await C.compose(this.stackRef(w, c), args, { onLine, signal });
+    return r.code;
+  }
+
+  async setRuntime(key: string, service: string, runtime: Runtime): Promise<WorkspaceRecord> {
+    const w = await this.record(key);
+    const c = (await this.configOf(w)).config;
+    const s = c.compose?.services?.[service];
+    if (!s) throw new Error(`Unknown service "${service}"`);
+    if (runtime === 'host' && !s.host) throw new Error(`${service} has no host command in treeyard.config.ts, so it can only run in Docker`);
+    return patchWorkspace(this.root, key, (x) => {
+      if (s.optional) {
+        x.optional = x.optional.filter((o) => o !== service);
+        if (runtime !== 'off') x.optional.push(service);
+      }
+      if (runtime === 'docker') delete x.runtimes[service];
+      else x.runtimes[service] = runtime;
+    });
+  }
+
+  async fetch(key: string): Promise<Array<{ repo: string; behind: number; base: string }>> {
+    const w = await this.record(key);
+    const out: Array<{ repo: string; behind: number; base: string }> = [];
+    for (const r of [w.root, ...w.repos]) {
+      const main = r.name === ROOT ? this.root : join(this.root, r.path);
+      await G.fetch(main);
+      const p = r.name === ROOT ? w.path : join(w.path, r.path);
+      const base = await G.resolveBase(main, r.base).catch(() => r.base);
+      const ab = await G.aheadBehind(p, base);
+      out.push({ repo: r.name, behind: ab?.behind ?? 0, base });
+    }
+    return out;
+  }
+
+  // ---------- status ----------
+
+  async mergedState(w: WorkspaceRecord): Promise<boolean> {
+    const branches = [w.root, ...w.repos].filter((r) => r.branch && !r.detached);
+    if (!branches.length) return false;
+    for (const r of branches) {
+      const main = r.name === ROOT ? this.root : join(this.root, r.path);
+      if (!(await G.mergedOrGone(main, r.branch!, r.base, r.startCommit))) return false;
+    }
+    return true;
+  }
+
+  async status(key: string, opts: { git?: boolean } = { git: true }): Promise<WorkspaceStatus> {
+    const w = await this.record(key);
+    return this.statusOf(w, opts, await this.stackStates());
+  }
+
+  async list(opts: { git?: boolean } = {}): Promise<WorkspaceStatus[]> {
+    const states = await this.stackStates();
+    const recs = await this.records();
+    return Promise.all(recs.map((w) => this.statusOf(w, opts, states)));
+  }
+
+  /** Compose state of every Treeyard stack, from one docker call. */
+  async stackStates(): Promise<Map<string, C.OwnedContainer[]>> {
+    const m = new Map<string, C.OwnedContainer[]>();
+    for (const c of await C.ownedContainers()) {
+      const a = m.get(c.composeProject) ?? [];
+      a.push(c);
+      m.set(c.composeProject, a);
+    }
+    return m;
+  }
+
+  async statusOf(w: WorkspaceRecord, opts: { git?: boolean }, states: Map<string, C.OwnedContainer[]>): Promise<WorkspaceStatus> {
+    const c = (this.loaded && (await this.configOf(w).catch(() => this.loaded)))?.config ?? this.loaded?.config;
+    const name = c ? C.stackName(c.name, w.key) : '';
+    const containers = states.get(name) ?? [];
+    const sv = c ? this.servicesFor(c, w.repos.map((r) => r.name), w.runtimes, w.optional) : { compose: [], host: [] };
+    const hasStack = sv.compose.length + sv.host.length > 0;
+    const j = await readJournal(c?.name ?? this.name, w.key);
+    let state: WorkspaceState = !hasStack ? 'none' : containers.some((x) => x.state === 'running') ? 'running' : 'stopped';
+    if (busyOps.has(w.key) || (j && journalAlive(j) && j.pid !== process.pid && j.steps.some((s) => s.status === 'running'))) state = 'busy';
+    if (w.status === 'creating' || w.status === 'failed' || w.status === 'removing') {
+      if (!(j && journalAlive(j) && j.steps.some((s) => s.status === 'running')) && !busyOps.has(w.key)) state = w.status === 'creating' ? 'failed' : w.status;
+      else state = 'busy';
+    }
+    const repoStatus = async (r: RepoRecord): Promise<RepoStatus> => {
+      const p = r.name === ROOT ? w.path : join(w.path, r.path);
+      const out: RepoStatus = { ...r, changes: [], unpushed: 0 };
+      if (!opts.git || !(await exists(p))) return out;
+      const main = r.name === ROOT ? this.root : join(this.root, r.path);
+      out.baseRef = await G.resolveBase(main, r.base).catch(() => undefined);
+      if (out.baseRef) Object.assign(out, await G.aheadBehind(p, out.baseRef));
+      out.changes = await G.changes(p, r.name === ROOT ? this.ownFiles(w) : []).catch(() => []);
+      out.unpushed = r.detached ? 0 : await G.unpushed(p).catch(() => 0);
+      if (r.branch) out.merged = await G.mergedOrGone(main, r.branch, r.base, r.startCommit).catch(() => null);
+      return out;
+    };
+    const services: ServiceStatus[] = [];
+    if (c) {
+      const ports = w.slot ? assignPorts(w.slot, portOffsets(c), w.portOverrides) : {};
+      const appOf = new Map<string, string>();
+      for (const [rn, rc] of Object.entries(c.repos ?? {})) for (const s of rc.services ?? []) appOf.set(s, rn);
+      const inWs = new Set(w.repos.map((r) => r.name));
+      const env = this.envFor(w, c);
+      for (const [sn, sc] of Object.entries(c.compose?.services ?? {})) {
+        const repo = appOf.get(sn);
+        if (repo && !inWs.has(repo)) continue;
+        if (!hasStack) continue;
+        const role = sc.optional ? 'optional' : repo ? 'app' : 'infra';
+        const runtime: Runtime = sc.optional && !w.optional.includes(sn) ? 'off' : (w.runtimes[sn] ?? 'docker');
+        const ct = containers.find((x) => x.service === sn);
+        services.push({
+          name: sn,
+          runtime,
+          optional: sc.optional,
+          repo,
+          role,
+          state: ct?.state,
+          ports: Object.keys(sc.ports ?? {}).map((e) => ({ env: e, port: ports[e] ?? 0, http: sc.http === e })),
+          hostCommand: runtime === 'host' && sc.host ? `cd ${join(w.path, sc.host.repo ? (w.repos.find((r) => r.name === sc.host!.repo)?.path ?? '') : '')} && ${Object.entries(env).filter(([k]) => /^[A-Z_]+_PORT$|^TY_KEY$/.test(k)).map(([k, v]) => `${k}=${v}`).join(' ')} ${quote(sc.host.run)}` : undefined,
+        });
+      }
+    }
+    const lim = c ? limits(c) : { idleStopMinutes: 0 };
+    return {
+      key: w.key,
+      title: w.title,
+      path: w.path,
+      state,
+      stack: hasStack ? name : null,
+      slot: w.slot,
+      block: w.slot ? block(w.slot) : null,
+      createdAt: w.createdAt,
+      lastActivity: w.lastActivity,
+      lastTest: w.lastTest,
+      root: await repoStatus(w.root),
+      repos: await Promise.all(w.repos.map(repoStatus)),
+      services,
+      cache: w.cache,
+      images: w.images,
+      idleStopAt: state === 'running' && lim.idleStopMinutes ? new Date(Date.parse(w.lastActivity) + lim.idleStopMinutes * 60_000).toISOString() : undefined,
+      journal: j ? { op: j.op, failedStep: j.steps.find((s) => s.status === 'failed')?.label, error: j.steps.find((s) => s.status === 'failed')?.error, alive: journalAlive(j) && j.pid !== process.pid } : undefined,
+    };
+  }
+
+  async env(key: string) {
+    const w = await this.record(key);
+    const c = (await this.configOf(w)).config;
+    const st = await this.status(key, { git: false });
+    const ty = await this.ty();
+    const ports = w.slot ? assignPorts(w.slot, portOffsets(c), w.portOverrides) : {};
+    const urls: Record<string, string> = {};
+    for (const s of st.services) for (const p of s.ports) if (p.http && s.runtime !== 'off' && p.port) urls[s.name] = `http://127.0.0.1:${p.port}`;
+    await this.touch(key);
+    return {
+      key: w.key,
+      title: w.title,
+      root: w.path,
+      repos: Object.fromEntries(w.repos.map((r) => [r.name, join(w.path, r.path)])),
+      branches: Object.fromEntries([w.root, ...w.repos].map((r) => [r.name, r.branch ?? `(detached)`])),
+      stack: st.stack,
+      state: st.state,
+      ports,
+      urls,
+      env: Object.fromEntries(Object.entries(this.envFor(w, c)).filter(([k]) => !k.startsWith('COMPOSE_FILE'))),
+      commands: {
+        test: `${ty} test ${w.key} <pattern>`,
+        check: `${ty} check ${w.key}`,
+        logs: `${ty} logs ${w.key} <service> -f`,
+        start: `${ty} start ${w.key}`,
+        stop: `${ty} stop ${w.key}`,
+      },
+    };
+  }
+
+  // ---------- editor and agent ----------
+
+  async codeWorkspaceFile(key: string): Promise<string> {
+    const w = await this.record(key);
+    const file = join(w.path, `${w.key}.code-workspace`);
+    const folders = [{ name: `${w.key} (root)`, path: '.' }, ...w.repos.map((r) => ({ name: `${w.key}/${r.name}`, path: r.path }))];
+    await writeFile(file, JSON.stringify({ folders, settings: { 'git.detectSubmodules': false } }, null, 2) + '\n');
+    return file;
+  }
+
+  async codeCommand(key: string, mode: 'workspace' | 'folder', reuse: boolean, repo?: string): Promise<string[]> {
+    const w = await this.record(key);
+    const target = mode === 'folder' ? join(w.path, (w.repos.find((r) => r.name === repo) ?? w.repos[0])?.path ?? '') : join(w.path, `${w.key}.code-workspace`);
+    return ['code', ...(reuse ? ['-r'] : []), target];
+  }
+
+  async agentCommand(key: string): Promise<{ argv: string[]; cwd: string }> {
+    const w = await this.record(key);
+    return { argv: this.loaded?.config.agent?.run ?? ['claude'], cwd: w.path };
+  }
+}
+
+export class TrustError extends Error {}
+
+export function summarizeTests(out: string, ok: boolean): string {
+  const jest = /Tests:\s+(?:(\d+) failed, )?(?:(\d+) skipped, )?(?:(\d+) passed, )?(\d+) total/.exec(out);
+  if (jest) {
+    const [, f, , p, t] = jest;
+    return f ? `${f} failed · ${p ?? 0} passed` : `${p ?? t} / ${t} passed`;
+  }
+  const node = /# pass (\d+)[\s\S]*?# fail (\d+)/.exec(out);
+  if (node) {
+    const p = Number(node[1]);
+    const f = Number(node[2]);
+    return f ? `${f} failed · ${p} passed` : `${p} / ${p} passed`;
+  }
+  const vitest = /Tests\s+(?:(\d+) failed \| )?(\d+) passed \((\d+)\)/.exec(out);
+  if (vitest) return vitest[1] ? `${vitest[1]} failed · ${vitest[2]} passed` : `${vitest[2]} / ${vitest[3]} passed`;
+  return ok ? 'passed' : 'failed';
+}
+
+/** The main checkout of the repo holding `cwd`, so commands work from inside a workspace too. */
+export async function mainRoot(cwd: string): Promise<string> {
+  const r = await G.git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel']);
+  if (r.code !== 0) throw new Error(`${cwd} is not inside a git repository`);
+  const [common, top] = r.stdout.trim().split('\n');
+  let root = common.endsWith('/.git') ? dirname(common) : top;
+  if (/\/\.git\/modules\//.test(common)) root = top;
+  // From inside a repo worktree of a workspace, climb to the project that has the config.
+  const { findProjectRoot } = await import('./config.js');
+  const found = await findProjectRoot(root);
+  if (found && found !== root) return mainRoot(found);
+  return realpathSync(found ?? root);
+}

@@ -1,0 +1,324 @@
+import { readFile } from 'node:fs/promises';
+import { basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as C from './compose.js';
+import { limits, portOffsets } from './config.js';
+import { run, which } from './exec.js';
+import { exists, readJson, writeJsonAtomic } from './fsutil.js';
+import { gitVersion, versionAtLeast } from './git.js';
+import { ownedImages } from './images.js';
+import { readRegistry } from './registry.js';
+import { assignPorts, block, canBind, EPHEMERAL_START, MAX_SLOT, PORT_BASE, portHolder } from './ports.js';
+import { paths } from './paths.js';
+import type { Project } from './project.js';
+
+export const MIN_GIT = '2.38.0';
+
+export async function treeyardVersion(): Promise<string> {
+  const pkg = JSON.parse(await readFile(fileURLToPath(new URL('../../package.json', import.meta.url)), 'utf8'));
+  return pkg.version;
+}
+
+// ---------- settings ----------
+
+export interface Settings {
+  updateCheck: boolean;
+  channel: 'stable' | 'beta';
+}
+
+export async function readSettings(): Promise<Settings> {
+  return { updateCheck: true, channel: 'stable', ...(await readJson<Partial<Settings>>(paths.settings(), {})) };
+}
+
+export async function writeSettings(patch: Partial<Settings>): Promise<Settings> {
+  const s = { ...(await readSettings()), ...patch };
+  await writeJsonAtomic(paths.settings(), s);
+  return s;
+}
+
+// ---------- main stack ----------
+
+export async function mainStackName(p: Project): Promise<string> {
+  return p.loaded?.config.compose?.mainProject ?? basename(p.root).toLowerCase().replace(/[^a-z0-9_-]/g, '');
+}
+
+export async function mainStack(p: Project): Promise<{ project: string; services: Array<{ service: string; state: string; ports: number[] }> }> {
+  const project = await mainStackName(p);
+  const r = await run(['docker', 'compose', '-p', project, 'ps', '--all', '--format', 'json'], { timeoutMs: 15_000 }).catch(() => null);
+  const rows = r && r.code === 0 ? C.parseJsonLines(r.stdout) : [];
+  return {
+    project,
+    services: rows.map((c) => ({
+      service: String(c.Service),
+      state: String(c.State),
+      ports: [...new Set(((c.Publishers as Array<{ PublishedPort: number }>) ?? []).map((x) => x.PublishedPort).filter(Boolean))],
+    })),
+  };
+}
+
+// ---------- ports ----------
+
+export interface PortRow {
+  port: number;
+  service: string;
+  owner: string;
+  project?: string;
+  state: 'listening' | 'reserved' | 'conflict' | 'orphan';
+  http: boolean;
+  holder?: { pid?: number; process?: string };
+}
+
+export async function portsOverview(p: Project): Promise<{ rows: PortRow[]; blocks: Array<{ lo: number; hi: number; owner: string; project: string }>; main: Awaited<ReturnType<typeof mainStack>> }> {
+  const reg = await readRegistry();
+  const states = await p.stackStates();
+  const rows: PortRow[] = [];
+  const main = await mainStack(p);
+  for (const s of main.services) for (const port of s.ports) rows.push({ port, service: s.service, owner: 'Main stack', state: s.state === 'running' ? 'listening' : 'reserved', http: false });
+  const blocks = reg.workspaces.filter((w) => w.slot).map((w) => ({ ...block(w.slot!), owner: w.key, project: w.project }));
+  for (const w of reg.workspaces) {
+    if (w.projectRoot !== p.root || !w.slot || !p.loaded) continue;
+    const st = await p.statusOf(w, { git: false }, states);
+    for (const s of st.services) {
+      if (s.runtime === 'off') continue;
+      for (const pt of s.ports) {
+        let state: PortRow['state'] = st.state === 'running' && s.state === 'running' ? 'listening' : 'reserved';
+        let holder: PortRow['holder'];
+        if (state === 'reserved' && !(await canBind(pt.port))) {
+          state = 'conflict';
+          const h = await portHolder(pt.port);
+          holder = h ? { pid: h.pid, process: h.process } : undefined;
+        }
+        rows.push({ port: pt.port, service: s.name, owner: w.key, project: w.project, state, http: pt.http, holder });
+      }
+    }
+  }
+  for (const o of await orphans(p)) for (const port of o.ports) rows.push({ port, service: o.services.join(', '), owner: o.composeProject, state: 'orphan', http: false });
+  rows.sort((a, b) => a.port - b.port);
+  return { rows, blocks, main };
+}
+
+// ---------- orphans ----------
+
+export interface Orphan {
+  composeProject: string;
+  project: string;
+  key: string;
+  root: string;
+  services: string[];
+  ports: number[];
+  running: boolean;
+  reason: string;
+}
+
+/** Treeyard-labelled stacks whose workspace is gone from the registry or the disk. */
+export async function orphans(_p?: Project): Promise<Orphan[]> {
+  const reg = await readRegistry();
+  const known = new Map(reg.workspaces.map((w) => [C.stackName(w.project, w.key), w]));
+  const byProject = new Map<string, C.OwnedContainer[]>();
+  for (const c of await C.ownedContainers()) byProject.set(c.composeProject, [...(byProject.get(c.composeProject) ?? []), c]);
+  const out: Orphan[] = [];
+  for (const [cp, list] of byProject) {
+    const w = known.get(cp);
+    const first = list[0];
+    let reason = '';
+    if (!w) reason = 'its workspace is not in the registry';
+    else if (!(await exists(w.path))) reason = `its worktree folder ${w.path} was deleted`;
+    if (!reason) continue;
+    out.push({
+      composeProject: cp,
+      project: first.project,
+      key: first.key,
+      root: first.root,
+      services: list.map((c) => c.service),
+      ports: [...new Set(list.flatMap((c) => c.ports))],
+      running: list.some((c) => c.state === 'running'),
+      reason,
+    });
+  }
+  return out;
+}
+
+/** Removes only resources labelled as owned by Treeyard, for one orphaned compose project. */
+export async function pruneOrphan(composeProject: string): Promise<void> {
+  const known = await orphans();
+  if (!known.some((o) => o.composeProject === composeProject)) throw new Error(`${composeProject} is not an orphaned Treeyard stack`);
+  const ids = (await run(['docker', 'ps', '-aq', '--filter', `label=${C.LABEL.owned}=true`, '--filter', `label=com.docker.compose.project=${composeProject}`])).stdout.split('\n').filter(Boolean);
+  if (ids.length) await run(['docker', 'rm', '--force', '--volumes', ...ids]);
+  const vols = (await run(['docker', 'volume', 'ls', '-q', '--filter', `label=${C.LABEL.owned}=true`, '--filter', `label=com.docker.compose.project=${composeProject}`])).stdout.split('\n').filter(Boolean);
+  if (vols.length) await run(['docker', 'volume', 'rm', ...vols]);
+  const nets = (await run(['docker', 'network', 'ls', '-q', '--filter', `label=com.docker.compose.project=${composeProject}`])).stdout.split('\n').filter(Boolean);
+  if (nets.length) await run(['docker', 'network', 'rm', ...nets]);
+}
+
+// ---------- caches ----------
+
+export interface CacheRow {
+  kind: 'image';
+  name: string;
+  key: string;
+  size: number;
+  created: string;
+  usedBy: string[];
+  private: boolean;
+  id: string;
+}
+
+export async function caches(p: Project): Promise<CacheRow[]> {
+  const reg = await readRegistry();
+  const imgs = await ownedImages();
+  return imgs
+    .filter((i) => !p.loaded || i.project === p.loaded.config.name)
+    .map((i) => ({
+      kind: 'image' as const,
+      name: i.tag.split(':')[0].replace(/^treeyard\//, ''),
+      key: i.tag.split(':')[1],
+      size: i.size,
+      created: i.created,
+      usedBy: reg.workspaces.filter((w) => Object.values(w.images).includes(i.tag)).map((w) => w.key),
+      private: !!i.key,
+      id: i.tag,
+    }));
+}
+
+export async function removeCache(p: Project, tag: string): Promise<void> {
+  const row = (await caches(p)).find((c) => c.id === tag);
+  if (!row) throw new Error(`${tag} is not a Treeyard cache of this project`);
+  if (row.usedBy.length) throw new Error(`${tag} is used by ${row.usedBy.join(', ')}`);
+  const r = await run(['docker', 'image', 'rm', tag]);
+  if (r.code !== 0) throw new Error(r.stderr.trim());
+}
+
+// ---------- doctor ----------
+
+export interface DoctorCheck {
+  name: string;
+  ok: boolean;
+  warn?: boolean;
+  detail: string;
+  fix?: string;
+}
+
+export async function doctor(p: Project | null): Promise<DoctorCheck[]> {
+  const out: DoctorCheck[] = [];
+  const info = await C.dockerInfo();
+  out.push(info.ok ? { name: 'Docker', ok: true, detail: `running, ${info.version} · ${info.os}` } : { name: 'Docker', ok: false, detail: info.error, fix: 'Start Docker Desktop, OrbStack or Colima' });
+  const cv = await C.composeVersion();
+  out.push(cv && versionAtLeast(cv.replace(/^v/, ''), '2.24.0') ? { name: 'Compose', ok: true, detail: `v${cv.replace(/^v/, '')}` } : { name: 'Compose', ok: false, detail: cv ? `v${cv} is older than 2.24` : 'docker compose not found', fix: 'Install Docker Compose v2.24 or newer' });
+  const gv = await gitVersion().catch(() => null);
+  out.push(gv && versionAtLeast(gv, MIN_GIT) ? { name: 'Git', ok: true, detail: `${gv}, supports nested worktrees` } : { name: 'Git', ok: false, detail: gv ? `${gv} is older than ${MIN_GIT}` : 'git not found', fix: `Install Git ${MIN_GIT} or newer` });
+  if (info.ok) {
+    const gb = info.memTotal / 1024 ** 3;
+    const need = p?.loaded ? limits(p.loaded.config).memoryPerStack : 2;
+    out.push({ name: 'Docker memory', ok: gb >= need * 2, warn: gb < need * 2, detail: `${gb.toFixed(1)} GB limit, room for about ${Math.max(0, Math.floor(gb / need) - 1)} stacks besides the main stack` });
+  }
+  out.push({ name: 'Port range', ok: true, detail: `${PORT_BASE + 100}–${PORT_BASE + (MAX_SLOT + 1) * 100 - 1}, below the ephemeral range (${EPHEMERAL_START}+)` });
+  const code = await which('code');
+  out.push(code ? { name: 'VS Code', ok: true, detail: `code found at ${code}` } : { name: 'VS Code', ok: true, warn: true, detail: 'code isn’t on your PATH; Treeyard shows the command to copy', fix: 'macOS: in VS Code run “Shell Command: Install ‘code’ command in PATH”. Linux: the .deb, .rpm and snap packages add it.' });
+  const reg = await readRegistry().then(
+    (r) => ({ ok: true, detail: `${r.workspaces.length} workspaces in ${paths.registry()}` }),
+    (e: Error) => ({ ok: false, detail: e.message }),
+  );
+  out.push({ name: 'Registry', ...reg });
+  if (p) {
+    if (!p.loaded) out.push({ name: 'Config', ok: false, detail: p.configError ?? 'does not load', fix: 'Fix treeyard.config.ts; existing stacks keep running' });
+    else {
+      out.push({ name: 'Config', ok: true, detail: `${p.loaded.file.split('/').pop()} loads: ${Object.keys(p.loaded.config.repos ?? {}).length} repos, ${Object.keys(p.loaded.config.compose?.services ?? {}).length} services` });
+      const t = await p.trustReview();
+      out.push(t.trusted ? { name: 'Trust', ok: true, detail: 'hooks, compose files and templates are trusted' } : { name: 'Trust', ok: false, detail: t.firstTime ? 'not reviewed yet' : `changed: ${t.changes.map((c) => c.file).join(', ')}`, fix: `${await p.ty()} trust` });
+      const reach = await run(['npm', 'ping'], { cwd: p.root, timeoutMs: 8000 }).catch(() => null);
+      out.push(reach && reach.code === 0 ? { name: 'npm registry', ok: true, detail: 'reachable; update checks work' } : { name: 'npm registry', ok: true, warn: true, detail: 'not reachable; update checks are skipped' });
+    }
+  }
+  return out;
+}
+
+// ---------- updates ----------
+
+export interface UpdateInfo {
+  current: string;
+  latest: string | null;
+  newer: boolean;
+  channel: string;
+  checked: boolean;
+  error?: string;
+  command?: string;
+}
+
+function semverGt(a: string, b: string): boolean {
+  const pa = a.split(/[.-]/);
+  const pb = b.split(/[.-]/);
+  for (let i = 0; i < 3; i++) if (Number(pa[i]) !== Number(pb[i])) return Number(pa[i]) > Number(pb[i]);
+  return pa.length < pb.length ? false : pa.length > pb.length ? false : a > b;
+}
+
+/** Asks the project's npm registry (private registries honoured) for the newest version; sends nothing about the project. */
+export async function checkUpdate(p: Project | null, force = false): Promise<UpdateInfo> {
+  const current = await treeyardVersion();
+  const s = await readSettings();
+  if (!s.updateCheck && !force) return { current, latest: null, newer: false, channel: s.channel, checked: false };
+  const cache = await readJson<{ at: number; latest: string; channel: string } | null>(paths.updateCache(), null);
+  let latest: string | null = null;
+  let error: string | undefined;
+  if (!force && cache && cache.channel === s.channel && Date.now() - cache.at < 12 * 3600_000) latest = cache.latest;
+  else {
+    const tag = s.channel === 'beta' ? 'beta' : 'latest';
+    const r = await run(['npm', 'view', `treeyard@${tag}`, 'version', '--json'], { cwd: p?.root, timeoutMs: 10_000 }).catch((e: Error) => ({ code: 1, stdout: '', stderr: e.message }));
+    if (r.code === 0 && r.stdout.trim()) {
+      latest = JSON.parse(r.stdout.trim());
+      if (Array.isArray(latest)) latest = latest[latest.length - 1] ?? null;
+      await writeJsonAtomic(paths.updateCache(), { at: Date.now(), latest, channel: s.channel });
+    } else error = 'Can’t reach the npm registry, so Treeyard can’t check for updates';
+  }
+  const newer = !!latest && semverGt(latest, current);
+  let command: string | undefined;
+  if (newer && p) {
+    const ty = await p.ty();
+    command = ty.startsWith('pnpm') ? `pnpm add -D treeyard@${latest}` : ty.startsWith('yarn') ? `yarn add -D treeyard@${latest}` : ty.startsWith('bun') ? `bun add -d treeyard@${latest}` : `npm install -D treeyard@${latest}`;
+  }
+  return { current, latest, newer, channel: s.channel, checked: true, error, command };
+}
+
+// ---------- housekeeping ----------
+
+export interface Housekeeping {
+  stopped: string[];
+  merged: string[];
+}
+
+/** Stops stacks idle longer than the limit and lists workspaces whose branches were merged or deleted on the remote. */
+export async function housekeep(p: Project, opts: { stopIdle?: boolean } = { stopIdle: true }): Promise<Housekeeping> {
+  const out: Housekeeping = { stopped: [], merged: [] };
+  if (!p.loaded) return out;
+  const idle = limits(p.loaded.config).idleStopMinutes;
+  for (const w of await p.list({ git: false })) {
+    if (opts.stopIdle && idle > 0 && w.state === 'running' && Date.now() - Date.parse(w.lastActivity) > idle * 60_000) {
+      await p.stop(w.key);
+      out.stopped.push(w.key);
+    }
+  }
+  for (const w of await p.records()) if (await p.mergedState(w)) out.merged.push(w.key);
+  return out;
+}
+
+// ---------- memory ----------
+
+export async function memory(): Promise<{ limit: number; used: number; perStack: Record<string, number> }> {
+  const info = await C.dockerInfo();
+  if (!info.ok) return { limit: 0, used: 0, perStack: {} };
+  const r = await run(['docker', 'stats', '--no-stream', '--format', '{{json .}}'], { timeoutMs: 20_000 });
+  let used = 0;
+  const perStack: Record<string, number> = {};
+  const owned = new Map((await C.ownedContainers()).map((c) => [c.id.slice(0, 12), c.composeProject]));
+  for (const c of r.code === 0 ? C.parseJsonLines(r.stdout) : []) {
+    const b = C.parseSize(String(c.MemUsage ?? '').split('/')[0] ?? '');
+    used += b;
+    const cp = owned.get(String(c.ID).slice(0, 12));
+    if (cp) perStack[cp] = (perStack[cp] ?? 0) + b;
+  }
+  return { limit: info.memTotal, used, perStack };
+}
+
+export function portsForSlot(p: Project, slot: number): Record<string, number> {
+  return assignPorts(slot, portOffsets(p.config));
+}
+
