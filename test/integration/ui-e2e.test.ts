@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { chromium, type Browser } from 'playwright-core';
 import { Project } from '../../src/core/project.js';
@@ -26,6 +27,8 @@ describe.skipIf(!hasDocker() || !browserPath)('web UI end to end', () => {
     await browser?.close();
     await p?.remove('WEB-1').catch(() => {});
     await ui?.close();
+    const imgs = execFileSync('docker', ['images', '--filter', `label=dev.treeyard.project=${name}`, '--format', '{{.Repository}}:{{.Tag}}']).toString().split('\n').filter(Boolean);
+    if (imgs.length) execFileSync('docker', ['image', 'rm', ...imgs]);
   });
 
   it('creates a workspace, runs its tests and removes it, like the prototype', async () => {
