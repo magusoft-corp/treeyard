@@ -212,8 +212,13 @@ Rust is possible and still installs from npm: the npm package carries prebuilt b
 ## Open questions
 
 - [ ] After phase 1 measurements: stay in TypeScript, or move the core to a Rust binary for speed?
-- [ ] Does the nested root-plus-submodule worktree layout hold up on current Git versions (phase 1 spike)?
+- [x] Does the nested root-plus-submodule worktree layout hold up on current Git versions (phase 1 spike)?
+  Yes; see [spike-nested-worktrees.md](spike-nested-worktrees.md).
 - [ ] Where do workspaces live by default: a sibling folder such as `../treeyard/`, or under the home directory?
+  Phase 1 default: the sibling folder `../treeyard/<project>/`, configurable with `workspaces.dir`.
 - [ ] Is a Docker runtime for the web app needed in phase 1, or is the host command enough?
+  Phase 1 default: both; every service runs in Docker unless the config gives it a host command and the workspace picks "host".
 - [ ] Should AI agents get a workspace by default when a developer starts a task with them?
+  Phase 1 default: no; `ty env --json` and "Open agent here" hand a workspace to an agent.
 - [ ] Are 2 hours idle and 3 running stacks the right defaults for a 16 GB machine?
+  Phase 1 default: yes, configurable in `limits`.
