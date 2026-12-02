@@ -287,7 +287,7 @@ describe('workspaces on git (no Docker needed)', () => {
       }),
     );
     return Promise.all(procs).then((slots) => {
-      expect(new Set(slots).size).toBe(8);
+      expect(new Set(slots).size, slots.join(' | ')).toBe(8);
       expect(slots.every((x) => Number(x) >= 1)).toBe(true);
     });
   });

@@ -46,7 +46,7 @@ describe('machine service', () => {
     const r = await installService({ source: REPO }, log);
     expect(r.version).toBe(version);
     expect(await currentMachineVersion()).toBe(version);
-    expect(readFileSync(unitFile(), 'utf8')).toMatch(/ui --machine --no-open/);
+    expect(readFileSync(unitFile(), 'utf8')).toMatch(process.platform === 'darwin' ? /<string>ui<\/string><string>--machine<\/string><string>--no-open<\/string>/ : /ui --machine --no-open/);
     expect(logs.join('\n')).toMatch(/health check passed/);
 
     const p = await Project.open(main);

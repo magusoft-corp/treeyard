@@ -941,6 +941,10 @@ export class Project {
     await this.stopHosts(w, log);
     const c = (await this.configOf(w).catch(() => null))?.config ?? this.loaded?.config;
     if (!c?.compose) return;
+    if (!(await which('docker'))) {
+      log('docker isn’t installed, so this workspace has no containers or volumes to remove');
+      return;
+    }
     const ref = this.stackRef(w, c);
     const ov = C.overridePath(ref.name);
     if (!(await exists(ov))) await mkdir(dirname(ov), { recursive: true }).then(() => writeFile(ov, 'services: {}\n'));

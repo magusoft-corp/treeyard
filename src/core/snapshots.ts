@@ -33,7 +33,14 @@ async function hashPath(h: ReturnType<typeof createHash>, root: string, rel: str
 /** Key of a seeded snapshot: the service image, the input files and folders, the command that seeds, and the platform. */
 export async function snapshotKey(root: string, parts: { image: string; inputs: string[]; seed: unknown }): Promise<string> {
   const h = createHash('sha256');
-  const id = (await run(['docker', 'image', 'inspect', '--format', '{{.Id}}', parts.image]).catch(() => null))?.stdout.trim() || parts.image;
+  const inspect = () => run(['docker', 'image', 'inspect', '--format', '{{.Id}}', parts.image]).catch(() => null);
+  let r = await inspect();
+  // The key must not depend on whether the image happens to be pulled yet.
+  if (!r || r.code !== 0) {
+    await runOk(['docker', 'pull', '--quiet', parts.image]);
+    r = await inspect();
+  }
+  const id = r?.stdout.trim() || parts.image;
   h.update(`image\0${id}`);
   for (const i of [...parts.inputs].sort()) await hashPath(h, root, i);
   h.update(`\0seed\0${JSON.stringify(parts.seed)}\0${platformId()}`);
