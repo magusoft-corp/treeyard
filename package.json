@@ -1,0 +1,61 @@
+{
+  "name": "treeyard",
+  "version": "0.1.0",
+  "description": "One git worktree set and one isolated Docker Compose stack per task, created and removed in one step.",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/magusoft-corp/treeyard.git"
+  },
+  "homepage": "https://github.com/magusoft-corp/treeyard#readme",
+  "keywords": [
+    "git",
+    "worktree",
+    "submodule",
+    "docker",
+    "compose",
+    "dev-environment"
+  ],
+  "bin": {
+    "ty": "dist/cli.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "ui",
+    "README.md",
+    "LICENSE"
+  ],
+  "os": [
+    "linux",
+    "darwin"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run test/unit",
+    "test:integration": "vitest run test/integration",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "commander": "^15.1.0",
+    "jiti": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
