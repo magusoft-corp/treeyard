@@ -1,0 +1,639 @@
+#!/usr/bin/env node
+import { Command, Option } from 'commander';
+import { createInterface } from 'node:readline/promises';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Project, normalizeKey, TrustError, type CreateInput, type RepoChoice, type WorkspaceStatus } from './core/project.js';
+import { StepFailed, type Progress } from './core/journal.js';
+import { readJournal } from './core/journal.js';
+import { caches, checkUpdate, doctor, housekeep, orphans, portsOverview, pruneOrphan, removeCache, treeyardVersion, writeSettings } from './core/machine.js';
+import { start as spawnProc, which } from './core/exec.js';
+import { exists } from './core/fsutil.js';
+import type { Runtime } from './core/registry.js';
+import { CONFIG_FILES } from './core/config.js';
+
+const tty = process.stdout.isTTY && !process.env.NO_COLOR;
+const paint = (code: string) => (s: string) => (tty ? `\x1b[${code}m${s}\x1b[0m` : s);
+const c = { dim: paint('2'), bold: paint('1'), green: paint('32'), red: paint('31'), yellow: paint('33'), cyan: paint('36') };
+const ok = c.green('✓');
+const no = c.red('✕');
+
+const STATE_LABEL: Record<string, string> = { running: 'Running', busy: 'Working', stopped: 'Stopped', none: 'No stack', failed: 'Create failed', removing: 'Removal unfinished', creating: 'Creating' };
+
+async function project(): Promise<Project> {
+  return Project.open(process.cwd());
+}
+
+async function ask(q: string): Promise<string> {
+  if (!process.stdin.isTTY) return '';
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return (await rl.question(q)).trim().toLowerCase();
+  } finally {
+    rl.close();
+  }
+}
+
+function progressPrinter(verbose: boolean): Progress {
+  let steps: string[] = [];
+  return (e) => {
+    if (e.type === 'plan') steps = e.steps.map((s) => s.label);
+    else if (e.type === 'step') {
+      const n = `${c.dim(`${e.index + 1}/${steps.length}`)}`;
+      if (e.status === 'running') process.stdout.write(`${n} ${steps[e.index]} …\n`);
+      else if (e.status === 'done') process.stdout.write(`${n} ${steps[e.index]} ${ok}\n`);
+      else if (e.status === 'undone') process.stdout.write(`${n} ${steps[e.index]} ${c.dim('rolled back')}\n`);
+      else if (e.status === 'failed') process.stdout.write(`${n} ${steps[e.index]} ${no}\n`);
+    } else if (e.type === 'log' && verbose) process.stdout.write(c.dim(`    ${e.line}\n`));
+  };
+}
+
+function parseSpec(spec: string): RepoChoice {
+  const i = spec.indexOf('=');
+  const name = i < 0 ? spec : spec.slice(0, i);
+  let val = i < 0 ? '' : spec.slice(i + 1);
+  const out: RepoChoice = { name };
+  const at = val.lastIndexOf('@');
+  if (at >= 0 && !val.slice(at).startsWith('@{')) {
+    const suffix = val.slice(at + 1);
+    val = val.slice(0, at);
+    if (suffix === 'detached') out.detached = true;
+    else if (suffix) out.base = suffix;
+  }
+  if (val) out.branch = val;
+  return out;
+}
+
+function parsePairs(list: string[] | undefined, what: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const x of list ?? []) {
+    const [k, v] = x.split('=');
+    if (!k || !v) throw new Error(`Expected ${what} as name=value, got "${x}"`);
+    out[k] = v;
+  }
+  return out;
+}
+
+const collect = (v: string, prev: string[] = []) => [...prev, ...v.split(',').filter(Boolean)];
+
+function fail(e: unknown): never {
+  const msg = e instanceof Error ? e.message : String(e);
+  process.stderr.write(`${c.red('error')} ${msg}\n`);
+  process.exit(e instanceof TrustError ? 3 : 1);
+}
+
+function printWorkspaces(list: WorkspaceStatus[]) {
+  if (!list.length) {
+    console.log(c.dim('No workspaces yet. Create one with: ty add <KEY> <repo>=<branch>'));
+    return;
+  }
+  const rows = list.map((w) => [
+    w.key,
+    STATE_LABEL[w.state] ?? w.state,
+    w.block ? `${w.block.lo}–${w.block.hi}` : '—',
+    [w.root.branch ?? '(detached)', ...w.repos.map((r) => `${r.name}:${r.branch ?? '(detached)'}`)].join(' '),
+    w.lastTest ? `${w.lastTest.ok ? '✓' : '✕'} ${w.lastTest.summary}` : '',
+    w.title === w.key ? '' : w.title,
+  ]);
+  const head = ['KEY', 'STATE', 'PORTS', 'BRANCHES', 'LAST TEST', 'TITLE'];
+  const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+  console.log(c.dim(head.map((h, i) => h.padEnd(widths[i])).join('  ')));
+  for (const r of rows) console.log(r.map((x, i) => x.padEnd(widths[i])).join('  '));
+}
+
+async function handleCreateFailure(p: Project, key: string, e: unknown, opts: { keep?: boolean; verbose?: boolean }): Promise<never> {
+  if (!(e instanceof StepFailed)) fail(e);
+  process.stderr.write(`\n${c.red(`${e.step.label} failed.`)} ${e.step.error}\n${c.dim(`Log: ${e.logFile}`)}\n`);
+  const ty = await p.ty();
+  if (opts.keep) {
+    process.stderr.write(`The finished steps are kept. Continue with ${c.bold(`${ty} add ${key} --resume`)} or undo them with ${c.bold(`${ty} add ${key} --rollback`)}.\n`);
+    process.exit(1);
+  }
+  for (;;) {
+    const a = process.stdin.isTTY ? await ask(`[r]etry this step, roll [b]ack, or [k]eep as is? `) : 'b';
+    if (a === 'r') {
+      try {
+        await p.resumeCreate(key, progressPrinter(!!opts.verbose));
+        console.log(`\n${ok} ${c.bold(key)} is ready.`);
+        process.exit(0);
+      } catch (e2) {
+        if (!(e2 instanceof StepFailed)) fail(e2);
+        process.stderr.write(`\n${c.red(`${e2.step.label} failed again.`)} ${e2.step.error}\n`);
+        continue;
+      }
+    }
+    if (a === 'k') {
+      process.stderr.write(`Kept. Continue later with ${ty} add ${key} --resume, or roll back with ${ty} add ${key} --rollback.\n`);
+      process.exit(1);
+    }
+    if (!process.stdin.isTTY) process.stderr.write('Rolling back, so nothing is left behind (pass --keep to keep the finished steps).\n');
+    await p.rollbackCreate(key, progressPrinter(!!opts.verbose)).catch(fail);
+    process.stderr.write(`Rolled back: worktrees, port block and containers removed.\n`);
+    process.exit(1);
+  }
+}
+
+async function ensureTrusted(p: Project, key?: string, yes?: boolean): Promise<void> {
+  const w = key ? await p.record(key) : undefined;
+  const r = await p.trustReview(w);
+  if (r.trusted) return;
+  console.log(c.bold(r.firstTime ? `Review before Treeyard runs ${p.name}'s hooks, compose files and templates:` : 'These files changed since you last trusted them:'));
+  for (const ch of r.changes) {
+    console.log(`\n${c.cyan(ch.file)}`);
+    for (const l of ch.diff.slice(0, 200)) console.log(l.t === '+' ? c.green(`+ ${l.s}`) : l.t === '-' ? c.red(`- ${l.s}`) : c.dim(`  ${l.s}`));
+  }
+  if (!yes) {
+    if (!process.stdin.isTTY) throw new TrustError(`Not trusted yet. Run \`${await p.ty()} trust${key ? ` ${key}` : ''}\` in a terminal, or pass --trust.`);
+    const a = await ask('\nTrust this version? [y/N] ');
+    if (a !== 'y' && a !== 'yes') throw new TrustError('Not trusted; nothing ran.');
+  }
+  await p.trust(w);
+  console.log(`${ok} Trusted; Treeyard asks again if these files change.`);
+}
+
+const program = new Command();
+program.name('ty').description('One worktree set and one isolated Docker stack per task.').version(await treeyardVersion());
+program.showHelpAfterError();
+
+program
+  .command('init')
+  .description('write a starter treeyard.config.ts in this folder')
+  .action(async () => {
+    for (const f of CONFIG_FILES) if (await exists(join(process.cwd(), f))) fail(`${f} already exists`);
+    const name = process.cwd().split('/').pop()!.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 30);
+    const text = `import { defineConfig } from 'treeyard';
+
+export default defineConfig({
+  name: '${name}',
+  base: 'main',
+  repos: {
+    // api: { path: 'services/api', base: 'main', services: ['api'], checks: { test: { run: ['npm', 'test'] } } },
+  },
+  compose: {
+    files: ['docker-compose.treeyard.yml'],
+    services: {
+      // api: { ports: { API_PORT: 1 }, http: 'API_PORT', memory: 0.5 },
+      // db: { ports: { DB_PORT: 6 } },
+    },
+  },
+  // test: { service: 'api', run: ['npm', 'test', '--'] },
+});
+`;
+    await writeFile(join(process.cwd(), 'treeyard.config.ts'), text);
+    console.log(`${ok} Wrote treeyard.config.ts. Describe your repos and services, then run ty doctor.`);
+  });
+
+program
+  .command('add')
+  .description('create a workspace: root worktree, repo worktrees, port block and stack')
+  .argument('<key>', 'ticket key (ABC-123) or slug; a pasted URL or branch name works too')
+  .argument('[repos...]', 'root=<branch> and <repo>=<branch>[@<base>|@detached], e.g. api=feature/ABC-1 web=@detached')
+  .option('-t, --title <title>', 'title shown in the UI')
+  .option('--run <service=runtime...>', 'docker, host or off per service', collect)
+  .option('--with <services...>', 'turn on optional services', collect)
+  .option('--no-ports', 'internal only: no port block, no host ports')
+  .option('--no-cache', 'build images for this workspace only')
+  .option('--no-start', 'create worktrees and config without starting the stack')
+  .option('--resume', 'continue an unfinished create')
+  .option('--rollback', 'undo an unfinished create')
+  .option('--keep', 'on failure keep the finished steps instead of rolling back')
+  .option('--trust', 'trust the project’s hooks and compose files without asking')
+  .option('--dry-run', 'show the plan without changing anything')
+  .option('-v, --verbose', 'print command output')
+  .action(async (keyRaw: string, specs: string[], o) => {
+    const p = await project();
+    const key = normalizeKey(keyRaw);
+    try {
+      if (o.resume) {
+        await p.resumeCreate(key, progressPrinter(o.verbose)).catch((e) => handleCreateFailure(p, key, e, o));
+        console.log(`\n${ok} ${c.bold(key)} is ready.`);
+        return;
+      }
+      if (o.rollback) {
+        await p.rollbackCreate(key, progressPrinter(o.verbose));
+        console.log(`${ok} Rolled back ${key}; nothing is left behind.`);
+        return;
+      }
+      const choices = specs.map(parseSpec);
+      const root = choices.find((x) => x.name === 'root');
+      const input: CreateInput = {
+        key,
+        title: o.title,
+        root: root ? { branch: root.branch, base: root.base, detached: root.detached } : undefined,
+        repos: choices.filter((x) => x.name !== 'root'),
+        runtimes: parsePairs(o.run, '--run') as Record<string, Runtime>,
+        optional: o.with ?? [],
+        ports: o.ports,
+        cache: o.cache === false ? false : undefined,
+        start: o.start,
+      };
+      const plan = await p.plan(input);
+      console.log(`${c.bold(plan.key)} ${c.dim(`→ ${plan.folder}`)}`);
+      for (const r of [plan.root, ...plan.repos]) console.log(`  ${r.name.padEnd(12)} ${r.branch ?? '(detached)'}  ${c.dim(r.error ?? r.describe)}`);
+      if (plan.services.length || plan.hostServices.length)
+        console.log(`  ${'stack'.padEnd(12)} ${plan.stack}${plan.block ? ` · ports ${plan.block.lo}–${plan.block.hi} on 127.0.0.1` : ' · internal only'}${plan.memoryNeeded ? c.dim(` · about ${plan.memoryNeeded} GB`) : ''}`);
+      else console.log(c.dim('  Root only: no stack starts; add a repo later with ty add-repo.'));
+      if (plan.problems.length) fail(`Can’t create yet:\n  ${plan.problems.join('\n  ')}`);
+      if (o.dryRun) {
+        console.log(c.dim('\nSteps:'));
+        plan.steps.forEach((s, i) => console.log(c.dim(`  ${i + 1}. ${s}`)));
+        return;
+      }
+      await ensureTrusted(p, undefined, o.trust);
+      console.log('');
+      const t0 = Date.now();
+      await p.create(input, progressPrinter(o.verbose)).catch((e) => handleCreateFailure(p, key, e, o));
+      console.log(`\n${ok} ${c.bold(key)} is ready in ${Math.round((Date.now() - t0) / 1000)} s.`);
+      const env = await p.env(key);
+      for (const [n, u] of Object.entries(env.urls)) console.log(`  ${n.padEnd(12)} ${u}`);
+      for (const s of (await p.status(key, { git: false })).services.filter((x) => x.hostCommand)) console.log(`  ${s.name} on the host: ${c.cyan(s.hostCommand!)}`);
+      console.log(c.dim(`  cd ${env.root}`));
+    } catch (e) {
+      fail(e);
+    }
+  });
+
+program
+  .command('add-repo')
+  .description('add a repo worktree to an existing workspace')
+  .argument('<key>')
+  .argument('<repo>', '<repo>=<branch>[@<base>|@detached]')
+  .action(async (key: string, spec: string) => {
+    const p = await project();
+    try {
+      const w = await p.addRepo(normalizeKey(key), parseSpec(spec), progressPrinter(false));
+      console.log(`${ok} Added ${spec.split('=')[0]} to ${w.key}. Restart the stack to start its services: ty start ${w.key}`);
+    } catch (e) {
+      fail(e);
+    }
+  });
+
+program
+  .command('ls')
+  .description('list workspaces with their state, ports and branches')
+  .option('--json', 'print JSON')
+  .option('--git', 'include ahead/behind and changes (slower)')
+  .action(async (o) => {
+    const p = await project();
+    const list = await p.list({ git: !!o.git || !!o.json }).catch(fail);
+    if (o.json) console.log(JSON.stringify(list, null, 2));
+    else printWorkspaces(list);
+  });
+
+program
+  .command('status')
+  .description('show one workspace in detail')
+  .argument('<key>')
+  .option('--json')
+  .action(async (key: string, o) => {
+    const p = await project();
+    const s = await p.status(normalizeKey(key)).catch(fail);
+    if (o.json) return console.log(JSON.stringify(s, null, 2));
+    console.log(`${c.bold(s.key)} ${s.title !== s.key ? s.title : ''}\n  ${STATE_LABEL[s.state]}${s.stack ? ` · ${s.stack}` : ''}${s.block ? ` · ports ${s.block.lo}–${s.block.hi}` : ''}\n  ${s.path}`);
+    for (const r of [s.root, ...s.repos])
+      console.log(`  ${r.name.padEnd(12)} ${(r.branch ?? '(detached)').padEnd(40)} ${r.ahead ?? 0}↑ ${r.behind ?? 0}↓ ${r.baseRef ?? r.base}${r.behind ? c.yellow(' base moved') : ''}${r.changes.length ? c.yellow(` · ${r.changes.length} changed`) : ''}`);
+    for (const sv of s.services) console.log(`  ${c.dim('service')} ${sv.name.padEnd(12)} ${sv.runtime.padEnd(7)} ${sv.state ?? ''} ${sv.ports.map((x) => `${x.env}=${x.port}`).join(' ')}`);
+    if (s.journal) console.log(c.yellow(`  Unfinished ${s.journal.op}${s.journal.failedStep ? `: ${s.journal.failedStep} failed (${s.journal.error})` : ''}`));
+  });
+
+program
+  .command('start')
+  .description('start the workspace’s stack')
+  .argument('<key>')
+  .option('--no-cache', 'build images for this workspace only, from now on')
+  .option('--cache', 'reuse shared images again')
+  .option('--force', 'start even when the running-stack limit is reached')
+  .option('--trust', 'trust changed hooks and compose files without asking')
+  .option('-v, --verbose')
+  .action(async (key: string, o) => {
+    const p = await project();
+    key = normalizeKey(key);
+    try {
+      await ensureTrusted(p, key, o.trust);
+      const cache = process.argv.includes('--no-cache') ? false : process.argv.includes('--cache') ? true : undefined;
+      const svcs = await p.start(key, { cache, force: o.force }, o.verbose ? (l) => console.log(c.dim(`  ${l}`)) : undefined);
+      console.log(`${ok} ${p.stackName(key)} is up: ${svcs.join(', ')}`);
+      const env = await p.env(key);
+      for (const [n, u] of Object.entries(env.urls)) console.log(`  ${n.padEnd(12)} ${u}`);
+    } catch (e) {
+      fail(e);
+    }
+  });
+
+program
+  .command('stop')
+  .description('stop the stack; data and the port block are kept')
+  .argument('<key>')
+  .action(async (key: string) => {
+    const p = await project();
+    await p.stop(normalizeKey(key)).catch(fail);
+    console.log(`${ok} Stopped ${p.stackName(normalizeKey(key))}. Data and the port block are kept.`);
+  });
+
+function abortOnSigint(): AbortController {
+  const ac = new AbortController();
+  process.once('SIGINT', () => {
+    process.stderr.write(c.yellow('\nCancelling…\n'));
+    ac.abort();
+  });
+  return ac;
+}
+
+program
+  .command('test')
+  .description('run the configured test command, optionally with a pattern')
+  .argument('<key>')
+  .argument('[pattern]', 'passed to the test command; empty runs everything')
+  .action(async (key: string, pattern = '') => {
+    const p = await project();
+    const ac = abortOnSigint();
+    try {
+      const r = await p.test(normalizeKey(key), pattern, (l) => console.log(l), ac.signal);
+      console.log(`\n${r.ok ? ok : no} ${normalizeKey(key)}: ${r.summary}`);
+      process.exit(r.ok ? 0 : r.code || 1);
+    } catch (e) {
+      fail(e);
+    }
+  });
+
+program
+  .command('check')
+  .description('run lint, typecheck and tests for the root and every repo, as configured')
+  .argument('<key>')
+  .action(async (key: string) => {
+    const p = await project();
+    const ac = abortOnSigint();
+    try {
+      const t0 = Date.now();
+      const r = await p.check(normalizeKey(key), (l) => console.log(l), ac.signal);
+      const failed = r.results.filter((x) => !x.ok);
+      console.log(failed.length ? `\n${no} ${failed.length} check${failed.length > 1 ? 's' : ''} failed: ${failed.map((f) => `${f.repo} · ${f.name}`).join(', ')}` : `\n${ok} All checks passed in ${Math.round((Date.now() - t0) / 1000)} s`);
+      process.exit(r.ok ? 0 : 1);
+    } catch (e) {
+      fail(e);
+    }
+  });
+
+program
+  .command('seed')
+  .description('re-seed the test data with the configured seed commands')
+  .argument('<key>')
+  .action(async (key: string) => {
+    const p = await project();
+    await p.seed(normalizeKey(key), (l) => console.log(c.dim(l))).catch(fail);
+    console.log(`${ok} Seeded ${normalizeKey(key)}`);
+  });
+
+program
+  .command('logs')
+  .description('show service logs')
+  .argument('<key>')
+  .argument('[service]')
+  .option('-f, --follow')
+  .option('-n, --tail <lines>', 'lines from the end', '200')
+  .action(async (key: string, service: string | undefined, o) => {
+    const p = await project();
+    const ac = abortOnSigint();
+    const code = await p.logs(normalizeKey(key), service, { follow: o.follow, tail: Number(o.tail) }, (l) => console.log(l), ac.signal).catch(fail);
+    process.exit(ac.signal.aborted ? 0 : code);
+  });
+
+program
+  .command('env')
+  .description('paths, ports, URLs and commands of a workspace, for agents and scripts')
+  .argument('<key>')
+  .option('--json', 'print JSON')
+  .action(async (key: string, o) => {
+    const p = await project();
+    const env = await p.env(normalizeKey(key)).catch(fail);
+    if (o.json) return console.log(JSON.stringify(env, null, 2));
+    for (const [k, v] of Object.entries(env.env)) console.log(`${k}=${v}`);
+  });
+
+program
+  .command('rm')
+  .description('remove a workspace: stack and volumes, repo worktrees, root, then the port block')
+  .argument('<key>')
+  .option('--resume', 'continue an unfinished removal')
+  .option('-y, --yes', 'don’t ask for confirmation')
+  .option('-v, --verbose')
+  .action(async (key: string, o) => {
+    const p = await project();
+    key = normalizeKey(key);
+    try {
+      const j = await readJournal(p.config.name, key);
+      if (!o.resume && j?.op !== 'remove') {
+        const plan = await p.removePlan(key);
+        console.log(`${c.bold(`Remove ${plan.key}`)}${plan.title !== plan.key ? ` · ${plan.title}` : ''}`);
+        if (plan.merged) console.log(`${ok} Its branches were merged or deleted on origin.`);
+        if (plan.dirty.length) {
+          console.log(`${no} ${c.red('Can’t remove: uncommitted changes.')} Commit, stash or discard them first. Submodule pointers in the root are ignored.`);
+          for (const d of plan.dirty) for (const ch of d.changes) console.log(`   ${c.yellow(ch.code.padEnd(2))} ${d.repo === 'root' ? '' : d.repo + '/'}${ch.file}`);
+          process.exit(1);
+        }
+        if (plan.unpushed.length) console.log(c.yellow(`! Unpushed commits: ${plan.unpushed.map((u) => `${u.repo} is ${u.count} ahead`).join(', ')}. Branches stay in git; only the folders go.`));
+        console.log(c.dim(`Folder ${plan.path}${plan.volumes.length ? ` · volumes ${plan.volumes.join(', ')}` : ''}`));
+        console.log(c.dim('Removes, in this order:'));
+        plan.steps.forEach((s, i) => console.log(c.dim(`  ${i + 1}. ${s}`)));
+        if (!o.yes) {
+          if (!process.stdin.isTTY) fail('Pass --yes to remove without a terminal');
+          const a = await ask('Remove? [y/N] ');
+          if (a !== 'y' && a !== 'yes') process.exit(1);
+        }
+      }
+      await p.remove(key, { resume: o.resume || j?.op === 'remove' }, progressPrinter(o.verbose));
+      console.log(`${ok} Removed ${key}`);
+    } catch (e) {
+      if (e instanceof StepFailed) {
+        process.stderr.write(`\n${c.red(`${e.step.label} failed:`)} ${e.step.error}\n${c.dim(`Log: ${e.logFile}`)}\nThe finished steps are saved; ${c.bold(`${await p.ty()} rm ${key} --resume`)} continues here.\n`);
+        process.exit(1);
+      }
+      fail(e);
+    }
+  });
+
+program
+  .command('fetch')
+  .description('fetch origin for every repo of a workspace and show how far each base moved')
+  .argument('<key>')
+  .action(async (key: string) => {
+    const p = await project();
+    const r = await p.fetch(normalizeKey(key)).catch(fail);
+    for (const x of r) console.log(`${x.repo.padEnd(12)} ${x.behind ? c.yellow(`${x.behind} behind ${x.base}; rebase when ready`) : `up to date with ${x.base}`}`);
+  });
+
+program
+  .command('set')
+  .description('choose where a service runs: docker, host (prints the command) or off')
+  .argument('<key>')
+  .argument('<service>')
+  .requiredOption('--run <runtime>', 'docker | host | off')
+  .action(async (key: string, service: string, o) => {
+    const p = await project();
+    if (!['docker', 'host', 'off'].includes(o.run)) fail('--run must be docker, host or off');
+    await p.setRuntime(normalizeKey(key), service, o.run).catch(fail);
+    console.log(`${ok} ${service} now ${o.run === 'off' ? 'off' : o.run === 'host' ? 'runs on your machine' : 'runs in Docker'}; applies on the next ty start ${normalizeKey(key)}`);
+  });
+
+program
+  .command('ports')
+  .description('every port: main stack, workspace blocks and conflicts')
+  .option('--json')
+  .action(async (o) => {
+    const p = await project();
+    const r = await portsOverview(p).catch(fail);
+    if (o.json) return console.log(JSON.stringify(r, null, 2));
+    for (const b of r.blocks) console.log(`${c.dim(`${b.lo}–${b.hi}`)}  ${b.project}/${b.owner}`);
+    console.log('');
+    for (const row of r.rows)
+      console.log(`${String(row.port).padEnd(6)} ${row.service.padEnd(14)} ${row.owner.padEnd(20)} ${row.state === 'conflict' ? c.red(`in use by ${row.holder?.process ?? 'another process'}${row.holder?.pid ? ` (pid ${row.holder.pid})` : ''}`) : row.state}`);
+  });
+
+program
+  .command('prune')
+  .description('remove orphaned stacks (labelled as owned by Treeyard, workspace gone)')
+  .option('-y, --yes')
+  .action(async (o) => {
+    const list = await orphans().catch(fail);
+    if (!list.length) return console.log('Nothing to clean up.');
+    for (const x of list) console.log(`${x.composeProject}: ${x.reason}; ${x.services.length} containers, ports ${x.ports.join(', ') || 'none'}`);
+    if (!o.yes) {
+      if (!process.stdin.isTTY) fail('Pass --yes to prune without a terminal');
+      if (!['y', 'yes'].includes(await ask('Remove these stacks and their volumes? [y/N] '))) process.exit(1);
+    }
+    for (const x of list) {
+      await pruneOrphan(x.composeProject).catch(fail);
+      console.log(`${ok} Removed ${x.composeProject}`);
+    }
+  });
+
+const cache = program.command('cache').description('shared images built by Treeyard');
+cache
+  .command('ls')
+  .option('--json')
+  .action(async (o) => {
+    const p = await project();
+    const rows = await caches(p).catch(fail);
+    if (o.json) return console.log(JSON.stringify(rows, null, 2));
+    if (!rows.length) return console.log('No caches yet.');
+    for (const r of rows) console.log(`${r.name.padEnd(24)} ${r.key.padEnd(30)} ${(r.size / 1e9).toFixed(2)} GB  ${r.usedBy.length ? r.usedBy.join(', ') : c.yellow('unused')}`);
+  });
+cache
+  .command('prune')
+  .description('remove caches no workspace uses')
+  .option('-y, --yes')
+  .action(async (o) => {
+    const p = await project();
+    const unused = (await caches(p)).filter((r) => !r.usedBy.length);
+    if (!unused.length) return console.log('No unused caches.');
+    for (const r of unused) console.log(`${r.id} ${(r.size / 1e9).toFixed(2)} GB`);
+    if (!o.yes && !['y', 'yes'].includes(await ask('Remove? [y/N] '))) process.exit(1);
+    for (const r of unused) await removeCache(p, r.id).catch(fail);
+    console.log(`${ok} Removed ${unused.length} unused cache${unused.length > 1 ? 's' : ''}`);
+  });
+
+program
+  .command('trust')
+  .description('review and trust the hooks, compose files and templates Treeyard will run')
+  .argument('[key]', 'review the files of a workspace’s branch instead of the main checkout')
+  .option('-y, --yes')
+  .action(async (key: string | undefined, o) => {
+    const p = await project();
+    const k = key ? normalizeKey(key) : undefined;
+    const r = await p.trustReview(k ? await p.record(k) : undefined).catch(fail);
+    if (r.trusted) return console.log(`${ok} Already trusted.`);
+    await ensureTrusted(p, k, o.yes).catch(fail);
+  });
+
+program
+  .command('code')
+  .description('open the workspace in VS Code')
+  .argument('<key>')
+  .option('--folder [repo]', 'open one repo folder instead of the multi-root workspace')
+  .option('-r, --reuse-window')
+  .action(async (key: string, o) => {
+    const p = await project();
+    key = normalizeKey(key);
+    const mode = o.folder ? 'folder' : 'workspace';
+    if (mode === 'workspace') await p.codeWorkspaceFile(key).catch(fail);
+    const argv = await p.codeCommand(key, mode, !!o.reuseWindow, typeof o.folder === 'string' ? o.folder : undefined).catch(fail);
+    if (!(await which('code'))) {
+      console.log(`code isn’t on your PATH. Run this after installing the CLI:\n  ${argv.join(' ')}`);
+      process.exit(1);
+    }
+    spawnProc(argv, { inherit: true }).unref();
+  });
+
+program
+  .command('agent')
+  .description('start the configured agent in the workspace root, so its instructions and hooks load')
+  .argument('<key>')
+  .action(async (key: string) => {
+    const p = await project();
+    const a = await p.agentCommand(normalizeKey(key)).catch(fail);
+    const child = spawnProc(a.argv, { cwd: a.cwd, inherit: true });
+    child.on('exit', (code) => process.exit(code ?? 0));
+  });
+
+program
+  .command('doctor')
+  .description('check Docker, Git, memory, ports, VS Code, config and trust')
+  .option('--json')
+  .action(async (o) => {
+    const p = await project().catch(() => null);
+    const checks = await doctor(p);
+    if (o.json) return console.log(JSON.stringify(checks, null, 2));
+    for (const ch of checks) console.log(`${ch.ok && !ch.warn ? ok : ch.ok ? c.yellow('!') : no} ${ch.name.padEnd(14)} ${c.dim(ch.detail)}${ch.fix && (!ch.ok || ch.warn) ? `\n  ${' '.repeat(14)} ${ch.fix}` : ''}`);
+    process.exit(checks.every((x) => x.ok) ? 0 : 1);
+  });
+
+program
+  .command('update')
+  .description('check for a newer Treeyard and show the command that updates this project')
+  .option('--check', 'only check (the default in a project install)')
+  .option('--off', 'turn update checks off')
+  .option('--on', 'turn update checks on')
+  .option('--channel <channel>', 'stable or beta')
+  .action(async (o) => {
+    if (o.off || o.on || o.channel) {
+      const s = await writeSettings({ ...(o.off ? { updateCheck: false } : {}), ...(o.on ? { updateCheck: true } : {}), ...(o.channel ? { channel: o.channel === 'beta' ? 'beta' : 'stable' } : {}) });
+      console.log(`Update checks ${s.updateCheck ? 'on' : 'off'}, ${s.channel} channel (~/.treeyard/config.json)`);
+      return;
+    }
+    const p = await project().catch(() => null);
+    const u = await checkUpdate(p, true);
+    if (u.error) return console.log(`${c.yellow('!')} ${u.error}. Running ${u.current}.`);
+    if (!u.newer) return console.log(`${ok} You’re on the latest ${u.channel} version (${u.current}).`);
+    console.log(`Treeyard ${c.bold(u.latest!)} is available (running ${u.current}).`);
+    if (u.command) console.log(`Update this project:\n  ${c.cyan(u.command)}\nThen commit package.json and the lock file.`);
+  });
+
+program
+  .command('housekeep')
+  .description('stop idle stacks and list workspaces whose branches were merged or deleted')
+  .action(async () => {
+    const p = await project();
+    const r = await housekeep(p).catch(fail);
+    if (r.stopped.length) console.log(`Stopped idle stacks: ${r.stopped.join(', ')}`);
+    if (r.merged.length) console.log(`Merged or deleted on origin, ready to remove: ${r.merged.join(', ')}  (ty rm <KEY>)`);
+    if (!r.stopped.length && !r.merged.length) console.log('Nothing to do.');
+  });
+
+program
+  .command('ui')
+  .description('open the local web UI')
+  .option('-p, --port <port>', 'port on 127.0.0.1 (default: a free one)')
+  .option('--no-open', 'don’t open a browser')
+  .action(async (o) => {
+    const { serve } = await import('./ui/server.js');
+    const p = await project();
+    await serve(p, { port: o.port ? Number(o.port) : 0, open: o.open });
+  });
+
+program.addOption(new Option('--cwd <dir>').hideHelp());
+program.hook('preAction', (cmd) => {
+  const d = cmd.opts().cwd;
+  if (d) process.chdir(d);
+});
+
+await program.parseAsync();
