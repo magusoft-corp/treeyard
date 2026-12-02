@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Project } from '../../src/core/project.js';
 import { addProject, listProjects } from '../../src/core/projects.js';
-import { breaking, compatible, currentMachineVersion, healthCheck, installService, isPatch, machineRollback, machineUpdate, previousVersion, unitFile } from '../../src/core/service.js';
+import { breaking, compatible, currentMachineVersion, healthCheck, installService, isPatch, machineRollback, machineUpdate, prepareUpdate, previousVersion, unitFile } from '../../src/core/service.js';
 import { serve } from '../../src/ui/server.js';
 import { fixture, gitOnlyConfig, REPO } from '../helpers.js';
 
@@ -38,7 +38,8 @@ describe('version ranges', () => {
 
 describe('machine service', () => {
   it('installs, health-checks, updates with a backup, blocks out-of-range projects and rolls back', { timeout: 600_000 }, async () => {
-    const { main } = fixture({ config: gitOnlyConfig() });
+    // The project still uses the old top-level `seed` key, which this version migrates into `commands`.
+    const { main } = fixture({ config: gitOnlyConfig().replace("name: '", "seed: [{ run: ['true'] }],\n  name: '") });
     process.env.TREEYARD_SERVICE_DIR = join(process.env.TREEYARD_HOME!, 'units');
     const logs: string[] = [];
     const log = (l: string) => logs.push(l);
@@ -60,13 +61,23 @@ describe('machine service', () => {
     const roots = [p.root];
 
     // A minor bump in 0.x is breaking: it needs an acknowledgement, and a project pinned to ^0.x blocks it.
-    await expect(machineUpdate('', { source: fakeRelease(minor) }, log, roots)).rejects.toThrow(/may break configs/);
-    await expect(machineUpdate('', { source: fakeRelease(minor), ack: true }, log, roots)).rejects.toThrow(/Blocked: .* would be outside/);
+    const minorRelease = fakeRelease(minor);
+    await expect(machineUpdate('', { source: minorRelease, ack: true }, log, roots)).rejects.toThrow(/Blocked: .* would be outside/);
     expect(existsSync(join(process.env.TREEYARD_HOME!, 'versions', minor))).toBe(false);
+    // With no project in the way it still needs the breaking change confirmed, and stays staged until then.
+    await expect(machineUpdate('', { source: minorRelease }, log, [])).rejects.toThrow(/Confirm first: .* may break configs/);
+    expect(await currentMachineVersion()).toBe(version);
     expect(await currentMachineVersion()).toBe(version);
 
     writeFileSync(join(process.env.TREEYARD_HOME!, 'registry.json'), JSON.stringify({ format: 1, workspaces: [] }));
-    await machineUpdate('', { source: fakeRelease(patch) }, log, roots);
+    const release = fakeRelease(patch);
+    const prep = await prepareUpdate('', { source: release }, log, roots);
+    expect(prep).toMatchObject({ version: patch, current: version, breaking: false });
+    expect(prep.changes.map((c) => c.applied.map((a) => a.id))).toEqual([['commands-from-test-and-seed']]);
+    expect(prep.changes[0].diff.some((l) => l.t === '+' && l.s.trim() === 'commands: {')).toBe(true);
+    expect(await currentMachineVersion()).toBe(version);
+    await expect(machineUpdate(patch, {}, log, roots)).rejects.toThrow(/Confirm first: it migrates treeyard\.config\.ts in/);
+    await machineUpdate(patch, { ack: true }, log, roots);
     expect(await currentMachineVersion()).toBe(patch);
     expect(basename(readlinkSync(join(process.env.TREEYARD_HOME!, 'current')))).toBe(patch);
     expect(existsSync(join(process.env.TREEYARD_HOME!, `registry.json.before-${patch}.bak`))).toBe(true);

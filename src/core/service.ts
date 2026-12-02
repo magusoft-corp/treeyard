@@ -303,38 +303,81 @@ export async function runningOperations(): Promise<string[]> {
   return out;
 }
 
-export async function machineUpdate(target: string, opts: { ack?: boolean; source?: string }, log: (l: string) => void, roots: string[]): Promise<{ version: string }> {
+export interface ConfigChange {
+  root: string;
+  name: string;
+  applied: Array<{ id: string; describe: string }>;
+  diff: Array<{ t: '+' | '-' | ' '; s: string }>;
+}
+
+export interface PreparedUpdate {
+  version: string;
+  current: string;
+  breaking: boolean;
+  /** How the new version would migrate each registered project's treeyard.config.ts. */
+  changes: ConfigChange[];
+}
+
+/** Asks an installed version how it would migrate each project's config, without changing anything. */
+export async function configChanges(version: string, roots: string[]): Promise<ConfigChange[]> {
+  const out: ConfigChange[] = [];
+  for (const root of roots) {
+    const r = await run([process.execPath, cliOf(version), 'migrate', '--check', '--json', '--cwd', root], { timeoutMs: 30_000 });
+    if (!r.stdout.trim().startsWith('{')) continue;
+    const j = JSON.parse(r.stdout) as { name: string; applied: ConfigChange['applied']; diff: ConfigChange['diff'] };
+    if (j.applied.length) out.push({ root, name: j.name, applied: j.applied, diff: j.diff });
+  }
+  return out;
+}
+
+/**
+ * First half of an update: verify and install next to the current version, health-check it, and collect the
+ * config diff it would make in each project. Nothing switches yet.
+ */
+export async function prepareUpdate(target: string, opts: { source?: string }, log: (l: string) => void, roots: string[]): Promise<PreparedUpdate> {
   const busy = await runningOperations();
   if (busy.length) throw new Error(`Waiting for quiet: ${busy.join(', ')} is in progress. Stacks keep running either way; try again when it finishes`);
   const current = (await currentMachineVersion()) ?? JSON.parse(await readFile(join(runningPackageDir(), 'package.json'), 'utf8')).version;
-  const version = opts.source ? null : target;
-  if (version) {
-    if (breaking(current, version) && !opts.ack) throw new Error(`${version} may break configs written for ${current}; read the release notes and confirm the breaking change`);
-    const out = await projectsOutOfRange(roots, version);
-    if (out.length) throw new Error(`Blocked: ${out.join(', ')} would be outside ${version}’s range. Update those projects’ pins first`);
+  if (!opts.source) {
+    const out = await projectsOutOfRange(roots, target);
+    if (out.length) throw new Error(`Blocked: ${out.join(', ')} would be outside ${target}’s range. Update those projects’ pins first`);
   }
-  const installed = await installVersion({ version: version ?? undefined, source: opts.source }, log);
+  const installed = opts.source || !(await exists(cliOf(target))) ? await installVersion({ version: opts.source ? undefined : target, source: opts.source }, log) : target;
   try {
-    if (!version) {
-      if (breaking(current, installed) && !opts.ack) throw new Error(`${installed} may break configs written for ${current}; confirm the breaking change`);
-      const out = await projectsOutOfRange(roots, installed);
-      if (out.length) throw new Error(`Blocked: ${out.join(', ')} would be outside ${installed}’s range`);
-    }
+    const out = await projectsOutOfRange(roots, installed);
+    if (out.length) throw new Error(`Blocked: ${out.join(', ')} would be outside ${installed}’s range. Update those projects’ pins first`);
     await healthCheck(installed, log);
   } catch (e) {
     if (installed !== current) await rm(join(paths.versions(), installed), { recursive: true, force: true });
     await addHistory({ version: installed, at: new Date().toISOString(), status: 'failed' });
     throw e;
   }
+  const changes = await configChanges(installed, roots);
+  if (changes.length) log(`${installed} migrates the config of ${changes.map((c) => c.name).join(', ')}`);
+  return { version: installed, current, breaking: breaking(current, installed), changes };
+}
+
+/**
+ * Updates the machine service: prepare (verify, install, health check, config diff), then back up the
+ * registry, switch over and restart. A breaking version or a config change needs `ack`; the previous version
+ * stays for rollback, and nothing switches on failure.
+ */
+export async function machineUpdate(target: string, opts: { ack?: boolean; source?: string }, log: (l: string) => void, roots: string[]): Promise<PreparedUpdate> {
+  const prep = await prepareUpdate(target, opts, log, roots);
+  if ((prep.breaking || prep.changes.length) && !opts.ack) {
+    const what = [prep.breaking ? `${prep.version} may break configs written for ${prep.current}` : '', prep.changes.length ? `it migrates treeyard.config.ts in ${prep.changes.map((c) => c.name).join(', ')}` : ''].filter(Boolean).join(', and ');
+    throw Object.assign(new Error(`Confirm first: ${what}. Read the release notes and the config diff`), { prepared: prep });
+  }
   if (await exists(paths.registry())) {
-    await copyFile(paths.registry(), `${paths.registry()}.before-${installed}.bak`);
+    await copyFile(paths.registry(), `${paths.registry()}.before-${prep.version}.bak`);
     log('backed up the registry; the new version reads the current format');
   }
-  await switchTo(installed);
-  await addHistory({ version: installed, at: new Date().toISOString(), status: 'installed' });
-  log(`switched to ${installed}; ${current} stays installed for rollback`);
+  await switchTo(prep.version);
+  await addHistory({ version: prep.version, at: new Date().toISOString(), status: 'installed' });
+  log(`switched to ${prep.version}; ${prep.current} stays installed for rollback`);
+  if (prep.changes.length) log(`run \`ty migrate\` in ${prep.changes.map((c) => c.root).join(', ')} and commit the result`);
   if (await exists(unitFile())) setTimeout(() => void serviceManager('restart'), 1000);
-  return { version: installed };
+  return prep;
 }
 
 export async function machineRollback(log: (l: string) => void): Promise<{ version: string }> {

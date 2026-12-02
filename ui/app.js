@@ -1106,10 +1106,12 @@ function renderUpdatesDetail() {
                 ? `<div class="note" style="margin-top:8px">${S.st.ops.length ? `<span style="color:var(--yellow)">Waiting: ${S.st.ops.length} operation${S.st.ops.length > 1 ? 's are' : ' is'} running. Stacks keep running either way.</span>` : 'Running stacks keep running.'}</div>
               <ol class="steps" id="uSteps" style="margin-top:10px" hidden>${['Verify signatures and provenance; install scripts are skipped', `Install ${u.latest} next to ${S.st.version}`, 'Health check: the new version loads every project', 'Back up the registry; the new version reads its format', 'Switch over and restart the service'].map((x) => `<li>${ICON.none}<span>${esc(x)}</span></li>`).join('')}</ol>
               <div class="term" id="uLog" style="height:auto;max-height:200px" hidden></div>
-              <div class="acts"><button class="btn primary" type="button" id="uGo" ${u.breaking || S.st.ops.length ? 'disabled' : ''}>Update to ${esc(u.latest)}</button></div>`
+              <div id="uPrep"></div>
+              <div class="acts"><button class="btn primary" type="button" id="uGo" ${u.breaking || S.st.ops.length ? 'disabled' : ''}>Prepare ${esc(u.latest)}</button></div>`
                 : `<div class="sect" style="margin-top:6px"><h3>Update this project</h3>
               <div class="vsc" style="padding:0;width:auto"><div class="cmd"><code id="uCmd">${esc(u.command ?? '')}</code><button class="btn" type="button" id="uCopy" ${u.breaking ? 'disabled' : ''}>Copy</button></div></div>
-              <div class="note">Run it in the main checkout, then commit <span class="mono">package.json</span> and the lock file. Other root worktrees keep their own pinned version until they merge it.</div></div>`
+              <div class="note">Run it in the main checkout, then <span class="mono">${esc(ty())} migrate</span>, and commit <span class="mono">package.json</span>, the lock file and the migrated <span class="mono">treeyard.config.ts</span>. Other root worktrees keep their own pinned version until they merge it.</div>
+              <div class="acts"><button class="btn" type="button" id="uPreview">Preview the config change</button></div><div id="uPrep"></div></div>`
             }</div></div>`
       }
       ${S.st.machine?.previous ? `<div class="callout"><div class="grow">Previous version <span class="mono">${esc(S.st.machine.previous)}</span> is still installed.<div class="acts"><button class="btn" type="button" id="uBack">Roll back to ${esc(S.st.machine.previous)}</button></div></div></div>` : ''}
@@ -1143,10 +1145,48 @@ function renderUpdatesDetail() {
         setTimeout(() => location.reload(), done?.ok ? 4000 : 0);
       }, fail);
   };
+  const diffHtml = (changes) =>
+    changes
+      .map(
+        (ch) => `<div class="sect" style="margin-top:8px"><h3>${esc(ch.name ?? 'This project')}: treeyard.config.ts</h3>${ch.applied.map((a) => `<div class="note">${esc(a.describe)}</div>`).join('')}
+        <pre class="term" style="height:auto;max-height:30vh;margin:0">${ch.diff.map((l) => (l.t === '+' ? `<span class="g">+ ${esc(l.s)}</span>` : l.t === '-' ? `<span class="r">- ${esc(l.s)}</span>` : `<span class="d">  ${esc(l.s)}</span>`)).join('\n')}</pre></div>`,
+      )
+      .join('');
+  const pv = $('#uPreview');
+  if (pv)
+    pv.onclick = async () => {
+      pv.disabled = true;
+      $('#uPrep').innerHTML = `<div class="note">${ICON.busy} Asking ${esc(u.latest)} how it would rewrite treeyard.config.ts…</div>`;
+      try {
+        const r = await get(`/api/updates/preview?version=${encodeURIComponent(u.latest)}`);
+        $('#uPrep').innerHTML = r.error ? `<div class="note">${esc(r.error)}</div>` : r.applied.length ? diffHtml([{ name: S.st.project.name, ...r }]) : `<div class="note">${ICON.ok} ${esc(u.latest)} doesn’t change treeyard.config.ts.</div>`;
+      } catch (e) {
+        fail(e);
+      }
+      pv.disabled = false;
+    };
   if (go)
-    go.onclick = () => {
+    go.onclick = async () => {
       $('#uSteps').hidden = false;
-      machineOp('/api/machine/update', { version: u.latest, ack: !!ack?.checked }, `${ICON.ok} Updated to ${esc(u.latest)}; the service restarts`);
+      go.disabled = true;
+      $('#uLog').hidden = false;
+      $('#uLog').textContent = '';
+      try {
+        const { op } = await post('/api/machine/prepare', { version: u.latest });
+        const { done, result } = await stream(op, (e) => e.type === 'line' && ($('#uLog').textContent += e.line + '\n'));
+        if (!done?.ok) return toast(`${ICON.fail} ${esc(done?.error ?? 'Preparing failed')}; Treeyard stays on ${esc(S.st.version)}`, { error: true });
+        const lis = $('#uSteps').querySelectorAll('li');
+        for (let i = 0; i < 3; i++) lis[i].firstElementChild.outerHTML = ICON.ok;
+        const needAck = result.breaking || result.changes.length;
+        $('#uPrep').innerHTML = `${result.changes.length ? diffHtml(result.changes) + '<div class="note">Run <span class="mono">ty migrate</span> in each project after switching, and commit the result.</div>' : `<div class="note">${ICON.ok} No project’s treeyard.config.ts changes.</div>`}
+          ${needAck ? `<label class="note" style="display:flex;gap:6px;align-items:center;margin-top:8px"><input type="checkbox" id="uAck2"> I’ve read the ${result.breaking ? 'breaking change and ' : ''}config diff</label>` : ''}
+          <div class="acts"><button class="btn primary" type="button" id="uSwitch" ${needAck ? 'disabled' : ''}>Switch to ${esc(result.version)}</button></div>`;
+        const a2 = $('#uAck2');
+        if (a2) a2.onchange = () => ($('#uSwitch').disabled = !a2.checked);
+        $('#uSwitch').onclick = () => machineOp('/api/machine/update', { version: result.version, ack: !!a2?.checked || !needAck }, `${ICON.ok} Updated to ${esc(result.version)}; the service restarts`);
+      } catch (e) {
+        fail(e);
+      }
     };
   const back = $('#uBack');
   if (back) back.onclick = () => machineOp('/api/machine/rollback', {}, `${ICON.ok} Rolled back to ${esc(S.st.machine.previous)}; workspaces created meanwhile are kept`);

@@ -147,7 +147,7 @@ Treeyard's own verbs (`add`, `start`, `stop`, `rm` and the rest) are fixed, beca
 Everything a project does inside a workspace is yours to name under `commands`: one command, or `steps` that run in order and may name other commands.
 Arguments after the name go to the last step.
 Two names also drive built-in behaviour: `test` (`ty test`, its pattern box and the recorded last result) and `seed` (run on create, and by `ty seed` when no snapshot matches).
-The older top-level `test` and `seed` keys still load as those commands.
+The older top-level `test` and `seed` keys still load as those commands, and `ty migrate` moves them.
 A command that runs in a service or repo the workspace doesn't include is listed as unavailable, with the reason.
 
 ### The compose file
@@ -215,6 +215,7 @@ Compose files, templates, hooks and `ty env` see:
 | `ty service status` / `uninstall` | The machine service's state |
 | `ty service update [version] [--from …] [--yes]` / `rollback` | Verified update with health check and rollback |
 | `ty service auto on\|off` | Install patch releases (at least 3 days old) automatically |
+| `ty migrate [--check]` | Rewrite treeyard.config.ts for this version, showing the diff (`--check` only shows it) |
 | `ty init` | Write a starter config |
 
 Keys are ticket keys (`SHOP-142`) or lowercase slugs (`fix-login`); a pasted ticket URL or branch name works too.
@@ -288,7 +289,8 @@ A project install gives each project its own `ty ui`.
 - **Versions:** the service runs `~/.treeyard/current`, which points at one of the versions under `~/.treeyard/versions`.
   A project whose pinned `treeyard` falls outside the service's range (same major; same minor for 0.x) shows a version mismatch and can't be changed from the service; `ty ui` in that project uses its own copy and says which side to upgrade.
 - **Updates:** `ty service update` (or Update in the UI) verifies registry signatures and the provenance attestation, installs next to the current version with install scripts off, runs a health check that loads every project, backs up the registry, switches over and restarts.
-  A breaking version needs an explicit confirmation, a registered project outside the new range blocks it, and it waits while a create, removal or other operation runs.
+  Before switching, it asks the new version how it would rewrite each project's `treeyard.config.ts` and shows that diff; a breaking version or a config change needs an explicit confirmation, a registered project outside the new range blocks it, and it waits while a create, removal or other operation runs.
+  After switching, run `ty migrate` in the listed projects and commit the result.
   On failure nothing changes; `ty service rollback` switches back to the previous version, which stays installed, and never touches workspaces created meanwhile.
 - **Automatic updates:** `ty service auto on` installs patch releases at least 3 days old, only while nothing runs.
   Settings (`updateCheck`, `channel`, `autoUpdate`) live in `~/.treeyard/config.json`.

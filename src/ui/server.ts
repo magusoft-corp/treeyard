@@ -14,7 +14,7 @@ import { start as spawnProc, which, quote } from '../core/exec.js';
 import { readJournal } from '../core/journal.js';
 import type { Runtime } from '../core/registry.js';
 import { addProject, listProjects, pinnedVersion, projectId, removeProject } from '../core/projects.js';
-import { autoUpdate, compatible, machineInfo, machineRollback, machineUpdate } from '../core/service.js';
+import { autoUpdate, compatible, machineInfo, machineRollback, machineUpdate, prepareUpdate } from '../core/service.js';
 
 const UI_DIR = fileURLToPath(new URL('../../ui/', import.meta.url));
 const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -227,11 +227,13 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       projects.delete(String(body.id));
       return send(res, 200, { ok: true });
     }
-    if (path === '/api/machine/update' && m === 'POST') {
+    if ((path === '/api/machine/update' || path === '/api/machine/prepare') && m === 'POST') {
       if (!o.machine) return send(res, 400, { error: 'Updates install from the UI only in the machine service; in a project, bump the dev dependency' });
       const busy = [...ops.values()].some((x) => !x.done);
       if (busy) return send(res, 409, { error: 'Waiting for running operations to finish' });
-      return send(res, 202, { op: newOp('update', undefined, (emit) => machineUpdate(String(body.version), { ack: !!body.ack }, (l) => emit({ type: 'line', line: l }), [...projects.values()].map((x) => x.root))).id });
+      const roots = [...projects.values()].map((x) => x.root);
+      const fn = path.endsWith('prepare') ? (line: (l: string) => void) => prepareUpdate(String(body.version), {}, line, roots) : (line: (l: string) => void) => machineUpdate(String(body.version), { ack: !!body.ack }, line, roots);
+      return send(res, 202, { op: newOp('update', undefined, (emit) => fn((l) => emit({ type: 'line', line: l }))).id });
     }
     if (path === '/api/machine/rollback' && m === 'POST') {
       if (!o.machine) return send(res, 400, { error: 'Only the machine service rolls back' });
@@ -415,6 +417,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       updAt = Date.now();
       return send(res, 200, upd);
     }
+    if (path === '/api/updates/preview' && m === 'GET') return send(res, 200, await M.previewMigration(p, String(url.searchParams.get('version'))));
     if (path === '/api/settings' && m === 'POST') return send(res, 200, await M.writeSettings(body as never));
     if (path === '/api/housekeep' && m === 'POST') return send(res, 200, await M.housekeep(p, { stopIdle: false }));
     return send(res, 404, { error: 'Not found' });
