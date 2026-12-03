@@ -24,7 +24,7 @@ $TY project add "$demo/shop"
 
 $TY service install
 for _ in $(seq 1 30); do
-  code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7700/ || true)
+  code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7700/api/state || true)
   [ "$code" = 401 ] && break
   sleep 1
 done
@@ -32,7 +32,7 @@ echo "service answered with $code"
 [ "$code" = 401 ]
 
 token=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.env.TREEYARD_HOME + '/service.json', 'utf8')).token)")
-state=$(curl -s -H "cookie: ty_session=$token" http://127.0.0.1:7700/api/state)
+state=$(curl -s -H "x-ty-token: $token" http://127.0.0.1:7700/api/state)
 echo "$state" | node -e "const s = JSON.parse(require('fs').readFileSync(0, 'utf8')); if (s.mode !== 'machine' || s.projects.length !== 1 || s.projects[0].name !== 'shop') { console.error(s); process.exit(1) } console.log('serves', s.projects.map((p) => p.name).join(', '), 'as', s.mode, s.version)"
 
 $TY service status

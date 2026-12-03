@@ -112,7 +112,7 @@ describe.skipIf(!browserReady)('web UI flows from the prototype', () => {
 
     // A changed config asks for review before anything runs.
     writeFileSync(join(main, 'treeyard.config.ts'), readFileSync(join(main, 'treeyard.config.ts'), 'utf8').replace('repos: {', "hooks: { postCreate: [{ run: ['true'] }] },\n  repos: {"));
-    await page.request.post(`${new URL(ui.link).origin}/api/reload`, { headers: { 'content-type': 'application/json' }, data: {} });
+    await page.request.post(`${new URL(ui.link).origin}/api/reload`, { headers: { 'content-type': 'application/json', 'x-ty-token': ui.token }, data: {} });
     await page.reload();
     await page.locator('#trustBtn').waitFor({ timeout: 20_000 });
     await page.click('#trustBtn');

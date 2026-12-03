@@ -1,4 +1,4 @@
-/* Treeyard web UI: talks only to the local ty ui server (same origin, session cookie). */
+/* Treeyard web UI: talks only to the local ty ui server (same origin, session token kept in this tab). */
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const GB = (b) => (b / 1024 ** 3).toFixed(1);
@@ -6,18 +6,31 @@ const MEM = (b) => (b >= 1024 ** 3 ? `${GB(b)} GB` : `${Math.max(1, Math.round(b
 
 let PROJECT = new URLSearchParams(location.search).get('project') || '';
 const withProject = (path) => (PROJECT ? `${path}${path.includes('?') ? '&' : '?'}project=${encodeURIComponent(PROJECT)}` : path);
+const TOKEN = (() => {
+  const fromLink = new URLSearchParams(location.hash.slice(1)).get('t');
+  try {
+    if (fromLink) sessionStorage.setItem('ty_token', fromLink);
+    return fromLink || sessionStorage.getItem('ty_token') || '';
+  } catch {
+    return fromLink || '';
+  } finally {
+    if (fromLink) history.replaceState(null, '', location.pathname + location.search);
+  }
+})();
+const streamUrl = (path) => `${withProject(path)}${withProject(path).includes('?') ? '&' : '?'}t=${encodeURIComponent(TOKEN)}`;
 
 async function api(path, body, method) {
-  const r = await fetch(withProject(path), body === undefined && !method ? {} : { method: method ?? 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+  const headers = { 'x-ty-token': TOKEN };
+  const r = await fetch(withProject(path), body === undefined && !method ? { headers } : { method: method ?? 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error ?? `${r.status} ${r.statusText}`);
+  if (!r.ok) throw Object.assign(new Error(j.error ?? `${r.status} ${r.statusText}`), { data: j });
   return j;
 }
 const get = (p) => api(p);
 const post = (p, b) => api(p, b ?? {});
 
 function stream(opId, onEvent) {
-  const es = new EventSource(withProject(`/api/ops/${opId}/events`));
+  const es = new EventSource(streamUrl(`/api/ops/${opId}/events`));
   return new Promise((resolve) => {
     let result = null;
     let done = null;
@@ -164,6 +177,11 @@ async function loadView(v) {
 }
 
 function renderOffline(e) {
+  if (e.data?.noProjects) {
+    $('#paneList').innerHTML = `<div class="bar"><h1>Treeyard</h1></div><div class="callout" style="margin:12px 16px"><div class="grow"><b>No projects yet.</b> Add a folder with a <span class="mono">treeyard.config.ts</span>.</div><button class="btn primary" type="button" id="offAdd">Add project…</button></div>`;
+    $('#offAdd').onclick = openAddProject;
+    return;
+  }
   $('#paneList').innerHTML = `<div class="bar"><h1>Treeyard</h1></div><div class="callout err" style="margin:12px 16px">${ICON.orphan}<div class="grow"><b>Can’t reach ty ui.</b> ${esc(e.message)}. Start it again with <span class="mono">ty ui</span>.</div></div>`;
 }
 
@@ -384,6 +402,10 @@ function renderList() {
 function renderDetail() {
   S.sig = detailSig();
   const d = $('#paneDetail');
+  if (S.logES && (S.view !== 'worktrees' || S.tab !== 'logs')) {
+    S.logES.close();
+    S.logES = null;
+  }
   if (S.view === 'ports') return renderPortsDetail();
   if (S.view === 'main') {
     const v = S.views.main;
@@ -499,7 +521,7 @@ function renderDetail() {
     try {
       const r = await post(`/api/workspaces/${encodeURIComponent(w.key)}/fetch`);
       const behind = r.repos.filter((x) => x.behind);
-      toast(`Fetched origin for ${r.repos.map((x) => x.repo).join(', ')}. ${behind.map((x) => `${esc(x.repo)} is ${x.behind} behind ${esc(x.base)}; rebase when ready`).join('. ') || 'Everything is up to date with its base.'}`);
+      toast(`Fetched origin for ${r.repos.map((x) => esc(x.repo)).join(', ')}. ${behind.map((x) => `${esc(x.repo)} is ${x.behind} behind ${esc(x.base)}; rebase when ready`).join('. ') || 'Everything is up to date with its base.'}`);
       loadDetail(w.key);
     } catch (e) {
       fail(e);
@@ -881,7 +903,7 @@ function renderTab(w, det) {
       if (S.logES) S.logES.close();
       const term = $('#logTerm');
       term.innerHTML = '';
-      const es = new EventSource(withProject(`/api/workspaces/${k}/logs?service=${encodeURIComponent(n)}&follow=${S.logFollow ? 1 : 0}`));
+      const es = new EventSource(streamUrl(`/api/workspaces/${k}/logs?service=${encodeURIComponent(n)}&follow=${S.logFollow ? 1 : 0}`));
       S.logES = es;
       let any = false;
       es.onmessage = (m) => {
@@ -1194,7 +1216,7 @@ function renderUpdatesDetail() {
     try {
       S.views.updates = await get('/api/updates?force=1');
       const x = S.views.updates;
-      toast(!x.checked ? 'Update checks are off' : x.error ? x.error : x.newer ? `${esc(x.latest)} is available` : 'Checked npm: no newer version');
+      toast(!x.checked ? 'Update checks are off' : x.error ? esc(x.error) : x.newer ? `${esc(x.latest)} is available` : 'Checked npm: no newer version');
       render();
     } catch (e) {
       fail(e);

@@ -59,8 +59,12 @@ export async function serve(initial: Project | null, o: ServeOptions) {
   };
   await load();
   const defaultId = () => (o.focus && projects.has(o.focus) ? o.focus : [...projects.keys()][0]);
-  const pick = (url: URL): { id: string; p: Project } => {
-    const id = url.searchParams.get('project') || defaultId();
+  const pick = async (url: URL): Promise<{ id: string; p: Project }> => {
+    let id = url.searchParams.get('project') || defaultId();
+    if (o.machine && (!id || !projects.has(id))) {
+      await load();
+      id = url.searchParams.get('project') || defaultId();
+    }
     const p = id ? projects.get(id) : undefined;
     if (!p || !id) throw Object.assign(new Error(o.machine ? 'No such project; add one with ty project add <path>' : 'No project'), { status: 404 });
     return { id, p };
@@ -72,7 +76,6 @@ export async function serve(initial: Project | null, o: ServeOptions) {
   };
   const token = o.token ?? randomBytes(24).toString('hex');
   const ops = new Map<string, Op>();
-  const compatibleProject = new Map<string, boolean>();
   let port = o.port;
   let mem: { limit: number; used: number; perStack: Record<string, number> } = { limit: 0, used: 0, perStack: {} };
   let memAt = 0;
@@ -136,9 +139,9 @@ export async function serve(initial: Project | null, o: ServeOptions) {
 
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
 
-  const authed = (req: IncomingMessage): boolean => {
-    const cookie = /(?:^|;\s*)ty_session=([a-f0-9]+)/.exec(req.headers.cookie ?? '')?.[1] ?? '';
-    const a = Buffer.from(cookie);
+  const authed = (req: IncomingMessage, url: URL): boolean => {
+    const given = String(req.headers['x-ty-token'] ?? (req.method === 'GET' ? (url.searchParams.get('t') ?? '') : ''));
+    const a = Buffer.from(given);
     const b = Buffer.from(token);
     return a.length === b.length && timingSafeEqual(a, b);
   };
@@ -155,7 +158,15 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       s += chunk;
       if (s.length > 1e6) throw new Error('Body too large');
     }
-    return s ? JSON.parse(s) : {};
+    if (!s) return {};
+    let v: unknown;
+    try {
+      v = JSON.parse(s);
+    } catch {
+      throw Object.assign(new Error('Body is not valid JSON'), { status: 400 });
+    }
+    if (!v || typeof v !== 'object' || Array.isArray(v)) throw Object.assign(new Error('Body must be a JSON object'), { status: 400 });
+    return v as Record<string, unknown>;
   };
 
   const sse = (res: ServerResponse) => {
@@ -240,44 +251,6 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       if (!o.machine) return send(res, 400, { error: 'Only the machine service rolls back' });
       return send(res, 202, { op: newOp('rollback', undefined, (emit) => machineRollback((l) => emit({ type: 'line', line: l }))).id });
     }
-    const { id, p } = pick(url);
-    const wsm = /^\/api\/workspaces\/([^/]+)(?:\/([a-z-]+))?$/.exec(path);
-    const key = wsm ? decodeURIComponent(wsm[1]) : '';
-    const action = wsm?.[2] ?? '';
-
-    if (path === '/api/state' && m === 'GET') return send(res, 200, await state(id, p));
-    if (path === '/api/reload' && m === 'POST') {
-      const np = await reload(id);
-      return send(res, 200, { ok: true, configError: np.configError });
-    }
-    if (!compatibleProject.get(id)) {
-      const pin = await pinnedVersion(p.root);
-      const ok = !o.machine || compatible(pin.installed ?? pin.range, await M.treeyardVersion());
-      compatibleProject.set(id, ok);
-    }
-    if (m === 'POST' && compatibleProject.get(id) === false)
-      return send(res, 409, { error: `${p.name} pins treeyard ${(await pinnedVersion(p.root)).installed ?? '?'}, outside this machine service's ${await M.treeyardVersion()}; upgrade the project or the service` });
-    if (path === '/api/new' && m === 'GET') {
-      const c = p.config;
-      const mem = memory();
-      return send(res, 200, {
-        base: c.base ?? 'main',
-        wsDir: p.wsDir,
-        rootBases: await p.bases('root'),
-        repos: await Promise.all(Object.entries(c.repos ?? {}).map(async ([name, r]) => ({ name, path: r.path, base: r.base ?? c.base ?? 'main', bases: await p.bases(name).catch(() => [r.base ?? c.base ?? 'main']), services: r.services ?? [], available: await p.repoAvailable(name) }))),
-        services: Object.entries(c.compose?.services ?? {}).map(([name, s]) => ({ name, optional: s.optional ?? null, host: !!s.host, memory: s.memory ?? null })),
-        memoryFree: mem.limit ? Math.max(0, mem.limit - mem.used) : null,
-        cache: c.cache ?? true,
-        debug: (c.debug ?? []).length,
-        ty: await p.ty(),
-      });
-    }
-    if (path === '/api/plan' && m === 'POST') return send(res, 200, await p.plan(body as unknown as CreateInput));
-    if (path === '/api/workspaces' && m === 'POST') {
-      const input = body as unknown as CreateInput;
-      const op = newOp('create', input.key, (emit, signal) => p.create(input, emit, signal));
-      return send(res, 202, { op: op.id });
-    }
     const opm = /^\/api\/ops\/([a-f0-9]+)(?:\/(events|cancel))?$/.exec(path);
     if (opm) {
       const op = ops.get(opm[1]);
@@ -302,6 +275,51 @@ export async function serve(initial: Project | null, o: ServeOptions) {
         return;
       }
       return send(res, 200, { id: op.id, kind: op.kind, key: op.key, done: op.done, ok: op.ok });
+    }
+    if (path === '/api/state' && o.machine && !projects.size) {
+      await load();
+      if (!projects.size) return send(res, 404, { error: 'No projects yet; add one with ty project add <path>', noProjects: true });
+    }
+    const { id, p } = await pick(url);
+    const wsm = /^\/api\/workspaces\/([^/]+)(?:\/([a-z-]+))?$/.exec(path);
+    let key = '';
+    try {
+      key = wsm ? decodeURIComponent(wsm[1]) : '';
+    } catch {
+      return send(res, 400, { error: 'Bad workspace key' });
+    }
+    const action = wsm?.[2] ?? '';
+
+    if (path === '/api/state' && m === 'GET') return send(res, 200, await state(id, p));
+    if (path === '/api/reload' && m === 'POST') {
+      const np = await reload(id);
+      return send(res, 200, { ok: true, configError: np.configError });
+    }
+    if (m === 'POST' && o.machine) {
+      const pin = await pinnedVersion(p.root);
+      const version = await M.treeyardVersion();
+      if (!compatible(pin.installed ?? pin.range, version)) return send(res, 409, { error: `${p.name} pins treeyard ${pin.installed ?? pin.range ?? '?'}, outside this machine service's ${version}; upgrade the project or the service` });
+    }
+    if (path === '/api/new' && m === 'GET') {
+      const c = p.config;
+      const mem = memory();
+      return send(res, 200, {
+        base: c.base ?? 'main',
+        wsDir: p.wsDir,
+        rootBases: await p.bases('root'),
+        repos: await Promise.all(Object.entries(c.repos ?? {}).map(async ([name, r]) => ({ name, path: r.path, base: r.base ?? c.base ?? 'main', bases: await p.bases(name).catch(() => [r.base ?? c.base ?? 'main']), services: r.services ?? [], available: await p.repoAvailable(name) }))),
+        services: Object.entries(c.compose?.services ?? {}).map(([name, s]) => ({ name, optional: s.optional ?? null, host: !!s.host, memory: s.memory ?? null })),
+        memoryFree: mem.limit ? Math.max(0, mem.limit - mem.used) : null,
+        cache: c.cache ?? true,
+        debug: (c.debug ?? []).length,
+        ty: await p.ty(),
+      });
+    }
+    if (path === '/api/plan' && m === 'POST') return send(res, 200, await p.plan(body as unknown as CreateInput));
+    if (path === '/api/workspaces' && m === 'POST') {
+      const input = body as unknown as CreateInput;
+      const op = newOp('create', input.key, (emit, signal) => p.create(input, emit, signal));
+      return send(res, 202, { op: op.id });
     }
     if (wsm) {
       if (!action && m === 'GET') {
@@ -440,19 +458,18 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       res.setHeader('x-content-type-options', 'nosniff');
       res.setHeader('referrer-policy', 'no-referrer');
       if (url.pathname === '/' && url.searchParams.get('t')) {
-        if (url.searchParams.get('t') !== token) {
+        if (!authed(req, url)) {
           res.writeHead(403);
           return res.end('Wrong session token; start it again with ty ui');
         }
+        // The token moves to the fragment: the page keeps it in this tab's sessionStorage and sends it as a header,
+        // so it never sits in a cookie that the browser would also send to other servers on 127.0.0.1.
         const focus = url.searchParams.get('project');
-        res.writeHead(302, { 'set-cookie': `ty_session=${token}; HttpOnly; SameSite=Strict; Path=/`, location: focus && /^[a-f0-9]+$/.test(focus) ? `/?project=${focus}` : '/' });
+        res.writeHead(302, { location: `${focus && /^[a-f0-9]+$/.test(focus) ? `/?project=${focus}` : '/'}#t=${token}` });
         return res.end();
       }
-      if (!authed(req)) {
-        res.writeHead(401, { 'content-type': 'text/html; charset=utf-8' });
-        return res.end('<!doctype html><title>Treeyard</title><p style="font:14px system-ui;padding:24px">This session is locked. Open the link that <code>ty ui</code> printed.</p>');
-      }
       if (url.pathname.startsWith('/api/')) {
+        if (!authed(req, url)) return send(res, 401, { error: 'This session is locked; open the link that ty ui printed' });
         if (req.method === 'POST' && !String(req.headers['content-type'] ?? '').startsWith('application/json')) return send(res, 415, { error: 'Expected JSON' });
         return await route(req, res, url);
       }
