@@ -1,5 +1,5 @@
 import { mkdir, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { run, runOk, type RunOptions, type RunResult } from './exec.js';
 import { paths } from './paths.js';
@@ -54,6 +54,15 @@ export interface ResolvedService {
   depends_on?: Record<string, unknown>;
   network_mode?: string;
   privileged?: boolean;
+  devices?: unknown[];
+  cap_add?: string[];
+  security_opt?: string[];
+  pid?: string;
+  ipc?: string;
+  uts?: string;
+  userns_mode?: string;
+  cgroup?: string;
+  build?: { context?: string; additional_contexts?: Record<string, string> };
   labels?: Record<string, string>;
 }
 
@@ -62,6 +71,8 @@ export interface ResolvedConfig {
   services: Record<string, ResolvedService>;
   volumes?: Record<string, { name?: string; external?: boolean; driver_opts?: Record<string, string> }>;
   networks?: Record<string, { name?: string; external?: boolean }>;
+  secrets?: Record<string, { file?: string; external?: boolean }>;
+  configs?: Record<string, { file?: string; external?: boolean }>;
 }
 
 /** The compose config as Docker resolves it, without Treeyard's override. */
@@ -120,14 +131,32 @@ const inside = (p: string, dir: string) => {
 
 /**
  * Safety check of the resolved compose config: published ports bind 127.0.0.1 inside the block,
- * no bind mounts outside the workspace except declared read-only ones, no fixed container, volume or network names.
+ * no bind mounts, secret or config files outside the workspace except declared read-only ones,
+ * no host namespaces, devices or extra privileges, build contexts inside the workspace,
+ * no fixed container, volume or network names.
  */
 export function checkConfig(cfg: ResolvedConfig, inp: CheckInput): string[] {
   const errs: string[] = [];
   const blk = inp.block;
+  const declared = (p: string) => inp.readOnlyMounts.some((m) => inside(p, resolve(inp.root, m)));
   for (const [name, svc] of Object.entries(cfg.services ?? {})) {
     if (svc.container_name) errs.push(`${name}: container_name "${svc.container_name}" is fixed; remove it so each workspace gets its own container`);
     if (svc.network_mode === 'host') errs.push(`${name}: network_mode "host" shares the host's ports; use published ports instead`);
+    if (svc.network_mode?.startsWith('container:')) errs.push(`${name}: network_mode "${svc.network_mode}" joins a container outside the stack; use "service:<name>" instead`);
+    if (svc.privileged) errs.push(`${name}: privileged gives the container full access to the host; remove it`);
+    if (svc.devices?.length) errs.push(`${name}: devices expose host devices; remove them`);
+    if (svc.cap_add?.length) errs.push(`${name}: cap_add ${svc.cap_add.join(', ')} grants extra privileges; remove it`);
+    for (const opt of svc.security_opt ?? []) {
+      if (/unconfined|^label[:=]disable$/.test(opt)) errs.push(`${name}: security_opt "${opt}" turns off the container's confinement; remove it`);
+    }
+    for (const ns of ['pid', 'ipc', 'uts', 'userns_mode', 'cgroup'] as const) {
+      const v = svc[ns];
+      if (v === 'host' || v?.startsWith('container:')) errs.push(`${name}: ${ns} "${v}" shares a namespace outside the stack; remove it`);
+    }
+    const contexts = [svc.build?.context, ...Object.values(svc.build?.additional_contexts ?? {})];
+    for (const ctx of contexts) {
+      if (ctx && isAbsolute(ctx) && !inside(ctx, inp.root)) errs.push(`${name}: build context ${ctx} is outside the workspace`);
+    }
     for (const p of blk ? (svc.ports ?? []) : []) {
       if (p.published === undefined || p.published === '' || p.published === null) {
         errs.push(`${name}: port ${p.target} is published on a random host port on every interface; use "127.0.0.1:\${PORT}:${p.target}", or "expose" for internal ports`);
@@ -141,9 +170,14 @@ export function checkConfig(cfg: ResolvedConfig, inp: CheckInput): string[] {
     for (const v of svc.volumes ?? []) {
       if (v.type !== 'bind' || !v.source) continue;
       if (inside(v.source, inp.root)) continue;
-      const allowed = inp.readOnlyMounts.some((m) => inside(v.source!, resolve(inp.root, m)));
+      const allowed = declared(v.source);
       if (!allowed) errs.push(`${name}: bind mount ${v.source} is outside the workspace; declare it in compose.readOnlyMounts and mount it read-only`);
       else if (!v.read_only) errs.push(`${name}: bind mount ${v.source} must be read-only (":ro")`);
+    }
+  }
+  for (const kind of ['secrets', 'configs'] as const) {
+    for (const [k, v] of Object.entries(cfg[kind] ?? {})) {
+      if (v.file && !inside(v.file, inp.root) && !declared(v.file)) errs.push(`${kind}.${k}: file ${v.file} is outside the workspace; declare it in compose.readOnlyMounts`);
     }
   }
   const projectName = cfg.name;

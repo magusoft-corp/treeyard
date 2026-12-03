@@ -14,6 +14,7 @@ export interface RunResult {
   code: number;
   stdout: string;
   stderr: string;
+  timedOut?: boolean;
 }
 
 export class CommandError extends Error {
@@ -70,7 +71,13 @@ export function run(command: string[], opts: RunOptions = {}): Promise<RunResult
     });
     if (opts.input !== undefined) child.stdin?.end(opts.input);
     else child.stdin?.end();
-    const timer = opts.timeoutMs ? setTimeout(() => child.kill('SIGTERM'), opts.timeoutMs) : undefined;
+    let timedOut = false;
+    const timer = opts.timeoutMs
+      ? setTimeout(() => {
+          timedOut = true;
+          child.kill('SIGTERM');
+        }, opts.timeoutMs)
+      : undefined;
     child.on('error', (e: NodeJS.ErrnoException) => {
       clearTimeout(timer);
       if (e.name === 'AbortError') resolve({ code: 130, stdout, stderr: stderr + '\nCancelled' });
@@ -79,7 +86,11 @@ export function run(command: string[], opts: RunOptions = {}): Promise<RunResult
     child.on('close', (code, sig) => {
       clearTimeout(timer);
       for (const s of ['stdout', 'stderr'] as const) if (buffers[s] && opts.onLine) opts.onLine(buffers[s], s);
-      resolve({ code: code ?? (sig ? 130 : 1), stdout, stderr });
+      if (timedOut) {
+        const msg = `Timed out after ${opts.timeoutMs! / 1000} s`;
+        opts.onLine?.(msg, 'stderr');
+        resolve({ code: 124, stdout, stderr: stderr ? `${stderr.replace(/\n?$/, '\n')}${msg}` : msg, timedOut });
+      } else resolve({ code: code ?? (sig ? 130 : 1), stdout, stderr });
     });
   });
 }

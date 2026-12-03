@@ -4,7 +4,7 @@ import { defaultBranch, normalizeKey, slugify, summarizeTests } from '../../src/
 import { renderTemplate } from '../../src/core/templates.js';
 import { diffLines, trustHash } from '../../src/core/trust.js';
 import { baseImages, imageTag } from '../../src/core/images.js';
-import { quote } from '../../src/core/exec.js';
+import { quote, run } from '../../src/core/exec.js';
 
 describe('keys and branches', () => {
   it('pulls the ticket key out of URLs and branch names', () => {
@@ -83,5 +83,15 @@ describe('images and commands', () => {
 
   it('quotes commands for display only', () => {
     expect(quote(['docker', 'compose', 'exec', 'api', 'echo', "it's here"])).toBe(`docker compose exec api echo 'it'\\''s here'`);
+  });
+
+  it('reports a timeout as a timeout, not a cancel', async () => {
+    const lines: string[] = [];
+    const r = await run(['sleep', '5'], { timeoutMs: 100, onLine: (l) => lines.push(l) });
+    expect(r.timedOut).toBe(true);
+    expect(r.code).toBe(124);
+    expect(r.stderr).toBe('Timed out after 0.1 s');
+    expect(lines).toEqual(['Timed out after 0.1 s']);
+    expect((await run(['true'], { timeoutMs: 5000 })).timedOut).toBeUndefined();
   });
 });

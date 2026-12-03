@@ -212,6 +212,7 @@ export async function loadConfig(root: string): Promise<LoadedConfig> {
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isArgv = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'string');
+const isRelPath = (v: unknown): v is string => typeof v === 'string' && !!v && !isAbsolute(v) && !v.split('/').includes('..');
 
 export function validateConfig(raw: unknown): TreeyardConfig {
   const errs: string[] = [];
@@ -245,7 +246,7 @@ export function validateConfig(raw: unknown): TreeyardConfig {
       for (const [n, r] of Object.entries(c.repos)) {
         if (!/^[a-zA-Z0-9][\w.-]*$/.test(n) || n === 'root') at(`repos.${n}`, 'invalid repo name ("root" is reserved)');
         repos.add(n);
-        if (!isObj(r) || typeof r.path !== 'string' || !r.path || isAbsolute(r.path) || r.path.split('/').includes('..')) at(`repos.${n}.path`, 'expected a relative path inside the root repo');
+        if (!isObj(r) || !isRelPath(r.path)) at(`repos.${n}.path`, 'expected a relative path inside the root repo');
       }
   }
 
@@ -255,6 +256,8 @@ export function validateConfig(raw: unknown): TreeyardConfig {
   if (c.compose !== undefined) {
     if (!isObj(c.compose) || !Array.isArray(c.compose.files) || !c.compose.files.length || !c.compose.files.every((f) => typeof f === 'string'))
       at('compose.files', 'expected a list of compose files');
+    const rom = isObj(c.compose) ? c.compose.readOnlyMounts : undefined;
+    if (rom !== undefined && !(Array.isArray(rom) && rom.every((m) => typeof m === 'string' && m))) at('compose.readOnlyMounts', 'expected a list of paths');
     for (const [n, s] of Object.entries(c.compose?.services ?? {})) {
       services.add(n);
       if (!isObj(s)) {
@@ -272,6 +275,7 @@ export function validateConfig(raw: unknown): TreeyardConfig {
       if (s.http !== undefined && !(isObj(s.ports) && typeof s.http === 'string' && s.http in s.ports)) at(`compose.services.${n}.http`, 'must name one of its ports');
       if (s.memory !== undefined && !(typeof s.memory === 'number' && s.memory >= 0)) at(`compose.services.${n}.memory`, 'expected GB as a number');
       if (s.host !== undefined && (!isObj(s.host) || !isArgv(s.host.run))) at(`compose.services.${n}.host.run`, 'expected a list of strings');
+      if (isObj(s.host) && s.host.repo !== undefined && (typeof s.host.repo !== 'string' || !repos.has(s.host.repo))) at(`compose.services.${n}.host.repo`, `unknown repo "${String(s.host.repo)}"`);
     }
   }
   for (const [n, r] of Object.entries(c.repos ?? {})) {
@@ -279,12 +283,15 @@ export function validateConfig(raw: unknown): TreeyardConfig {
     for (const [k, v] of Object.entries((r as RepoConfig).checks ?? {})) checkStep(`repos.${n}.checks.${k}`, v);
   }
   for (const [n, img] of Object.entries(c.images ?? {})) {
-    if (!isObj(img) || typeof img.dockerfile !== 'string') at(`images.${n}.dockerfile`, 'expected a path');
+    if (!isObj(img) || !isRelPath(img.dockerfile)) at(`images.${n}.dockerfile`, 'expected a relative path');
+    if (isObj(img) && img.context !== undefined && !isRelPath(img.context)) at(`images.${n}.context`, 'expected a relative path');
     if (!isObj(img) || typeof img.env !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(img.env)) at(`images.${n}.env`, 'expected an UPPER_CASE environment variable name');
   }
   for (const [i, f] of (c.files ?? []).entries()) {
-    if (!isObj(f) || typeof f.target !== 'string' || isAbsolute(f.target) || f.target.split('/').includes('..')) at(`files[${i}].target`, 'expected a relative path');
+    if (!isObj(f) || !isRelPath(f.target)) at(`files[${i}].target`, 'expected a relative path');
     else if (!f.template === !f.copy) at(`files[${i}]`, 'set exactly one of template or copy');
+    else if (f.template !== undefined && !isRelPath(f.template)) at(`files[${i}].template`, 'expected a relative path');
+    else if (f.copy !== undefined && typeof f.copy !== 'boolean' && !isRelPath(f.copy)) at(`files[${i}].copy`, 'expected a relative path or true');
   }
   if (c.test !== undefined) checkRun('test', c.test, services, repos);
   for (const [i, s] of (c.seed ?? []).entries()) checkRun(`seed[${i}]`, s, services, repos);
@@ -325,6 +332,15 @@ export function validateConfig(raw: unknown): TreeyardConfig {
   }
   if (c.terminal !== undefined && !isArgv(c.terminal.run)) at('terminal.run', 'expected a list of strings');
   if (c.agent !== undefined && !isArgv(c.agent.run)) at('agent.run', 'expected a list of strings');
+  if (c.workspaces?.dir !== undefined && (typeof c.workspaces.dir !== 'string' || !c.workspaces.dir)) at('workspaces.dir', 'expected a path');
+  if (c.limits !== undefined) {
+    if (!isObj(c.limits)) at('limits', 'expected an object');
+    else
+      for (const [k, v] of Object.entries(c.limits)) {
+        if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) at(`limits.${k}`, 'expected a number of 0 or more');
+        else if (k === 'maxRunning' && (!Number.isInteger(v) || v < 1)) at('limits.maxRunning', 'expected a whole number of 1 or more');
+      }
+  }
   if (c.workspaces?.keyPattern !== undefined) {
     try {
       new RegExp(c.workspaces.keyPattern);

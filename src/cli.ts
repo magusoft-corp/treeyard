@@ -3,6 +3,7 @@ import { Command, Option } from 'commander';
 import { createInterface } from 'node:readline/promises';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { constants as osConstants } from 'node:os';
 import { Project, normalizeKey, TrustError, type CreateInput, type RepoChoice, type WorkspaceStatus } from './core/project.js';
 import { StepFailed, type Progress } from './core/journal.js';
 import { readJournal } from './core/journal.js';
@@ -248,7 +249,12 @@ program
       if (plan.services.length || plan.hostServices.length)
         console.log(`  ${'stack'.padEnd(12)} ${plan.stack}${plan.block ? ` · ports ${plan.block.lo}–${plan.block.hi} on 127.0.0.1` : ' · internal only'}${plan.memoryNeeded ? c.dim(` · about ${plan.memoryNeeded} GB`) : ''}`);
       else console.log(c.dim('  Root only: no stack starts; add a repo later with ty add-repo.'));
-      if (plan.problems.length) fail(`Can’t create yet:\n  ${plan.problems.join('\n  ')}`);
+      let problems = plan.problems;
+      if (o.dryRun && !plan.trusted) {
+        console.log(c.yellow(`! ${problems[0]}`));
+        problems = problems.slice(1);
+      }
+      if (problems.length) fail(`Can’t create yet:\n  ${problems.join('\n  ')}`);
       if (plan.memoryNeeded && input.start !== false) {
         const m = await memory();
         const free = (m.limit - m.used) / 1024 ** 3;
@@ -629,7 +635,10 @@ cache
     const unused = (await caches(p)).filter((r) => !r.usedBy.length && !r.base);
     if (!unused.length) return console.log('No unused caches.');
     for (const r of unused) console.log(`${r.id} ${(r.size / 1e9).toFixed(2)} GB`);
-    if (!o.yes && !['y', 'yes'].includes(await ask('Remove? [y/N] '))) process.exit(1);
+    if (!o.yes) {
+      if (!process.stdin.isTTY) fail('Pass --yes to remove caches without a terminal');
+      if (!['y', 'yes'].includes(await ask('Remove? [y/N] '))) process.exit(1);
+    }
     for (const r of unused) await removeCache(p, r.id).catch(fail);
     console.log(`${ok} Removed ${unused.length} unused cache${unused.length > 1 ? 's' : ''}`);
   });
@@ -728,7 +737,8 @@ program
     const p = await project();
     const a = await p.agentCommand(normalizeKey(key)).catch(fail);
     const child = spawnProc(a.argv, { cwd: a.cwd, inherit: true });
-    child.on('exit', (code) => process.exit(code ?? 0));
+    child.on('error', fail);
+    child.on('exit', (code, sig) => process.exit(code ?? 128 + (sig ? (osConstants.signals[sig] ?? 0) : 0)));
   });
 
 program
@@ -752,7 +762,9 @@ program
   .option('--channel <channel>', 'stable or beta')
   .action(async (o) => {
     if (o.off || o.on || o.channel) {
-      const s = await writeSettings({ ...(o.off ? { updateCheck: false } : {}), ...(o.on ? { updateCheck: true } : {}), ...(o.channel ? { channel: o.channel === 'beta' ? 'beta' : 'stable' } : {}) });
+      if (o.off && o.on) fail('Pass either --on or --off');
+      if (o.channel && o.channel !== 'stable' && o.channel !== 'beta') fail(`--channel must be stable or beta, got "${o.channel}"`);
+      const s = await writeSettings({ ...(o.off ? { updateCheck: false } : {}), ...(o.on ? { updateCheck: true } : {}), ...(o.channel ? { channel: o.channel as 'stable' | 'beta' } : {}) });
       console.log(`Update checks ${s.updateCheck ? 'on' : 'off'}, ${s.channel} channel (~/.treeyard/config.json)`);
       return;
     }
@@ -811,6 +823,7 @@ program
   .option('--machine', 'serve every registered project, as the machine service does')
   .option('--local', 'always run this project’s own UI, even when the machine service runs')
   .option('--health-check', 'load every registered project and exit (used before switching versions)')
+  .option('--quiet', 'don’t print the session link (the machine service keeps it out of its log)')
   .action(async (o) => {
     const { serve } = await import('./ui/server.js');
     const S = await import('./core/service.js');
@@ -821,7 +834,7 @@ program
     };
     if (o.healthCheck) {
       const ui = await serve(null, { port: 0, open: false, quiet: true, machine: true });
-      const res = await fetch(`http://127.0.0.1:${ui.port}/api/state`, { headers: { cookie: `ty_session=${ui.token}` } });
+      const res = await fetch(`http://127.0.0.1:${ui.port}/api/state`, { headers: { 'x-ty-token': ui.token } });
       await ui.close();
       if (!res.ok && res.status !== 404) fail(`state returned ${res.status}`);
       console.log(`${(await P.listProjects()).length} projects load; version ${await treeyardVersion()}`);
@@ -829,7 +842,7 @@ program
     }
     if (o.machine) {
       const st = await S.serviceState();
-      await serve(null, { port: o.port ? Number(o.port) : st.port, open: o.open, machine: true, token: st.token });
+      await serve(null, { port: o.port ? Number(o.port) : st.port, open: o.open, machine: true, token: st.token, quiet: !!o.quiet });
       return;
     }
     const p = await project();
@@ -962,6 +975,7 @@ service
   .argument('<on|off>')
   .description('install patch releases (at least 3 days old) automatically')
   .action(async (v: string) => {
+    if (v !== 'on' && v !== 'off') fail(`Expected on or off, got "${v}"`);
     const s = await writeSettings({ autoUpdate: v === 'on' });
     console.log(`Automatic patch updates ${s.autoUpdate ? 'on' : 'off'}`);
   });
@@ -972,4 +986,4 @@ program.hook('preAction', (cmd) => {
   if (d) process.chdir(d);
 });
 
-await program.parseAsync();
+await program.parseAsync().catch(fail);

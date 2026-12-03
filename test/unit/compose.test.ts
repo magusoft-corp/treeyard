@@ -73,6 +73,52 @@ describe('compose safety check', () => {
     expect(errs.some((e) => e.includes('driver_opts.device'))).toBe(true);
   });
 
+  it('rejects host privileges, devices and namespaces shared outside the stack', () => {
+    const errs = checkConfig(
+      cfg({
+        priv: { privileged: true },
+        dev: { devices: [{ source: '/dev/sda', target: '/dev/sda', permissions: 'rwm' }] },
+        caps: { cap_add: ['SYS_ADMIN'] },
+        pid: { pid: 'host' },
+        ipc: { ipc: 'host' },
+        uts: { uts: 'host' },
+        net: { network_mode: 'container:abc' },
+        pidc: { pid: 'container:xyz' },
+        sec: { security_opt: ['seccomp:unconfined'] },
+        ok: { network_mode: 'service:db', ipc: 'shareable', security_opt: ['no-new-privileges:true'] },
+      }),
+      input,
+    );
+    for (const s of ['priv', 'dev', 'caps', 'pid', 'ipc', 'uts', 'net', 'pidc', 'sec']) expect(errs.some((e) => e.startsWith(`${s}:`))).toBe(true);
+    expect(errs.some((e) => e.startsWith('ok:'))).toBe(false);
+  });
+
+  it('requires build contexts inside the workspace', () => {
+    const errs = checkConfig(
+      cfg({
+        ok: { build: { context: '/ws/ABC-1/services/api', additional_contexts: { img: 'docker-image://alpine' } } },
+        remote: { build: { context: 'https://github.com/x/y.git' } },
+        out: { build: { context: '/ws/outside' } },
+        extra: { build: { context: '/ws/ABC-1', additional_contexts: { etc: '/etc' } } },
+      }),
+      input,
+    );
+    expect(errs.map((e) => e.split(':')[0]).sort()).toEqual(['extra', 'out']);
+  });
+
+  it('treats secret and config files like bind mounts', () => {
+    const errs = checkConfig(
+      cfg({}, {
+        secrets: { inws: { file: '/ws/ABC-1/secret.txt' }, shared: { file: '/ws/shared/key' }, passwd: { file: '/etc/passwd' } },
+        configs: { ssh: { file: '/home/u/.ssh/id_rsa' } },
+      }),
+      input,
+    );
+    expect(errs).toHaveLength(2);
+    expect(errs.some((e) => e.startsWith('secrets.passwd:'))).toBe(true);
+    expect(errs.some((e) => e.startsWith('configs.ssh:'))).toBe(true);
+  });
+
   it('skips port checks for internal-only stacks, whose ports Treeyard resets', () => {
     expect(checkConfig(cfg({ a: { ports: [{ host_ip: '127.0.0.1', published: '0', target: 1 }] } }), { ...input, block: null })).toEqual([]);
   });
