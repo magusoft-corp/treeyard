@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Project } from '../../src/core/project.js';
 import { caches, evictCaches, housekeep, mainStack, orphans, pruneOrphan } from '../../src/core/machine.js';
 import { patchWorkspace } from '../../src/core/registry.js';
+import type { ProgressEvent } from '../../src/core/journal.js';
 import { createServer as netServer } from 'node:net';
 import { fixture, git, hasDocker, REPO, uniqueName } from '../helpers.js';
 
@@ -220,6 +221,29 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     // The base snapshot stays for the next stack, even unused.
     expect((await caches(p)).filter((x) => x.kind === 'snapshot').map((x) => x.base)).toEqual([true]);
     expect(await evictCaches(p)).toEqual([]);
+  });
+
+  it('rolls back a create that stopped after restoring data or building per-key images, leaving no volumes or images', async () => {
+    const stopAfter = (id: string) => (e: ProgressEvent) => {
+      if (e.type === 'step' && e.id === id && e.status === 'done') throw new Error(`stopped after ${id}`);
+    };
+    const vols = (key: string) => dockerLines('volume', 'ls', '-q', '--filter', `label=com.docker.compose.project=ty-${name}-${key}`);
+    // The base snapshot from the earlier tests is restored into the new stack's volume before its start.
+    await expect(p.create({ key: 'LEAK-1', repos: [{ name: 'api' }] }, stopAfter('restore'))).rejects.toThrow(/stopped after restore/);
+    expect(vols('leak-1')).toHaveLength(1);
+    await p.rollbackCreate('LEAK-1');
+    expect(vols('leak-1')).toEqual([]);
+
+    const keyImages = () => dockerLines('images', '-q', '--filter', `label=dev.treeyard.project=${name}`, '--filter', 'label=dev.treeyard.key=LEAK-2');
+    await expect(p.create({ key: 'LEAK-2', repos: [{ name: 'api' }], cache: false }, stopAfter('images'))).rejects.toThrow(/stopped after images/);
+    expect(keyImages()).toHaveLength(1);
+    await p.rollbackCreate('LEAK-2');
+    expect(keyImages()).toEqual([]);
+
+    execFileSync('docker', ['volume', 'create', '--label', `com.docker.compose.project=ty-${name}-leak-3`, '--label', `dev.treeyard.project=${name}`, `ty-${name}-leak-3_cache-data`]);
+    expect((await p.plan({ key: 'LEAK-3' })).problems.join()).toMatch(/Volumes of an earlier ty-.*-leak-3 stack still exist/);
+    execFileSync('docker', ['volume', 'rm', `ty-${name}-leak-3_cache-data`]);
+    expect((await p.plan({ key: 'LEAK-3' })).problems).toEqual([]);
   });
 
   it('lists a stack whose workspace folder vanished as orphaned, prunes only it, and still removes the workspace', async () => {

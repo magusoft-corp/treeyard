@@ -3,9 +3,9 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { Project, TrustError } from '../../src/core/project.js';
-import { readRegistry, reserveWorkspace } from '../../src/core/registry.js';
-import { readJournal, StepFailed, type ProgressEvent } from '../../src/core/journal.js';
-import { fixture, git, gitOnlyConfig, REPO } from '../helpers.js';
+import { patchWorkspace, readRegistry, reserveWorkspace } from '../../src/core/registry.js';
+import { clearJournal, newJournal, readJournal, saveJournal, StepFailed, type ProgressEvent } from '../../src/core/journal.js';
+import { fixture, git, gitOnlyConfig, REPO, uniqueName } from '../helpers.js';
 
 async function trusted(main: string): Promise<Project> {
   const p = await Project.open(main);
@@ -130,6 +130,104 @@ describe('workspaces on git (no Docker needed)', () => {
     const st = await p.status('SHOP-8');
     expect(st.repos[0]).toMatchObject({ name: 'web', ahead: 0, behind: 0, baseRef: 'origin/main', changes: [] });
     await p.remove('SHOP-8');
+  });
+
+  it('adds a repo only from its own checkout and leaves nothing behind when adding fails', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const p = await trusted(main);
+    const w = await p.create({ key: 'ADD-1' });
+    git(main, 'submodule', 'deinit', '-q', '-f', 'services/api');
+    await expect(p.addRepo('ADD-1', { name: 'api' })).rejects.toThrow(/services\/api has no checkout in the main project/);
+    expect(git(main, 'worktree', 'list').trim().split('\n')).toHaveLength(2);
+    expect(git(main, 'branch', '--list', 'feature/ADD-1').trim()).not.toBe('');
+
+    // git creates the branch before it finds the folder taken; Treeyard deletes the branch it made.
+    writeFileSync(join(w.path, 'services/web/stray.txt'), 'x');
+    await expect(p.addRepo('ADD-1', { name: 'web', branch: 'feature/web-add-1' })).rejects.toThrow(/already exists/);
+    expect(git(join(main, 'services/web'), 'branch', '--list', 'feature/web-add-1').trim()).toBe('');
+    expect(git(join(main, 'services/web'), 'worktree', 'list').trim().split('\n')).toHaveLength(1);
+    expect((await p.record('ADD-1')).repos).toEqual([]);
+    rmSync(join(w.path, 'services/web/stray.txt'));
+    await p.remove('ADD-1');
+  });
+
+  it('refuses to change a workspace that is not ready or that another process is removing', async () => {
+    const name = uniqueName();
+    const { main } = fixture({ config: gitOnlyConfig(name) });
+    writeFileSync(join(main, 'local.secrets'), '');
+    const p = await trusted(main);
+    await p.create({ key: 'BUSY-1' });
+    const j = newJournal('remove', name, 'BUSY-1', [{ id: 'stack', label: 'Stop the stack' }]);
+    j.pid = process.ppid;
+    delete j.started;
+    j.steps[0].status = 'running';
+    await saveJournal(j);
+    const busy = /being removed by process/;
+    await expect(p.start('BUSY-1')).rejects.toThrow(busy);
+    await expect(p.stop('BUSY-1')).rejects.toThrow(busy);
+    await expect(p.runCommand('BUSY-1', 'anything', [], () => {})).rejects.toThrow(busy);
+    await expect(p.test('BUSY-1', '', () => {})).rejects.toThrow(busy);
+    await expect(p.seed('BUSY-1', () => {})).rejects.toThrow(busy);
+    await expect(p.saveSnapshot('BUSY-1', 'snap')).rejects.toThrow(busy);
+    await expect(p.restoreSnapshot('BUSY-1', 'snap')).rejects.toThrow(busy);
+    await expect(p.removeSnapshot('BUSY-1', 'snap')).rejects.toThrow(busy);
+    await expect(p.addRepo('BUSY-1', { name: 'web' })).rejects.toThrow(busy);
+    await expect(p.setRuntime('BUSY-1', 'api', 'host')).rejects.toThrow(busy);
+    await expect(p.setPort('BUSY-1', 'API_PORT', 1)).rejects.toThrow(busy);
+    await expect(p.setCache('BUSY-1', false)).rejects.toThrow(busy);
+    await clearJournal(name, 'BUSY-1');
+    await patchWorkspace(p.root, 'BUSY-1', (x) => {
+      x.status = 'removing';
+    });
+    await expect(p.setCache('BUSY-1', false)).rejects.toThrow(/being removed/);
+    await expect(p.addRepo('BUSY-1', { name: 'web' })).rejects.toThrow(/being removed/);
+    await patchWorkspace(p.root, 'BUSY-1', (x) => {
+      x.status = 'ready';
+    });
+    await p.setCache('BUSY-1', false);
+    await p.remove('BUSY-1');
+  });
+
+  it('checks for uncommitted work before removing a failed create, so no step runs first', async () => {
+    const name = uniqueName();
+    const { main } = fixture({ config: gitOnlyConfig(name) });
+    const p = await trusted(main);
+    await expect(p.create({ key: 'FAIL-1', repos: [{ name: 'api' }] })).rejects.toBeInstanceOf(StepFailed);
+    const path = join(p.wsDir, 'FAIL-1');
+    writeFileSync(join(path, 'notes.md'), 'mine\n');
+    await expect(p.remove('FAIL-1')).rejects.toThrow(/uncommitted changes[\s\S]*notes\.md/);
+    expect(existsSync(join(path, 'services/api/.git'))).toBe(true);
+    expect((await readJournal(name, 'FAIL-1'))?.op).toBe('create');
+    rmSync(join(path, 'notes.md'));
+    await p.remove('FAIL-1');
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('rolls back a branch it created even when a retry finds it already there', async () => {
+    const name = uniqueName();
+    const { main } = fixture({ config: gitOnlyConfig(name) });
+    const p = await trusted(main);
+    await expect(p.create({ key: 'RETRY-1', repos: [{ name: 'api' }] })).rejects.toBeInstanceOf(StepFailed);
+    const api = join(main, 'services/api');
+    // As if git made the branch and then failed before the worktree was there.
+    git(api, 'worktree', 'remove', join(p.wsDir, 'RETRY-1', 'services/api'));
+    const j = (await readJournal(name, 'RETRY-1'))!;
+    j.steps.find((s) => s.id === 'repo:api')!.status = 'failed';
+    await saveJournal(j);
+    await expect(p.resumeCreate('RETRY-1')).rejects.toBeInstanceOf(StepFailed);
+    await p.rollbackCreate('RETRY-1');
+    expect(git(api, 'branch', '--list', 'feature/RETRY-1').trim()).toBe('');
+    expect(git(main, 'branch', '--list', 'feature/RETRY-1').trim()).toBe('');
+  });
+
+  it('keeps every workspace inside the workspaces folder, whatever the key pattern allows', async () => {
+    const cfg = gitOnlyConfig().replace("  repos: {", "  workspaces: { keyPattern: '.*' },\n  repos: {");
+    const { main } = fixture({ config: cfg });
+    const p = await trusted(main);
+    for (const key of ['../escape', 'a/b', 'a\\b', '..', '.', 'x..y']) expect((await p.plan({ key })).keyError, key).toMatch(/can’t contain/);
+    await expect(p.create({ key: '../escape' })).rejects.toThrow(/can’t contain/);
+    expect((await p.plan({ key: 'fine-key' })).keyError).toBeUndefined();
   });
 
   it('opens the project from inside a workspace', async () => {

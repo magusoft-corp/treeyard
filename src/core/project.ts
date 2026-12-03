@@ -131,13 +131,9 @@ const ROOT = 'root';
 const busyOps = new Map<string, string>();
 
 /** One operation per workspace at a time in this process; other processes are kept out by the journal. */
-function assertIdle(key: string): void {
+function claim(key: string, op: string): void {
   const cur = busyOps.get(key);
   if (cur) throw new Error(`${key} is busy (${cur}); wait for it to finish`);
-}
-
-function claim(key: string, op: string): void {
-  assertIdle(key);
   busyOps.set(key, op);
 }
 
@@ -337,6 +333,7 @@ export class Project {
     let keyError: string | undefined;
     const reg = await readRegistry();
     if (!key) keyError = 'Enter the ticket key';
+    else if (key === '.' || /[/\\]|\.\./.test(key)) keyError = 'A key can’t contain /, \\ or .., since it names the workspace folder';
     else if (!keyPattern(c).test(key)) keyError = `Use a ticket key like ABC-123 or a lowercase slug`;
     else if (findWorkspace(reg, this.root, key)) keyError = `${key} already has a workspace`;
     else if (await exists(join(this.wsDir, key))) keyError = `${join(this.wsDir, key)} already exists; remove or rename it first`;
@@ -347,6 +344,10 @@ export class Project {
     const clash = reg.workspaces.find((x) => C.stackName(x.project, x.key) === stack && !(x.projectRoot === this.root && x.key === key));
     if (key && clash) problems.push(`The stack name ${stack} is already used by ${clash.key} in ${clash.projectRoot}; pick another key`);
     if (key && owned.some((o) => o.composeProject === stack)) problems.push(`An orphaned stack still uses ${stack}; remove it first (\`ty prune\`)`);
+    else if (key && !keyError) {
+      const vols = await this.volumesOf(stack);
+      if (vols.length) problems.push(`Volumes of an earlier ${stack} stack still exist (${vols.join(', ')}); remove them first (\`docker volume rm ${vols.join(' ')}\`)`);
+    }
 
     const wantPorts = input.ports !== false;
     const orphanSlots = owned.flatMap((o) => o.ports.map(slotOfPort)).filter((s): s is number => s !== null);
@@ -575,8 +576,21 @@ export class Project {
   private async pendingJournal(key: string, op: Journal['op']): Promise<Journal> {
     const j = await readJournal(this.config.name, key);
     if (!j || j.op !== op) throw new Error(`Nothing to resume: ${key} has no unfinished ${op}`);
-    if (j.pid !== process.pid && journalAlive(j) && j.steps.some((s) => s.status === 'running')) throw new Error(`${key} is being changed by process ${j.pid}`);
+    if (Project.heldElsewhere(j)) throw new Error(`${key} is being changed by process ${j.pid}`);
     return j;
+  }
+
+  private static heldElsewhere(j: Journal): boolean {
+    return j.pid !== process.pid && journalAlive(j) && j.steps.some((s) => s.status === 'running');
+  }
+
+  /** The record of a workspace that is ready and that no other process is creating or removing. */
+  private async readyRecord(key: string): Promise<WorkspaceRecord> {
+    const w = await this.record(key);
+    const j = await readJournal(this.config.name, key);
+    if (j && Project.heldElsewhere(j)) throw new Error(`${key} is busy (${j.op === 'create' ? 'being created' : 'being removed'} by process ${j.pid}); wait for it to finish`);
+    if (w.status !== 'ready') throw new Error(`${key} ${w.status === 'removing' ? 'is being removed or its removal stopped partway; finish it with `ty rm`' : 'hasn’t finished creating; resume or roll it back first'}`);
+    return w;
   }
 
   /** Repo step names come from the journal, so a later config change can't strand a workspace. */
@@ -597,8 +611,9 @@ export class Project {
         if (r.name === ROOT) await mkdir(dirname(target), { recursive: true });
         created.path = target;
         created.mainCwd = mainCwd;
-        created.newBranch = plan.mode === 'new' || plan.mode === 'tracking' ? plan.branch : null;
-        created.start = (await G.gitOk(mainCwd, ['rev-parse', `${plan.start}^{commit}`])).trim();
+        // A retry after git made the branch but not the worktree sees it as existing; it is still Treeyard's.
+        created.newBranch ??= plan.mode === 'new' || plan.mode === 'tracking' ? plan.branch : null;
+        created.start ??= (await G.gitOk(mainCwd, ['rev-parse', `${plan.start}^{commit}`])).trim();
         await persist();
         log(`git -C ${mainCwd} worktree add … ${target} (${plan.describe})`);
         await G.addWorktree(mainCwd, target, plan);
@@ -706,6 +721,7 @@ export class Project {
           const w = await rec(ctx.key);
           await self.prepareImages(w, (await self.trustedConfig(w)), log);
         },
+        undo: async (ctx, log) => self.removeKeyImages(ctx.key, log),
       },
       {
         id: 'start',
@@ -733,6 +749,13 @@ export class Project {
         id: 'restore',
         label: '',
         run: async (ctx, log) => self.restoreShared(await rec(ctx.key), await self.trustedConfig(await rec(ctx.key)), log, false),
+        // plan() refuses a key whose stack already has volumes, so every one of them came from this create.
+        undo: async (ctx, log) => {
+          for (const v of await self.volumesOf(self.stackName(ctx.key))) {
+            await removeVolume(v);
+            log(`removed volume ${v}`);
+          }
+        },
       },
       {
         id: 'snapshot',
@@ -971,6 +994,17 @@ export class Project {
     }
   }
 
+  /** Removes the images built only for this workspace (cache off); shared, hash-tagged images stay. */
+  private async removeKeyImages(key: string, log: Logger): Promise<void> {
+    const name = this.config.name;
+    const r = await run(['docker', 'images', '--filter', `label=${LABEL.project}=${name}`, '--filter', `label=${LABEL.key}=${key}`, '--format', '{{.Repository}}:{{.Tag}}']).catch(() => null);
+    for (const tag of r && r.code === 0 ? [...new Set(r.stdout.split('\n').filter(Boolean))] : []) {
+      const rm = await run(['docker', 'image', 'rm', tag]);
+      if (rm.code !== 0 && !/no such image/i.test(rm.stderr)) throw new Error(`Couldn’t remove image ${tag}: ${rm.stderr.trim()}`);
+      log(`removed image ${tag}`);
+    }
+  }
+
   private async assertCapacity(w: WorkspaceRecord): Promise<void> {
     const c = this.config;
     const max = limits(c).maxRunning;
@@ -983,28 +1017,45 @@ export class Project {
   // ---------- add a repo later ----------
 
   async addRepo(key: string, choice: RepoChoice, progress?: Progress): Promise<WorkspaceRecord> {
-    assertIdle(key);
-    const w = await this.record(key);
-    if (w.repos.some((r) => r.name === choice.name)) throw new Error(`${key} already has ${choice.name}`);
-    const rc = this.repoConf(choice.name);
-    const cwd = join(this.root, rc.path);
-    const base = choice.base || rc.base || this.config.base || 'main';
-    const branch = G.normalizeBranch(choice.branch ?? (choice.detached ? '' : defaultBranch(key, w.title === key ? undefined : w.title)));
-    if (!choice.detached && G.branchError(branch)) throw new Error(G.branchError(branch));
-    const log = await makeLogger(this.config.name, key, 'add-repo', progress);
-    await G.fetch(cwd).catch((e) => log(`fetch failed: ${(e as Error).message}`));
-    const plan = await G.planBranch(cwd, branch, base, !!choice.detached);
-    if (plan.branch && (await G.checkedOutAt(cwd, plan.branch))) throw new Error(`${plan.branch} is already checked out; choose “detached”`);
-    const target = join(w.path, rc.path);
-    progress?.({ type: 'plan', steps: [{ id: 'repo', label: `Add ${choice.name} worktree (${plan.describe})`, status: 'running' }] });
-    await G.addWorktree(cwd, target, plan);
-    const start = (await G.gitOk(target, ['rev-parse', 'HEAD'])).trim();
-    const out = await patchWorkspace(this.root, key, (x) => {
-      x.repos.push({ name: choice.name, path: rc.path, branch: plan.branch, base, detached: !!choice.detached, startCommit: start });
+    return holding(key, 'add-repo', async () => {
+      const w = await this.readyRecord(key);
+      if (w.repos.some((r) => r.name === choice.name)) throw new Error(`${key} already has ${choice.name}`);
+      const rc = this.repoConf(choice.name);
+      // Without its own checkout, git -C would run in the root repo and add a root worktree in the repo's folder.
+      if (!(await this.repoAvailable(choice.name))) throw new Error(`${choice.name}: ${rc.path} has no checkout in the main project; run \`git submodule update --init ${rc.path}\` there first`);
+      const cwd = join(this.root, rc.path);
+      const base = choice.base || rc.base || this.config.base || 'main';
+      const branch = G.normalizeBranch(choice.branch ?? (choice.detached ? '' : defaultBranch(key, w.title === key ? undefined : w.title)));
+      if (!choice.detached && G.branchError(branch)) throw new Error(G.branchError(branch));
+      const log = await makeLogger(this.config.name, key, 'add-repo', progress);
+      await G.fetch(cwd).catch((e) => log(`fetch failed: ${(e as Error).message}`));
+      const plan = await G.planBranch(cwd, branch, base, !!choice.detached);
+      if (plan.branch && (await G.checkedOutAt(cwd, plan.branch))) throw new Error(`${plan.branch} is already checked out; choose “detached”`);
+      const target = join(w.path, rc.path);
+      const newBranch = plan.mode === 'new' || plan.mode === 'tracking' ? plan.branch : null;
+      const startAt = (await G.gitOk(cwd, ['rev-parse', `${plan.start}^{commit}`])).trim();
+      progress?.({ type: 'plan', steps: [{ id: 'repo', label: `Add ${choice.name} worktree (${plan.describe})`, status: 'running' }] });
+      try {
+        await G.addWorktree(cwd, target, plan);
+        const start = (await G.gitOk(target, ['rev-parse', 'HEAD'])).trim();
+        const out = await patchWorkspace(this.root, key, (x) => {
+          x.repos.push({ name: choice.name, path: rc.path, branch: plan.branch, base, detached: !!choice.detached, startCommit: start });
+        });
+        progress?.({ type: 'step', index: 0, id: 'repo', status: 'done' });
+        progress?.({ type: 'done', ok: true, logFile: log.file });
+        return out;
+      } catch (e) {
+        await G.forgetMissingWorktree(cwd, target).catch((x) => log(`couldn’t remove the worktree ${target}: ${(x as Error).message}`));
+        if (newBranch && (await G.git(cwd, ['rev-parse', `refs/heads/${newBranch}`])).stdout.trim() === startAt) {
+          await G.git(cwd, ['branch', '-D', newBranch]);
+          log(`deleted branch ${newBranch}, which Treeyard created`);
+        }
+        const error = (e as Error).message;
+        progress?.({ type: 'step', index: 0, id: 'repo', status: 'failed', error });
+        progress?.({ type: 'done', ok: false, error, logFile: log.file });
+        throw e;
+      }
     });
-    progress?.({ type: 'step', index: 0, id: 'repo', status: 'done' });
-    progress?.({ type: 'done', ok: true, logFile: log.file });
-    return out;
   }
 
   // ---------- remove ----------
@@ -1015,7 +1066,7 @@ export class Project {
     const unpushedList: Array<{ repo: string; count: number }> = [];
     for (const r of [w.root, ...w.repos]) {
       const p = r.name === ROOT ? w.path : join(w.path, r.path);
-      if (!(await exists(p))) continue;
+      if (!(await exists(join(p, '.git')))) continue;
       const ch = await G.changes(p, r.name === ROOT ? this.ownFiles(w) : []);
       const detached = (await G.currentBranch(p)) === null;
       if (detached) {
@@ -1042,7 +1093,11 @@ export class Project {
   }
 
   private async stackVolumes(w: WorkspaceRecord): Promise<string[]> {
-    const r = await run(['docker', 'volume', 'ls', '--filter', `label=com.docker.compose.project=${this.stackName(w.key)}`, '--format', '{{.Name}}']).catch(() => null);
+    return this.volumesOf(this.stackName(w.key));
+  }
+
+  private async volumesOf(stack: string): Promise<string[]> {
+    const r = await run(['docker', 'volume', 'ls', '--filter', `label=com.docker.compose.project=${stack}`, '--format', '{{.Name}}']).catch(() => null);
     return r && r.code === 0 ? r.stdout.split('\n').filter(Boolean) : [];
   }
 
@@ -1067,15 +1122,12 @@ export class Project {
     else if (existing && existing.op === 'create' && !opts.resume) {
       const w = await this.record(key);
       if (w.status === 'creating' && journalAlive(existing)) throw new Error(`${key} is still being created by process ${existing.pid}`);
+      await this.assertClean(key);
       j = newJournal('remove', this.config.name, key, this.removeSteps(w));
     } else {
       if (opts.resume) throw new Error(`Nothing to resume: ${key} has no unfinished removal`);
       const w = await this.record(key);
-      const plan = await this.removePlan(key);
-      if (plan.dirty.length)
-        throw new Error(
-          `Can’t remove ${key}: uncommitted changes. Commit, stash or discard them first (submodule pointers in the root are ignored):\n${plan.dirty.flatMap((d) => d.changes.map((c) => `  ${c.code} ${d.repo === ROOT ? '' : d.repo + '/'}${c.file}`)).join('\n')}`,
-        );
+      await this.assertClean(key);
       j = newJournal('remove', this.config.name, key, this.removeSteps(w));
     }
     await saveJournal(j);
@@ -1092,6 +1144,15 @@ export class Project {
       progress?.({ type: 'done', ok: false, error: (e as Error).message, logFile: log.file });
       throw e;
     }
+  }
+
+  /** Refuses before any step runs, so `down --volumes` never happens for a removal that later steps would stop. */
+  private async assertClean(key: string): Promise<void> {
+    const plan = await this.removePlan(key);
+    if (plan.dirty.length)
+      throw new Error(
+        `Can’t remove ${key}: uncommitted changes. Commit, stash or discard them first (submodule pointers in the root are ignored):\n${plan.dirty.flatMap((d) => d.changes.map((c) => `  ${c.code} ${d.repo === ROOT ? '' : d.repo + '/'}${c.file}`)).join('\n')}`,
+      );
   }
 
   private async prepareRootRemoval(w: WorkspaceRecord, log: Logger): Promise<void> {
@@ -1200,29 +1261,27 @@ export class Project {
   // ---------- stack commands ----------
 
   async start(key: string, opts: { cache?: boolean; force?: boolean } = {}, onLine?: (l: string) => void): Promise<string[]> {
-    let w = await this.record(key);
-    await this.assertTrusted(w);
-    if (opts.cache !== undefined && opts.cache !== w.cache)
-      w = await patchWorkspace(this.root, key, (x) => {
-        x.cache = opts.cache!;
-      });
-    const log = await makeLogger(this.config.name, key, 'start', onLine ? (e) => e.type === 'log' && onLine(e.line) : undefined);
-    claim(key, 'start');
-    try {
-      return await this.startStack(w, log, { force: opts.force });
-    } finally {
-      busyOps.delete(key);
-    }
+    return holding(key, 'start', async () => {
+      let w = await this.readyRecord(key);
+      await this.assertTrusted(w);
+      if (opts.cache !== undefined && opts.cache !== w.cache)
+        w = await patchWorkspace(this.root, key, (x) => {
+          x.cache = opts.cache!;
+        });
+      const log = await makeLogger(this.config.name, key, 'start', onLine ? (e) => e.type === 'log' && onLine(e.line) : undefined);
+      return this.startStack(w, log, { force: opts.force });
+    });
   }
 
   async stop(key: string, onLine?: (l: string) => void): Promise<void> {
-    assertIdle(key);
-    const w = await this.record(key);
-    const c = (await this.configOf(w, false)).config;
-    const ref = this.stackRef(w, c);
-    await this.stopHosts(w, onLine);
-    const r = await C.compose(ref, ['stop'], { onLine: onLine ? (l) => onLine(l) : undefined });
-    if (r.code !== 0) throw new Error(`docker compose stop failed: ${r.stderr.trim().split('\n').pop()}`);
+    return holding(key, 'stop', async () => {
+      const w = await this.readyRecord(key);
+      const c = (await this.configOf(w, false)).config;
+      const ref = this.stackRef(w, c);
+      await this.stopHosts(w, onLine);
+      const r = await C.compose(ref, ['stop'], { onLine: onLine ? (l) => onLine(l) : undefined });
+      if (r.code !== 0) throw new Error(`docker compose stop failed: ${r.stderr.trim().split('\n').pop()}`);
+    });
   }
 
   async touch(key: string): Promise<void> {
@@ -1336,29 +1395,26 @@ export class Project {
   /** Runs a named command from `commands`; `test` also records the result, like `ty test`. */
   async runCommand(key: string, name: string, args: string[], onLine: (l: string) => void, signal?: AbortSignal): Promise<{ ok: boolean; code: number; summary?: string }> {
     if (name === 'test') return this.test(key, args.join(' '), onLine, signal, args);
-    const w = await this.record(key);
-    const c = await this.trustedConfig(w);
-    if (!c.commands?.[name]) throw new Error(`No command "${name}" in treeyard.config.ts; commands: ${Object.keys(c.commands ?? {}).join(', ') || 'none'}`);
-    const blocker = this.commandBlocker(w, c, name);
-    if (blocker) throw new Error(`${name} ${blocker}`);
-    claim(key, name);
-    try {
+    return holding(key, name, async () => {
+      const w = await this.readyRecord(key);
+      const c = await this.trustedConfig(w);
+      if (!c.commands?.[name]) throw new Error(`No command "${name}" in treeyard.config.ts; commands: ${Object.keys(c.commands ?? {}).join(', ') || 'none'}`);
+      const blocker = this.commandBlocker(w, c, name);
+      if (blocker) throw new Error(`${name} ${blocker}`);
       const r = await this.runStep(w, c, name, onLine, args, signal);
       await this.touch(key);
       return { ok: r.code === 0 && !signal?.aborted, code: r.code };
-    } finally {
-      busyOps.delete(key);
-    }
+    });
   }
 
   async test(key: string, pattern: string, onLine: (l: string) => void, signal?: AbortSignal, args?: string[]): Promise<{ ok: boolean; code: number; summary: string }> {
-    const w = await this.record(key);
-    const c = await this.trustedConfig(w);
-    if (!c.commands?.test) throw new Error('No test command in treeyard.config.ts (set `commands: { test: { run: [...] } }`)');
-    const blocker = this.commandBlocker(w, c, 'test');
-    if (blocker) throw new Error(`Tests ${blocker}; add its repo with ty add-repo`);
     claim(key, 'test');
     try {
+      const w = await this.readyRecord(key);
+      const c = await this.trustedConfig(w);
+      if (!c.commands?.test) throw new Error('No test command in treeyard.config.ts (set `commands: { test: { run: [...] } }`)');
+      const blocker = this.commandBlocker(w, c, 'test');
+      if (blocker) throw new Error(`Tests ${blocker}; add its repo with ty add-repo`);
       const r = await this.runStep(w, c, 'test', onLine, args ?? (pattern ? [pattern] : []), signal);
       const cancelled = signal?.aborted ?? false;
       const summary = cancelled ? 'cancelled' : summarizeTests(r.stdout + '\n' + r.stderr, r.code === 0);
@@ -1374,11 +1430,11 @@ export class Project {
   }
 
   async check(key: string, onLine: (l: string) => void, signal?: AbortSignal): Promise<{ ok: boolean; results: Array<{ repo: string; name: string; ok: boolean; ms: number }> }> {
-    const w = await this.record(key);
-    const c = await this.trustedConfig(w);
-    const results: Array<{ repo: string; name: string; ok: boolean; ms: number }> = [];
     claim(key, 'check');
     try {
+      const w = await this.readyRecord(key);
+      const c = await this.trustedConfig(w);
+      const results: Array<{ repo: string; name: string; ok: boolean; ms: number }> = [];
       if (c.compose) {
         const t0 = Date.now();
         try {
@@ -1414,11 +1470,11 @@ export class Project {
    * ("reset to seed"), otherwise runs the seed command and saves a snapshot for next time.
    */
   async seed(key: string, onLine: (l: string) => void, opts: { fresh?: boolean } = {}): Promise<'restored' | 'seeded'> {
-    const w = await this.record(key);
-    const c = await this.trustedConfig(w);
-    if (!c.commands?.seed && !this.activeSnapshots(w, c).length) throw new Error('No seed command in treeyard.config.ts (set `commands: { seed: … }`)');
     claim(key, 'seed');
     try {
+      const w = await this.readyRecord(key);
+      const c = await this.trustedConfig(w);
+      if (!c.commands?.seed && !this.activeSnapshots(w, c).length) throw new Error('No seed command in treeyard.config.ts (set `commands: { seed: … }`)');
       if (!opts.fresh && w.cache && this.activeSnapshots(w, c).length) {
         await this.restoreShared(w, c, onLine, true);
         const after = await this.record(key);
@@ -1524,13 +1580,13 @@ export class Project {
   /** Saves every volume of the stack under a name, pausing the stack while it copies. */
   async saveSnapshot(key: string, name: string, onLine: (l: string) => void = () => {}): Promise<void> {
     if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) throw new Error('Use a lowercase snapshot name of letters, digits and dashes');
-    const w = await this.record(key);
-    const c = await this.trustedConfig(w);
-    const ref = this.stackRef(w, c);
-    const vols = await this.stackVolumes(w);
-    if (!vols.length) throw new Error(`${key} has no volumes to snapshot; start its stack first`);
     claim(key, 'snapshot');
     try {
+      const w = await this.readyRecord(key);
+      const c = await this.trustedConfig(w);
+      const ref = this.stackRef(w, c);
+      const vols = await this.stackVolumes(w);
+      if (!vols.length) throw new Error(`${key} has no volumes to snapshot; start its stack first`);
       const wasRunning = (await C.ps(ref)).filter((x) => x.state === 'running').map((x) => x.service);
       await C.composeOk(ref, ['stop']);
       try {
@@ -1563,13 +1619,13 @@ export class Project {
   }
 
   async restoreSnapshot(key: string, name: string, onLine: (l: string) => void = () => {}): Promise<void> {
-    const w = await this.record(key);
-    const c = await this.trustedConfig(w);
-    const ref = this.stackRef(w, c);
-    const vols = (await snapshotVolumes({ [LABEL.project]: c.name, [LABEL.key]: w.key, [SNAP_LABEL.kind]: 'workspace-snapshot', [SNAP_LABEL.name]: name })).filter((v) => v.name === name);
-    if (!vols.length) throw new Error(`${key} has no snapshot "${name}"`);
     claim(key, 'restore');
     try {
+      const w = await this.readyRecord(key);
+      const c = await this.trustedConfig(w);
+      const ref = this.stackRef(w, c);
+      const vols = (await snapshotVolumes({ [LABEL.project]: c.name, [LABEL.key]: w.key, [SNAP_LABEL.kind]: 'workspace-snapshot', [SNAP_LABEL.name]: name })).filter((v) => v.name === name);
+      if (!vols.length) throw new Error(`${key} has no snapshot "${name}"`);
       const wasRunning = (await C.ps(ref)).filter((x) => x.state === 'running').map((x) => x.service);
       await C.composeOk(ref, ['stop']);
       try {
@@ -1589,10 +1645,12 @@ export class Project {
   }
 
   async removeSnapshot(key: string, name: string): Promise<void> {
-    const w = await this.record(key);
-    const vols = (await snapshotVolumes({ [LABEL.project]: this.config.name, [LABEL.key]: w.key, [SNAP_LABEL.kind]: 'workspace-snapshot' })).filter((v) => v.name === name);
-    if (!vols.length) throw new Error(`${key} has no snapshot "${name}"`);
-    for (const v of vols) await removeVolume(v.volume);
+    return holding(key, 'snapshot', async () => {
+      const w = await this.readyRecord(key);
+      const vols = (await snapshotVolumes({ [LABEL.project]: this.config.name, [LABEL.key]: w.key, [SNAP_LABEL.kind]: 'workspace-snapshot' })).filter((v) => v.name === name);
+      if (!vols.length) throw new Error(`${key} has no snapshot "${name}"`);
+      for (const v of vols) await removeVolume(v.volume);
+    });
   }
 
   async logs(key: string, service: string | undefined, opts: { follow?: boolean; tail?: number }, onLine: (l: string) => void, signal?: AbortSignal): Promise<number> {
@@ -1611,7 +1669,7 @@ export class Project {
   }
 
   async setRuntime(key: string, service: string, runtime: Runtime): Promise<WorkspaceRecord> {
-    const w = await this.record(key);
+    const w = await this.readyRecord(key);
     const c = (await this.configOf(w, false)).config;
     const s = c.compose?.services?.[service];
     if (!s) throw new Error(`Unknown service "${service}"`);
@@ -1636,7 +1694,7 @@ export class Project {
 
   /** Moves one of the workspace's host ports to another free port in its block. */
   async setPort(key: string, env: string, port: number): Promise<WorkspaceRecord> {
-    const w = await this.record(key);
+    const w = await this.readyRecord(key);
     const c = (await this.configOf(w, false)).config;
     const offsets = portOffsets(c);
     if (!(env in offsets)) throw new Error(`Unknown port "${env}"; ports: ${Object.keys(offsets).join(', ')}`);
@@ -1657,6 +1715,7 @@ export class Project {
   }
 
   async setCache(key: string, cache: boolean): Promise<WorkspaceRecord> {
+    await this.readyRecord(key);
     return patchWorkspace(this.root, key, (x) => {
       x.cache = cache;
     });
@@ -1730,7 +1789,7 @@ export class Project {
     const hostAlive: Record<string, boolean> = {};
     for (const [svc, proc] of Object.entries(w.hosts ?? {})) hostAlive[svc] = await isOurs(proc);
     let state: WorkspaceState = !hasStack ? 'none' : containers.some((x) => x.state === 'running') || Object.values(hostAlive).some(Boolean) ? 'running' : 'stopped';
-    if (busyOps.has(w.key) || (j && journalAlive(j) && j.pid !== process.pid && j.steps.some((s) => s.status === 'running'))) state = 'busy';
+    if (busyOps.has(w.key) || (j && Project.heldElsewhere(j))) state = 'busy';
     if (w.status === 'creating' || w.status === 'failed' || w.status === 'removing') {
       if (!(j && journalAlive(j) && j.steps.some((s) => s.status === 'running')) && !busyOps.has(w.key)) state = w.status === 'creating' ? 'failed' : w.status;
       else state = 'busy';
