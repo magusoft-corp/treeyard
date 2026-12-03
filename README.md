@@ -34,6 +34,16 @@ npx ty doctor
 Commit `treeyard.config.ts`, your Treeyard compose file and the updated `package.json` and lock file.
 Every command below works as `npx ty …`, `pnpm ty …` or `yarn ty …`.
 
+Each release is also on GitHub, as `@magusoft-corp/treeyard` in GitHub Packages and as a package file on the [releases page](https://github.com/magusoft-corp/treeyard/releases) with a build provenance attestation.
+GitHub Packages needs a token with `read:packages`, even for public packages:
+
+```sh
+echo "@magusoft-corp:registry=https://npm.pkg.github.com" >> .npmrc
+npm install -D treeyard@npm:@magusoft-corp/treeyard    # keeps the name treeyard, so imports and ty stay the same
+```
+
+Check a downloaded package file with `gh attestation verify treeyard-<version>.tgz --repo magusoft-corp/treeyard`.
+
 ## Quick start
 
 ```sh
@@ -159,6 +169,8 @@ Write a compose file for workspace stacks (it can extend your main one) with the
 - No `container_name`, and no fixed `name` on volumes or networks, so each workspace gets its own.
 - No `external` volumes or networks, and no `network_mode: host`.
 - Bind mounts stay inside the workspace (for example `./services/web:/app`), except paths listed in `readOnlyMounts`, mounted `:ro`.
+  The same goes for `file:` secrets and configs; build contexts stay inside the workspace.
+- No `privileged`, `devices` or `cap_add`, no `pid`, `ipc` or `uts: host`, and no `network_mode: container:…`; share a namespace with another service through `service:<name>`.
 
 Treeyard runs each stack as compose project `ty-<name>-<key>` with the root worktree as project directory, and adds labels marking its containers and volumes as owned by Treeyard.
 
@@ -300,7 +312,7 @@ A project install gives each project its own `ty ui`.
 
 Treeyard isolates stacks for testing; it is not a sandbox.
 
-- The UI binds 127.0.0.1, requires a random session token (exchanged for an `HttpOnly`, `SameSite=Strict` cookie), checks the `Host` and `Origin` headers against DNS rebinding and cross-site requests, and sends a strict content security policy.
+- The UI binds 127.0.0.1, requires a random session token that the page keeps in its own tab and sends as a header (never a cookie, which the browser would also send to other servers on 127.0.0.1), checks the `Host` and `Origin` headers against DNS rebinding and cross-site requests, and sends a strict content security policy.
 - Commands run as argument lists, never shell strings.
 - Every published port binds 127.0.0.1; the compose check rejects anything else.
 - A stack that mounts the Docker socket lets code in a workspace reach the host: workspaces separate agents' data, not their privileges.
@@ -344,6 +356,10 @@ npm run typecheck
 
 Docker tests skip where Docker is missing; the browser test needs Chromium (`npx playwright-core install chromium`).
 State goes to `~/.treeyard`; set `TREEYARD_HOME` to use another folder.
+
+To release, bump `version` in `package.json`, commit, and push a matching tag (`git tag v0.2.0 && git push origin v0.2.0`).
+The release workflow tests the package, attaches it to a GitHub release with a provenance attestation and publishes it to GitHub Packages; with an `NPM_TOKEN` secret it also publishes to npm with provenance, which the machine service's update check requires.
+A version with a prerelease suffix (`v0.2.0-beta.1`) goes to the `beta` tag.
 
 ## License
 
