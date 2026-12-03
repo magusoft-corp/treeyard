@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import * as C from './compose.js';
 import { limits, portOffsets } from './config.js';
 import { run, runOk, which } from './exec.js';
-import { exists, readJson, writeJsonAtomic } from './fsutil.js';
+import { exists, readJson, updateJson, writeJsonAtomic } from './fsutil.js';
 import { gitVersion, versionAtLeast } from './git.js';
 import { ownedImages } from './images.js';
 import { removeVolume, SNAP_LABEL, snapshotVolumes, volumeSize } from './snapshots.js';
@@ -48,9 +48,8 @@ export async function readSettings(): Promise<Settings> {
 }
 
 export async function writeSettings(patch: Partial<Settings>): Promise<Settings> {
-  const s = { ...(await readSettings()), ...patch };
-  await writeJsonAtomic(paths.settings(), s);
-  return s;
+  const s = await updateJson<Partial<Settings>>(paths.settings(), {}, (cur) => ({ updateCheck: true, channel: 'stable', ...cur, ...patch }));
+  return s as Settings;
 }
 
 // ---------- main stack ----------
@@ -315,11 +314,32 @@ export interface UpdateInfo {
   source?: string;
 }
 
-function semverGt(a: string, b: string): boolean {
-  const pa = a.split(/[.-]/);
-  const pb = b.split(/[.-]/);
-  for (let i = 0; i < 3; i++) if (Number(pa[i]) !== Number(pb[i])) return Number(pa[i]) > Number(pb[i]);
-  return pa.length < pb.length ? false : pa.length > pb.length ? false : a > b;
+const SEMVER = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/** Semver precedence: negative when a < b, 0 when equal, positive when a > b. Build metadata is ignored. */
+export function semverCompare(a: string, b: string): number {
+  const ma = SEMVER.exec(a.trim());
+  const mb = SEMVER.exec(b.trim());
+  if (!ma || !mb) throw new Error(`Not a version: ${ma ? b : a}`);
+  for (let i = 1; i <= 3; i++) if (Number(ma[i]) !== Number(mb[i])) return Number(ma[i]) - Number(mb[i]);
+  if (!ma[4] || !mb[4]) return ma[4] ? -1 : mb[4] ? 1 : 0;
+  const pa = ma[4].split('.');
+  const pb = mb[4].split('.');
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if (pa[i] === undefined) return -1;
+    if (pb[i] === undefined) return 1;
+    const na = /^\d+$/.test(pa[i]);
+    const nb = /^\d+$/.test(pb[i]);
+    if (na && nb) {
+      if (Number(pa[i]) !== Number(pb[i])) return Number(pa[i]) - Number(pb[i]);
+    } else if (na !== nb) return na ? -1 : 1;
+    else if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+export function semverGt(a: string, b: string): boolean {
+  return semverCompare(a, b) > 0;
 }
 
 /** Asks the project's npm registry (private registries honoured) for the newest version; sends nothing about the project. */
@@ -347,7 +367,7 @@ export async function checkUpdate(p: Project | null, force = false, mode: 'proje
       await writeJsonAtomic(paths.updateCache(), { at: Date.now(), latest, channel: s.channel });
     } else error = /E404|404 Not Found/.test(r.stderr) ? 'Your npm registry has no published treeyard yet' : 'Can’t reach the npm registry, so Treeyard can’t check for updates';
   }
-  const newer = !!latest && semverGt(latest, current);
+  const newer = !!latest && SEMVER.test(latest) && semverGt(latest, current);
   let command: string | undefined;
   if (newer && mode === 'machine') command = from ? `ty service update --from ${from}` : `ty service update ${latest}`;
   else if (newer && from) command = `npm install -D ${from}`;
@@ -360,12 +380,20 @@ export async function checkUpdate(p: Project | null, force = false, mode: 'proje
 }
 
 /**
- * How a newer version would rewrite this project's treeyard.config.ts, asked of that version itself
- * (fetched by npm with install scripts off; nothing in the project changes).
+ * How a newer version would rewrite this project's treeyard.config.ts, asked of that version itself. The version
+ * runs only from an install made the verified way (registry provenance checked, install scripts off), or from the
+ * configured update file; nothing in the project changes.
  */
 export async function previewMigration(p: Project, version: string): Promise<{ applied: Array<{ id: string; describe: string }>; diff: Array<{ t: string; s: string }>; error?: string }> {
-  if (!/^\d+\.\d+\.\d+/.test(version)) throw new Error('Expected a version like 1.2.3');
-  const r = await run(['npm', 'exec', '--yes', '--ignore-scripts', `--package=treeyard@${version}`, '--', 'ty', 'migrate', '--check', '--json'], { cwd: p.root, timeoutMs: 120_000 }).catch((e: Error) => ({ code: 1, stdout: '', stderr: e.message }));
+  if (!SEMVER.test(version) || version.startsWith('v')) throw new Error('Expected a version like 1.2.3');
+  const S = await import('./service.js');
+  let r: { code: number; stdout: string; stderr: string };
+  try {
+    const cli = await S.verifiedCli(version, await updateSource(), () => {});
+    r = await run([process.execPath, cli, 'migrate', '--check', '--json', '--cwd', p.root], { timeoutMs: 60_000 });
+  } catch (e) {
+    r = { code: 1, stdout: '', stderr: (e as Error).message };
+  }
   const line = r.stdout.split('\n').find((l) => l.startsWith('{'));
   if (!line) return { applied: [], diff: [], error: `Couldn’t ask ${version}: ${(r.stderr || r.stdout).trim().split('\n').pop()}` };
   const j = JSON.parse(line);

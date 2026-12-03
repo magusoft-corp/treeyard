@@ -1,13 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, symlink, writeFile, copyFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, symlink, unlink, writeFile, copyFile } from 'node:fs/promises';
 import { homedir, platform, tmpdir, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { run, runOk, which } from './exec.js';
-import { exists, readJson, writeJsonAtomic } from './fsutil.js';
+import { ensureDir, exists, pidAlive, readJson, updateJson, writeJsonAtomic } from './fsutil.js';
 import { paths } from './paths.js';
 import { pinnedVersion } from './projects.js';
-import { readSettings } from './machine.js';
+import { packageFileVersion, readSettings, semverCompare } from './machine.js';
 
 export const SERVICE_PORT = 7700;
 export const SERVICE_NAME = 'treeyard';
@@ -57,8 +57,7 @@ export async function serviceState(): Promise<ServiceState> {
   const s = await readJson<ServiceState | null>(paths.service(), null);
   if (s?.token) return s;
   const fresh = { port: SERVICE_PORT, token: randomBytes(24).toString('hex') };
-  await writeJsonAtomic(paths.service(), fresh);
-  await chmod(paths.service(), 0o600);
+  await writeJsonAtomic(paths.service(), fresh, { mode: 0o600 });
   return fresh;
 }
 
@@ -72,9 +71,7 @@ export async function history(): Promise<HistoryEntry[]> {
 }
 
 async function addHistory(e: HistoryEntry): Promise<void> {
-  const h = await history();
-  h.unshift(e);
-  await writeJsonAtomic(paths.updateHistory(), h.slice(0, 30));
+  await updateJson<HistoryEntry[]>(paths.updateHistory(), [], (h) => [e, ...h].slice(0, 30));
 }
 
 export async function previousVersion(): Promise<string | null> {
@@ -101,7 +98,7 @@ export function unitFile(): string {
 /** The service always runs `current`, so switching versions is a symlink change and a restart. */
 export function unitText(): string {
   const cli = join(paths.current(), 'node_modules', 'treeyard', 'dist', 'cli.js');
-  const args = [process.execPath, cli, 'ui', '--machine', '--no-open'];
+  const args = [process.execPath, cli, 'ui', '--machine', '--no-open', '--quiet'];
   const env = `TREEYARD_HOME=${paths.home()}`;
   if (platform() === 'darwin') {
     const x = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -168,15 +165,89 @@ export function runningPackageDir(): string {
   return fileURLToPath(new URL('../../', import.meta.url));
 }
 
+/** The repository every registry release of Treeyard must be built from, per its provenance attestation. */
+export const PINNED_REPO = 'https://github.com/magusoft-corp/treeyard';
+const PACKAGE = 'treeyard';
+const ORIGIN_FILE = '.treeyard-origin.json';
+
+export interface InstallOrigin {
+  /** `registry`: signatures and provenance verified. `local`: from a package file or folder, unverified. */
+  origin: 'registry' | 'local';
+  id: string;
+  source?: string;
+  at: string;
+}
+
+export async function installOrigin(version: string): Promise<InstallOrigin | null> {
+  return readJson<InstallOrigin | null>(join(paths.versions(), version, ORIGIN_FILE), null).catch(() => null);
+}
+
+function normalizeRepo(uri: string): string {
+  return uri
+    .trim()
+    .replace(/^git\+/, '')
+    .replace(/^(https?:\/\/[^@]+)@.*$/, '$1')
+    .replace(/\.git$/, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+interface Dist {
+  integrity?: string;
+  attestations?: { url?: string; provenance?: { predicateType?: string } };
+}
+
+/**
+ * Checks a release's SLSA provenance statement (from the registry's attestation bundle): it must describe this
+ * exact package file and name Treeyard's pinned repository as the source. Returns that repository.
+ * Signatures themselves are verified by `npm audit signatures`.
+ */
+export function checkProvenance(dist: Dist, bundle: unknown, name: string, version: string): string {
+  if (!dist.attestations?.url || !dist.attestations.provenance?.predicateType?.startsWith('https://slsa.dev/provenance/')) throw new Error(`${name}@${version} has no provenance attestation`);
+  const list = ((bundle as { attestations?: unknown[] })?.attestations ?? []) as Array<{ predicateType?: string; bundle?: { dsseEnvelope?: { payload?: string; payloadType?: string } } }>;
+  const prov = list.find((a) => a.predicateType?.startsWith('https://slsa.dev/provenance/'));
+  const env = prov?.bundle?.dsseEnvelope;
+  if (!env?.payload || env.payloadType !== 'application/vnd.in-toto+json') throw new Error(`${name}@${version}'s attestation bundle has no SLSA provenance statement`);
+  const st = JSON.parse(Buffer.from(env.payload, 'base64').toString('utf8')) as {
+    predicateType?: string;
+    subject?: Array<{ name?: string; digest?: Record<string, string> }>;
+    predicate?: {
+      buildDefinition?: { externalParameters?: { workflow?: { repository?: string } }; resolvedDependencies?: Array<{ uri?: string }> };
+      invocation?: { configSource?: { uri?: string } };
+    };
+  };
+  if (!st.predicateType?.startsWith('https://slsa.dev/provenance/')) throw new Error(`${name}@${version}'s provenance statement isn't SLSA provenance`);
+  const purl = `pkg:npm/${name.replace(/^@/, '%40')}@${version}`;
+  const sha512 = dist.integrity?.startsWith('sha512-') ? Buffer.from(dist.integrity.slice(7), 'base64').toString('hex') : null;
+  if (!st.subject?.some((x) => x.name === purl && (!sha512 || x.digest?.sha512 === sha512))) throw new Error(`${name}@${version}'s provenance describes a different package`);
+  const p = st.predicate ?? {};
+  const repos = [p.buildDefinition?.externalParameters?.workflow?.repository, ...(p.buildDefinition?.resolvedDependencies ?? []).map((d) => d.uri), p.invocation?.configSource?.uri].filter((x): x is string => !!x);
+  if (!repos.length) throw new Error(`${name}@${version}'s provenance names no source repository`);
+  const bad = repos.find((r) => normalizeRepo(r) !== normalizeRepo(PINNED_REPO));
+  if (bad) throw new Error(`${name}@${version} was built from ${bad}, not ${PINNED_REPO}`);
+  return PINNED_REPO;
+}
+
+async function verifyRegistryProvenance(version: string, cwd: string): Promise<void> {
+  const v = await runOk(['npm', 'view', `${PACKAGE}@${version}`, 'dist', '--json'], { cwd, timeoutMs: 30_000 });
+  const dist = JSON.parse(v) as Dist;
+  if (!dist.attestations?.url) throw new Error(`${PACKAGE}@${version} has no provenance attestation`);
+  const r = await fetch(dist.attestations.url, { signal: AbortSignal.timeout(30_000) });
+  if (!r.ok) throw new Error(`Can't fetch the provenance attestation of ${PACKAGE}@${version}: HTTP ${r.status}`);
+  checkProvenance(dist, await r.json(), PACKAGE, version);
+}
+
 /**
  * Installs a version next to the others, with install scripts off. From the registry, the package's signatures
- * and provenance attestation are verified (npm audit signatures) before it can be used.
+ * are verified (npm audit signatures) and its provenance attestation must name Treeyard's pinned repository.
+ * The version `current` points to is never replaced.
  */
-export async function installVersion(spec: { version?: string; source?: string }, log: (l: string) => void): Promise<string> {
+export async function installVersion(spec: { version?: string; source?: string; allowCurrent?: boolean }, log: (l: string) => void): Promise<string> {
   let tarball: string | null = null;
   let tmp: string | null = null;
-  if (spec.source || !spec.version) {
-    const src = spec.source ?? runningPackageDir();
+  const local = !!spec.source || !spec.version;
+  const src = spec.source ?? runningPackageDir();
+  if (local) {
     if (src.endsWith('.tgz')) tarball = src;
     else {
       tmp = await mkdtemp(join(tmpdir(), 'treeyard-pack-'));
@@ -184,29 +255,50 @@ export async function installVersion(spec: { version?: string; source?: string }
       tarball = join(tmp, (JSON.parse(out) as Array<{ filename: string }>)[0].filename);
     }
   }
+  await ensureDir(paths.home());
+  const stage = await mkdtemp(join(paths.home(), 'versions-stage-'));
   try {
-    await mkdir(paths.home(), { recursive: true });
-    const stage = await mkdtemp(join(paths.home(), 'versions-stage-'));
     await writeFile(join(stage, 'package.json'), JSON.stringify({ name: 'treeyard-machine', private: true }) + '\n');
-    log(`installing ${tarball ? basename(tarball) : `treeyard@${spec.version}`} with install scripts off`);
-    await runOk(['npm', 'install', '--prefix', stage, '--ignore-scripts', '--no-audit', '--no-fund', '--omit', 'dev', tarball ?? `treeyard@${spec.version}`], { timeoutMs: 10 * 60_000 });
-    const version = JSON.parse(await readFile(join(stage, 'node_modules', 'treeyard', 'package.json'), 'utf8')).version as string;
-    if (!tarball) {
+    log(`installing ${tarball ? basename(tarball) : `${PACKAGE}@${spec.version}`} with install scripts off`);
+    await runOk(['npm', 'install', '--prefix', stage, '--ignore-scripts', '--no-audit', '--no-fund', '--omit', 'dev', tarball ?? `${PACKAGE}@${spec.version}`], { timeoutMs: 10 * 60_000 });
+    const version = JSON.parse(await readFile(join(stage, 'node_modules', PACKAGE, 'package.json'), 'utf8')).version as string;
+    if (!local) {
       log('verifying registry signatures and the provenance attestation');
       const v = await run(['npm', 'audit', 'signatures'], { cwd: stage, timeoutMs: 120_000 });
-      if (v.code !== 0) {
-        await rm(stage, { recursive: true, force: true });
-        throw new Error(`Signature or provenance check failed for treeyard@${version}: ${(v.stderr || v.stdout).trim().split('\n').slice(-3).join(' ')}`);
-      }
+      if (v.code !== 0) throw new Error(`Signature or provenance check failed for ${PACKAGE}@${version}: ${(v.stderr || v.stdout).trim().split('\n').slice(-3).join(' ')}`);
+      await verifyRegistryProvenance(version, stage).catch((e: Error) => {
+        throw new Error(`Provenance check failed for ${PACKAGE}@${version}: ${e.message}`);
+      });
+      log(`provenance verified: built from ${PINNED_REPO}`);
     } else log('installed from a local package; registry provenance checks do not apply');
+    if (version === (await currentMachineVersion())) {
+      if (spec.allowCurrent) {
+        log(`${version} is already installed and running; kept as it is`);
+        return version;
+      }
+      throw new Error(`${version} is the version the machine service runs now; it isn't replaced`);
+    }
+    const origin: InstallOrigin = { origin: local ? 'local' : 'registry', id: randomBytes(8).toString('hex'), source: local ? src : undefined, at: new Date().toISOString() };
+    await writeFile(join(stage, ORIGIN_FILE), JSON.stringify(origin) + '\n');
     const dest = join(paths.versions(), version);
     await mkdir(paths.versions(), { recursive: true });
     await rm(dest, { recursive: true, force: true });
     await rename(stage, dest);
     return version;
   } finally {
+    await rm(stage, { recursive: true, force: true });
     if (tmp) await rm(tmp, { recursive: true, force: true });
   }
+}
+
+/** The installed CLI of a version that came through the verified path (or from the configured update file). */
+export async function verifiedCli(version: string, source: string | null, log: (l: string) => void): Promise<string> {
+  if (version === (await currentMachineVersion())) return cliOf(version);
+  const o = await installOrigin(version);
+  const fromFile = source ? await packageFileVersion(source).then((v) => v === version, () => false) : false;
+  if (o?.origin === 'registry' || (fromFile && o?.origin === 'local' && o.source === source)) return cliOf(version);
+  await installVersion(fromFile ? { source: source! } : { version }, log);
+  return cliOf(version);
 }
 
 /** Runs the installed version on its own: it must report its version and load every registered project. */
@@ -233,7 +325,9 @@ async function writeUnit(): Promise<void> {
 }
 
 export async function installService(opts: { source?: string; version?: string }, log: (l: string) => void): Promise<{ version: string; url: string }> {
-  const version = await installVersion(opts, log);
+  await ensureDir(paths.home());
+  await chmod(paths.home(), 0o700);
+  const version = await installVersion({ ...opts, allowCurrent: true }, log);
   await healthCheck(version, log);
   await switchTo(version);
   await addHistory({ version, at: new Date().toISOString(), status: 'installed' });
@@ -293,12 +387,9 @@ export async function runningOperations(): Promise<string[]> {
   const files = await readdir(dir).catch(() => [] as string[]);
   const out: string[] = [];
   for (const f of files) {
-    const j = await readJson<{ op: string; key: string; pid: number; steps: Array<{ status: string }> } | null>(join(dir, f), null);
+    const j = await readJson<{ op: string; key: string; pid: number; started?: string; steps: Array<{ status: string }> } | null>(join(dir, f), null).catch(() => null);
     if (!j || j.pid === process.pid || !j.steps.some((s) => s.status === 'running')) continue;
-    try {
-      process.kill(j.pid, 0);
-      out.push(`${j.op} of ${j.key}`);
-    } catch {}
+    if (pidAlive(j.pid, j.started)) out.push(`${j.op} of ${j.key}`);
   }
   return out;
 }
@@ -334,7 +425,25 @@ export async function configChanges(version: string, roots: string[]): Promise<C
  * First half of an update: verify and install next to the current version, health-check it, and collect the
  * config diff it would make in each project. Nothing switches yet.
  */
-export async function prepareUpdate(target: string, opts: { source?: string }, log: (l: string) => void, roots: string[]): Promise<PreparedUpdate> {
+interface Prepared {
+  version: string;
+  id: string;
+}
+
+/**
+ * Whether an installed version may be used without installing it again: one verified from the registry, or, when
+ * switching to what the last prepare staged, that exact install.
+ */
+async function reusable(version: string, allowPrepared: boolean): Promise<boolean> {
+  if (!(await exists(cliOf(version)))) return false;
+  const o = await installOrigin(version);
+  if (o?.origin === 'registry') return true;
+  if (!allowPrepared || !o) return false;
+  const p = await readJson<Prepared | null>(paths.updatePrepared(), null).catch(() => null);
+  return p?.version === version && p.id === o.id;
+}
+
+export async function prepareUpdate(target: string, opts: { source?: string; reusePrepared?: boolean }, log: (l: string) => void, roots: string[]): Promise<PreparedUpdate> {
   const busy = await runningOperations();
   if (busy.length) throw new Error(`Waiting for quiet: ${busy.join(', ')} is in progress. Stacks keep running either way; try again when it finishes`);
   const current = (await currentMachineVersion()) ?? JSON.parse(await readFile(join(runningPackageDir(), 'package.json'), 'utf8')).version;
@@ -342,7 +451,7 @@ export async function prepareUpdate(target: string, opts: { source?: string }, l
     const out = await projectsOutOfRange(roots, target);
     if (out.length) throw new Error(`Blocked: ${out.join(', ')} would be outside ${target}’s range. Update those projects’ pins first`);
   }
-  const installed = opts.source || !(await exists(cliOf(target))) ? await installVersion({ version: opts.source ? undefined : target, source: opts.source }, log) : target;
+  const installed = !opts.source && (await reusable(target, !!opts.reusePrepared)) ? target : await installVersion(opts.source ? { source: opts.source } : { version: target }, log);
   try {
     const out = await projectsOutOfRange(roots, installed);
     if (out.length) throw new Error(`Blocked: ${out.join(', ')} would be outside ${installed}’s range. Update those projects’ pins first`);
@@ -352,6 +461,8 @@ export async function prepareUpdate(target: string, opts: { source?: string }, l
     await addHistory({ version: installed, at: new Date().toISOString(), status: 'failed' });
     throw e;
   }
+  const o = await installOrigin(installed);
+  if (o) await writeJsonAtomic(paths.updatePrepared(), { version: installed, id: o.id } satisfies Prepared);
   const changes = await configChanges(installed, roots);
   if (changes.length) log(`${installed} migrates the config of ${changes.map((c) => c.name).join(', ')}`);
   return { version: installed, current, breaking: breaking(current, installed), changes };
@@ -362,8 +473,8 @@ export async function prepareUpdate(target: string, opts: { source?: string }, l
  * registry, switch over and restart. A breaking version or a config change needs `ack`; the previous version
  * stays for rollback, and nothing switches on failure.
  */
-export async function machineUpdate(target: string, opts: { ack?: boolean; source?: string }, log: (l: string) => void, roots: string[]): Promise<PreparedUpdate> {
-  const prep = await prepareUpdate(target, opts, log, roots);
+export async function machineUpdate(target: string, opts: { ack?: boolean; source?: string; registryOnly?: boolean }, log: (l: string) => void, roots: string[]): Promise<PreparedUpdate> {
+  const prep = await prepareUpdate(target, { source: opts.source, reusePrepared: !opts.source && !opts.registryOnly }, log, roots);
   if ((prep.breaking || prep.changes.length) && !opts.ack) {
     const what = [prep.breaking ? `${prep.version} may break configs written for ${prep.current}` : '', prep.changes.length ? `it migrates treeyard.config.ts in ${prep.changes.map((c) => c.name).join(', ')}` : ''].filter(Boolean).join(', and ');
     throw Object.assign(new Error(`Confirm first: ${what}. Read the release notes and the config diff`), { prepared: prep });
@@ -373,6 +484,7 @@ export async function machineUpdate(target: string, opts: { ack?: boolean; sourc
     log('backed up the registry; the new version reads the current format');
   }
   await switchTo(prep.version);
+  await unlink(paths.updatePrepared()).catch(() => {});
   await addHistory({ version: prep.version, at: new Date().toISOString(), status: 'installed' });
   log(`switched to ${prep.version}; ${prep.current} stays installed for rollback`);
   if (prep.changes.length) log(`run \`ty migrate\` in ${prep.changes.map((c) => c.root).join(', ')} and commit the result`);
@@ -405,9 +517,9 @@ export async function autoUpdate(log: (l: string) => void, roots: string[], busy
   const candidates = Object.keys(times)
     .filter((v) => parseVersion(v) && isPatch(current, v) && !v.includes('-'))
     .filter((v) => Date.now() - Date.parse(times[v]) >= 3 * 86400_000)
-    .sort((a, b) => parseVersion(b)![2] - parseVersion(a)![2]);
+    .sort((a, b) => semverCompare(b, a));
   if (!candidates.length || busy()) return null;
-  await machineUpdate(candidates[0], {}, log, roots);
+  await machineUpdate(candidates[0], { registryOnly: true }, log, roots);
   return candidates[0];
 }
 

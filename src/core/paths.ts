@@ -23,4 +23,5 @@ export const paths = {
   current: () => join(treeyardHome(), 'current'),
   updateLog: (v: string) => join(treeyardHome(), 'logs', `update-${v}.log`),
   updateHistory: () => join(treeyardHome(), 'update-history.json'),
+  updatePrepared: () => join(treeyardHome(), 'update-prepared.json'),
 };

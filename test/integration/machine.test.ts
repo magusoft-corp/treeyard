@@ -4,8 +4,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { Project } from '../../src/core/project.js';
 import { addProject, listProjects } from '../../src/core/projects.js';
-import { breaking, compatible, currentMachineVersion, healthCheck, installService, isPatch, machineRollback, machineUpdate, prepareUpdate, previousVersion, runningOperations, unitFile } from '../../src/core/service.js';
-import { readSettings, writeSettings } from '../../src/core/machine.js';
+import { breaking, compatible, currentMachineVersion, healthCheck, installOrigin, installService, installVersion, isPatch, machineRollback, machineUpdate, prepareUpdate, previousVersion, runningOperations, unitFile } from '../../src/core/service.js';
+import { previewMigration, readSettings, writeSettings } from '../../src/core/machine.js';
 import { serve } from '../../src/ui/server.js';
 import { fakeRelease, fixture, gitOnlyConfig, REPO } from '../helpers.js';
 
@@ -60,6 +60,12 @@ describe('machine service', () => {
     expect(readFileSync(unitFile(), 'utf8')).toMatch(process.platform === 'darwin' ? /<string>ui<\/string><string>--machine<\/string><string>--no-open<\/string>/ : /ui --machine --no-open/);
     expect(logs.join('\n')).toMatch(/health check passed/);
 
+    // A package reporting the running version never replaces the live install.
+    const live = await installOrigin(version);
+    expect(live?.origin).toBe('local');
+    await expect(installVersion({ source: fakeRelease(version) }, log)).rejects.toThrow(/is the version the machine service runs now/);
+    expect((await installOrigin(version))?.id).toBe(live?.id);
+
     const p = await Project.open(main);
     await addProject(p.root, p.name);
     writeFileSync(join(main, 'package.json'), JSON.stringify({ devDependencies: { treeyard: `^${version}` } }));
@@ -77,6 +83,26 @@ describe('machine service', () => {
     // With no project in the way it still needs the breaking change confirmed, and stays staged until then.
     await expect(machineUpdate('', { source: minorRelease }, log, [])).rejects.toThrow(/Confirm first: .* may break configs/);
     expect(await currentMachineVersion()).toBe(version);
+
+    // The staged minor came from a local file: a registry update to that version installs (and verifies) it
+    // from the registry instead of reusing it.
+    const offline = { npm_config_registry: process.env.npm_config_registry, npm_config_fetch_retries: process.env.npm_config_fetch_retries };
+    process.env.npm_config_registry = 'http://127.0.0.1:9/';
+    process.env.npm_config_fetch_retries = '0';
+    try {
+      logs.length = 0;
+      await expect(machineUpdate(minor, { ack: true, registryOnly: true }, log, [])).rejects.toThrow();
+      expect(logs.join('\n')).toContain(`installing treeyard@${minor}`);
+      logs.length = 0;
+      await expect(prepareUpdate(minor, {}, log, [])).rejects.toThrow();
+      expect(logs.join('\n')).toContain(`installing treeyard@${minor}`);
+      // Previews never fetch and run registry code outside the verified install path.
+      await expect(previewMigration(await Project.open(main), `${minor} --foo`)).rejects.toThrow(/Expected a version/);
+      expect((await previewMigration(await Project.open(main), minor)).error).toMatch(/Couldn’t ask/);
+    } finally {
+      for (const [k, v] of Object.entries(offline)) if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     expect(await currentMachineVersion()).toBe(version);
 
     writeFileSync(join(process.env.TREEYARD_HOME!, 'registry.json'), JSON.stringify({ format: 1, workspaces: [] }));
@@ -85,6 +111,13 @@ describe('machine service', () => {
     expect(prep).toMatchObject({ version: patch, current: version, breaking: false });
     expect(prep.changes.map((c) => c.applied.map((a) => a.id))).toEqual([['commands-from-test-and-seed']]);
     expect(prep.changes[0].diff.some((l) => l.t === '+' && l.s.trim() === 'commands: {')).toBe(true);
+    process.env.TREEYARD_UPDATE_FROM = release;
+    try {
+      const preview = await previewMigration(p, patch);
+      expect(preview.applied.map((a) => a.id)).toEqual(['commands-from-test-and-seed']);
+    } finally {
+      delete process.env.TREEYARD_UPDATE_FROM;
+    }
     expect(await currentMachineVersion()).toBe(version);
     await expect(machineUpdate(patch, {}, log, roots)).rejects.toThrow(/Confirm first: it migrates treeyard\.config\.ts in/);
     await machineUpdate(patch, { ack: true }, log, roots);
@@ -113,7 +146,7 @@ describe('machine service', () => {
       const call = async (path: string, body?: unknown) => {
         const r = await fetch(`http://127.0.0.1:${ui.port}${path}`, {
           method: body ? 'POST' : 'GET',
-          headers: { cookie: `ty_session=${ui.token}`, 'content-type': 'application/json' },
+          headers: { 'x-ty-token': ui.token, 'content-type': 'application/json' },
           body: body ? JSON.stringify(body) : undefined,
         });
         return { status: r.status, json: (await r.json()) as Record<string, unknown> };
@@ -130,6 +163,17 @@ describe('machine service', () => {
       expect(refused.status).toBe(409);
       expect(String(refused.json.error)).toMatch(/pins treeyard .*outside this machine service/);
       expect((await call(`/api/plan?project=${st.projects[0].id}`, { key: 'X-1' })).status).toBe(200);
+
+      writeFileSync(join(b.main, 'package.json'), JSON.stringify({ devDependencies: { treeyard: version } }));
+      expect((await call(`/api/plan?project=${idB}`, { key: 'X-1' })).status).toBe(200);
+
+      const c = fixture({ config: gitOnlyConfig('tmachc' + Math.random().toString(36).slice(2, 6)) });
+      process.env.TREEYARD_HOME = a.home;
+      const pc = await Project.open(c.main);
+      const added = await addProject(pc.root, pc.name);
+      const later = await call(`/api/state?project=${added.id}`);
+      expect(later.status).toBe(200);
+      expect((later.json as { project: { name: string } }).project.name).toBe(pc.name);
     } finally {
       await ui.close();
     }

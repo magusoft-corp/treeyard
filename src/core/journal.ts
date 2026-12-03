@@ -1,7 +1,7 @@
-import { appendFile, mkdir, unlink } from 'node:fs/promises';
+import { appendFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { paths } from './paths.js';
-import { readJson, writeJsonAtomic } from './fsutil.js';
+import { ensureDir, ownStart, pidAlive, readJson, writeJsonAtomic } from './fsutil.js';
 
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'undone';
 
@@ -19,6 +19,8 @@ export interface Journal {
   project: string;
   key: string;
   pid: number;
+  /** Start time of process `pid`, so a pid reused by another program (after a reboot) isn't taken as alive. */
+  started?: string;
   startedAt: string;
   steps: JournalStep[];
   /** Everything needed to rebuild the plan on resume. */
@@ -55,18 +57,12 @@ export async function clearJournal(project: string, key: string): Promise<void> 
 }
 
 export function journalAlive(j: Journal): boolean {
-  if (j.pid === process.pid) return true;
-  try {
-    process.kill(j.pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
+  return pidAlive(j.pid, j.started);
 }
 
 export async function makeLogger(project: string, key: string, op: string, progress?: Progress): Promise<Logger> {
   const dir = paths.logs(project, key);
-  await mkdir(dir, { recursive: true });
+  await ensureDir(dir);
   const file = join(dir, `${op}.log`);
   let chain = Promise.resolve();
   const log = ((line: string) => {
@@ -95,6 +91,7 @@ export class StepFailed extends Error {
 export async function runSteps<C>(journal: Journal, defs: StepDef<C>[], ctx: C, log: Logger, progress?: Progress, signal?: AbortSignal): Promise<void> {
   const file = paths.journal(journal.project, journal.key);
   journal.pid = process.pid;
+  journal.started = ownStart() ?? undefined;
   const save = () => writeJsonAtomic(file, journal);
   progress?.({ type: 'plan', steps: journal.steps.map(({ id, label, status }) => ({ id, label, status })) });
   for (let i = 0; i < journal.steps.length; i++) {
@@ -154,6 +151,7 @@ export function newJournal(op: Journal['op'], project: string, key: string, defs
     project,
     key,
     pid: process.pid,
+    started: ownStart() ?? undefined,
     startedAt: new Date().toISOString(),
     steps: defs.map((d) => ({ id: d.id, label: d.label, status: 'pending' })),
     input,
