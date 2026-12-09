@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+
 jobs:
   release:
     runs-on: ubuntu-24.04
@@ -57,3 +60,56 @@ jobs:
         run: |
           echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > ~/.npmrc
           npm publish "${{ steps.pack.outputs.file }}" --provenance --access public --tag "$([[ "$GITHUB_REF_NAME" == *-* ]] && echo beta || echo latest)"
+
+  desktop:
+    name: desktop (${{ matrix.os }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux x64: AppImage and .deb. macOS arm64: .dmg.
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Package
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for v in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do [ -n "${!v}" ] || unset "$v"; done
+          extra=()
+          if [ "$RUNNER_OS" = macOS ]; then
+            if [ -z "${CSC_LINK:-}" ]; then
+              # No certificate: sign ad hoc, because an arm64 Mac refuses to start unsigned code.
+              extra+=(-c.mac.identity=- -c.mac.notarize=false)
+            elif [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
+              extra+=(-c.mac.notarize=false)
+            fi
+          fi
+          npx electron-builder --publish never "${extra[@]}"
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            dist-desktop/*.AppImage
+            dist-desktop/*.deb
+            dist-desktop/*.dmg
+      - name: Upload to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          gh release upload "$GITHUB_REF_NAME" dist-desktop/*.AppImage dist-desktop/*.deb dist-desktop/*.dmg --clobber

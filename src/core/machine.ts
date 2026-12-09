@@ -30,6 +30,12 @@ export interface Settings {
   autoUpdate?: boolean;
   /** Take updates from this package file instead of the npm registry (offline or air-gapped machines). */
   updateFrom?: string;
+  /** Accept connections from other machines on the network, with the network link's own token. */
+  network?: boolean;
+  /** With `network`: also forward the host ports of running stacks to the network. */
+  networkPorts?: boolean;
+  /** Extra host names other machines may use to reach this one (a DNS alias, a Tailscale name). */
+  networkHosts?: string[];
 }
 
 /** A package file to update from, set by TREEYARD_UPDATE_FROM or `updateFrom` in ~/.treeyard/config.json. */
@@ -308,6 +314,8 @@ export interface UpdateInfo {
   checked: boolean;
   error?: string;
   command?: string;
+  /** The desktop app: the release page with the new installer. */
+  download?: string;
   breaking?: boolean;
   notes?: string;
   /** Package file the update comes from, when not the registry. */
@@ -350,7 +358,8 @@ export async function checkUpdate(p: Project | null, force = false, mode: 'proje
   const cache = await readJson<{ at: number; latest: string; channel: string } | null>(paths.updateCache(), null);
   let latest: string | null = null;
   let error: string | undefined;
-  const from = await updateSource();
+  const desktop = !!process.env.TREEYARD_DESKTOP;
+  const from = desktop ? null : await updateSource();
   if (from) {
     try {
       latest = await packageFileVersion(from);
@@ -358,7 +367,24 @@ export async function checkUpdate(p: Project | null, force = false, mode: 'proje
       error = `Can’t read the update file ${from}: ${(e as Error).message.split('\n')[0]}`;
     }
   } else if (!force && cache && cache.channel === s.channel && Date.now() - cache.at < 12 * 3600_000) latest = cache.latest;
-  else {
+  else if (desktop) {
+    try {
+      const api = 'https://api.github.com/repos/magusoft-corp/treeyard/releases';
+      const r = await fetch(s.channel === 'beta' ? `${api}?per_page=30` : `${api}/latest`, { headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(10_000) });
+      if (!r.ok && r.status !== 404) throw new Error(`GitHub answered ${r.status}`);
+      const body: unknown = r.ok ? await r.json() : [];
+      const tags = (Array.isArray(body) ? body : [body])
+        .filter((x) => !x.draft)
+        .map((x) => String(x.tag_name).replace(/^v/, ''))
+        .filter((t) => SEMVER.test(t))
+        .sort(semverCompare);
+      latest = tags[tags.length - 1] ?? null;
+      if (latest) await writeJsonAtomic(paths.updateCache(), { at: Date.now(), latest, channel: s.channel });
+      else error = 'Treeyard has no published release yet';
+    } catch {
+      error = 'Can’t reach GitHub, so Treeyard can’t check for updates';
+    }
+  } else {
     const tag = s.channel === 'beta' ? 'beta' : 'latest';
     const r = await run(['npm', 'view', `treeyard@${tag}`, 'version', '--json'], { cwd: p?.root, timeoutMs: 10_000 }).catch((e: Error) => ({ code: 1, stdout: '', stderr: e.message }));
     if (r.code === 0 && r.stdout.trim()) {
@@ -369,14 +395,16 @@ export async function checkUpdate(p: Project | null, force = false, mode: 'proje
   }
   const newer = !!latest && SEMVER.test(latest) && semverGt(latest, current);
   let command: string | undefined;
-  if (newer && mode === 'machine') command = from ? `ty service update --from ${from}` : `ty service update ${latest}`;
+  if (desktop) command = undefined;
+  else if (newer && mode === 'machine') command = from ? `ty service update --from ${from}` : `ty service update ${latest}`;
   else if (newer && from) command = `npm install -D ${from}`;
   else if (newer && p) {
     const ty = await p.ty();
     command = ty.startsWith('pnpm') ? `pnpm add -D treeyard@${latest}` : ty.startsWith('yarn') ? `yarn add -D treeyard@${latest}` : ty.startsWith('bun') ? `bun add -d treeyard@${latest}` : `npm install -D treeyard@${latest}`;
   }
   const brk = !!latest && newer && !(Number(current.split('.')[0]) === Number(latest.split('.')[0]) && (Number(current.split('.')[0]) > 0 || current.split('.')[1] === latest.split('.')[1]));
-  return { current, latest, newer, channel: s.channel, checked: true, error, command, breaking: brk, notes: latest ? `https://github.com/magusoft-corp/treeyard/releases/tag/v${latest}` : undefined, source: from ?? undefined };
+  const notes = latest ? `https://github.com/magusoft-corp/treeyard/releases/tag/v${latest}` : undefined;
+  return { current, latest, newer, channel: s.channel, checked: true, error, command, download: desktop && newer ? notes : undefined, breaking: brk, notes, source: from ?? undefined };
 }
 
 /**

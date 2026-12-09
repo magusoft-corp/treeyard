@@ -6,6 +6,8 @@ services:
     environment:
       REDIS_URL: redis://cache:6379
     command: ["node", "--inspect=0.0.0.0:9229", "server.js"]
+    # The image holds the dependencies; the code comes from this workspace's worktree.
+    volumes: ["./services/api:/app:ro"]
     ports: ["127.0.0.1:${API_PORT}:3000", "127.0.0.1:${API_DEBUG_PORT}:9229"]
     depends_on: [cache]
     healthcheck:
@@ -27,6 +29,7 @@ services:
     image: ${API_IMAGE}
     init: true
     command: ["node", "worker.js"]
+    volumes: ["./services/api:/app:ro"]
     environment:
       REDIS_URL: redis://cache:6379
     depends_on: [cache]

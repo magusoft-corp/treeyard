@@ -1,0 +1,36 @@
+appId: com.magusoft.treeyard
+productName: Treeyard
+copyright: Copyright © Magusoft
+# The ty command imports dist/cli.js from the app running as Node, which can't read inside an asar archive.
+asar: false
+npmRebuild: false
+directories:
+  output: dist-desktop
+  buildResources: build
+files:
+  - dist/**/*.js
+  - ui/**/*
+  - desktop/**/*
+  - package.json
+  - LICENSE
+extraMetadata:
+  main: desktop/main.js
+  desktopName: treeyard.desktop
+artifactName: Treeyard-${version}-${os}-${arch}.${ext}
+linux:
+  target:
+    - target: AppImage
+      arch: x64
+    - target: deb
+      arch: x64
+  executableName: treeyard
+  syncDesktopName: true
+  category: Development
+  maintainer: Magusoft
+  synopsis: One git worktree set and one isolated Docker Compose stack per task
+mac:
+  target:
+    - target: dmg
+      arch: arm64
+  category: public.app-category.developer-tools
+  hardenedRuntime: true

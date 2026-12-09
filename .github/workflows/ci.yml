@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Only the desktop job needs Electron, and electron-builder fetches its own copy.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+
 jobs:
   test:
     name: ${{ matrix.os }}
@@ -69,3 +73,57 @@ jobs:
           cache: npm
       - run: npm ci && npm run build
       - run: scripts/service-smoke.sh
+
+  desktop:
+    name: desktop packages (${{ matrix.os }})
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux x64: AppImage and .deb. macOS arm64: .dmg, signed ad hoc.
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Package
+        env:
+          # electron-builder skips signing on pull requests, and an arm64 Mac won't start unsigned code.
+          CSC_FOR_PULL_REQUEST: 'true'
+        run: |
+          extra=()
+          [ "$RUNNER_OS" != macOS ] || extra+=(-c.mac.identity=- -c.mac.notarize=false)
+          npx electron-builder --publish never "${extra[@]}"
+      - name: The installed .deb starts with its sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ./dist-desktop/*.deb xvfb libfuse2t64
+          scripts/desktop-smoke.sh xvfb-run -a /opt/Treeyard/treeyard
+      - name: The AppImage starts
+        if: runner.os == 'Linux'
+        run: |
+          chmod +x dist-desktop/*.AppImage
+          # AppArmor on Ubuntu 24.04 stops the sandbox of an AppImage, and the AppImage then starts without it by itself.
+          scripts/desktop-smoke.sh xvfb-run -a dist-desktop/*.AppImage
+      - name: The app from the DMG starts
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil attach dist-desktop/*.dmg -nobrowse -mountpoint "$RUNNER_TEMP/dmg"
+          ditto "$RUNNER_TEMP/dmg/Treeyard.app" "$RUNNER_TEMP/Treeyard.app"
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          codesign --verify --verbose=2 "$RUNNER_TEMP/Treeyard.app"
+          scripts/desktop-smoke.sh "$RUNNER_TEMP/Treeyard.app/Contents/MacOS/Treeyard"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: treeyard-desktop-${{ matrix.os }}
+          path: |
+            dist-desktop/*.AppImage
+            dist-desktop/*.deb
+            dist-desktop/*.dmg
+          retention-days: 14

@@ -195,6 +195,126 @@ export default defineConfig({
     console.log(`${ok} Wrote treeyard.config.ts. Describe your repos and services, then run ty doctor.`);
   });
 
+/** Shows the plan of a new workspace, then creates it; shared by `ty add` and `ty review`. */
+async function createWorkspace(p: Project, input: CreateInput, o: { trust?: boolean; dryRun?: boolean; verbose?: boolean; keep?: boolean }): Promise<void> {
+  const key = input.key;
+  let plan = await p.plan(input);
+  if (!plan.trusted && plan.trustRef && !o.dryRun) {
+    await ensureTrusted(p, undefined, o.trust, plan.trustRef);
+    plan = await p.plan(input);
+  }
+  console.log(`${c.bold(plan.key)} ${c.dim(`→ ${plan.folder}`)}`);
+  for (const r of [plan.root, ...plan.repos]) console.log(`  ${r.name.padEnd(12)} ${r.branch ?? '(detached)'}  ${c.dim(r.error ?? r.describe)}`);
+  if (plan.services.length || plan.hostServices.length)
+    console.log(`  ${'stack'.padEnd(12)} ${plan.stack}${plan.block ? ` · ports ${plan.block.lo}–${plan.block.hi} on 127.0.0.1` : ' · internal only'}${plan.memoryNeeded ? c.dim(` · about ${plan.memoryNeeded} GB`) : ''}`);
+  else console.log(c.dim('  Root only: no stack starts; add a repo later with ty add-repo.'));
+  let problems = plan.problems;
+  if (o.dryRun && !plan.trusted) {
+    console.log(c.yellow(`! ${problems[0]}`));
+    problems = problems.slice(1);
+  }
+  if (problems.length) fail(`Can’t create yet:\n  ${problems.join('\n  ')}`);
+  if (plan.memoryNeeded && input.start !== false) {
+    const m = await memory();
+    const free = (m.limit - m.used) / 1024 ** 3;
+    if (m.limit && plan.memoryNeeded > free) console.log(c.yellow(`! Needs about ${plan.memoryNeeded.toFixed(1)} GB of Docker memory; ${free.toFixed(1)} GB free. Stop another stack first, or it may not start.`));
+  }
+  if (o.dryRun) {
+    console.log(c.dim('\nSteps:'));
+    plan.steps.forEach((s, i) => console.log(c.dim(`  ${i + 1}. ${s}`)));
+    return;
+  }
+  console.log('');
+  const t0 = Date.now();
+  await p.create(input, progressPrinter(!!o.verbose)).catch((e) => handleCreateFailure(p, key, e, o));
+  console.log(`\n${ok} ${c.bold(key)} is ready in ${Math.round((Date.now() - t0) / 1000)} s.`);
+  const env = await p.env(key);
+  for (const [n, u] of Object.entries(env.urls)) console.log(`  ${n.padEnd(12)} ${u}`);
+  for (const s of (await p.status(key, { git: false })).services.filter((x) => x.hostCommand)) console.log(`  ${s.name} on the host: ${c.cyan(s.hostCommand!)}`);
+  console.log(c.dim(`  cd ${env.root}`));
+}
+
+program
+  .command('review')
+  .description('create a workspace from a pull request link or a branch: every repo that has the branch gets it checked out')
+  .argument('<pr-or-branch>', 'pull request link, #12, api#12, or a branch name')
+  .argument('[repos...]', 'only these repos (default: every repo that has the branch)')
+  .option('-k, --key <key>', 'workspace key (default: the ticket in the branch name, or PR-<number>)')
+  .option('-t, --title <title>', 'title shown in the UI (default: the pull request title)')
+  .option('--run <service=runtime...>', 'docker, host or off per service', collect)
+  .option('--with <services...>', 'turn on optional services', collect)
+  .option('--no-ports', 'internal only: no port block, no host ports')
+  .option('--no-cache', 'build images for this workspace only')
+  .option('--no-start', 'create worktrees and config without starting the stack')
+  .option('--keep', 'on failure keep the finished steps instead of rolling back')
+  .option('--trust', 'trust the project’s hooks and compose files without asking')
+  .option('--dry-run', 'show the plan without changing anything')
+  .option('-v, --verbose', 'print command output')
+  .action(async (query: string, only: string[], o) => {
+    const p = await project();
+    try {
+      const { reviewTarget } = await import('./core/pulls.js');
+      const t = await reviewTarget(p, query);
+      for (const w of t.warnings) console.log(c.yellow(`! ${w}`));
+      if (t.workspace && !o.key) fail(`${t.branch} is already checked out in the workspace ${t.workspace}; update it with \`ty pull ${t.workspace}\``);
+      const unknown = only.filter((n) => !t.repos.some((r) => r.name === n));
+      if (unknown.length) fail(`Unknown repo ${unknown.join(', ')}; this project has ${t.repos.map((r) => r.name).join(', ')}`);
+      const missing = only.filter((n) => !t.repos.find((r) => r.name === n)?.available);
+      if (missing.length) fail(`${missing.join(', ')} has no checkout in the main project; run \`git submodule update --init\` there first`);
+      const key = normalizeKey(o.key ?? t.key);
+      if (!key) fail(`Can’t make a workspace key from “${t.branch}”; pass one with --key`);
+      const picked = t.repos.filter((r) => r.available && (only.length ? only.includes(r.name) : r.hasBranch));
+      for (const r of t.repos) console.log(`  ${r.name.padEnd(12)} ${r.hasBranch ? r.branch : c.dim('no such branch')}${r.pr ? `  #${r.pr.number} ${r.pr.state} · ${r.pr.checks}  ${c.dim(r.pr.url)}` : ''}`);
+      const choice = (r: (typeof t.repos)[number]) => (r.hasBranch ? { branch: r.branch, base: r.base, detached: r.detached } : { detached: true, base: r.base });
+      const root = t.repos[0];
+      await createWorkspace(
+        p,
+        {
+          key,
+          title: o.title ?? (t.title || undefined),
+          root: picked.includes(root) ? choice(root) : { detached: true, base: root.base },
+          repos: picked.filter((r) => r !== root).map((r) => ({ name: r.name, ...choice(r) })),
+          runtimes: parsePairs(o.run, '--run') as Record<string, Runtime>,
+          optional: o.with ?? [],
+          ports: o.ports,
+          cache: o.cache === false ? false : undefined,
+          start: o.start,
+        },
+        o,
+      );
+    } catch (e) {
+      fail(e);
+    }
+  });
+
+program
+  .command('pulls')
+  .description('open pull requests of the root and every repo, one line per branch (through the GitHub CLI)')
+  .option('--json')
+  .action(async (o) => {
+    const p = await project();
+    const { listPulls } = await import('./core/pulls.js');
+    const r = await listPulls(p).catch(fail);
+    if (o.json) return console.log(JSON.stringify(r, null, 2));
+    if (!r.gh) fail('gh isn’t on your PATH; install the GitHub CLI and run `gh auth login`');
+    for (const e of r.errors) console.log(c.yellow(`! ${e}`));
+    for (const g of r.groups) console.log(`${g.branch.padEnd(40)} ${g.pulls.map((x) => `${x.repo}#${x.number}`).join(' ').padEnd(24)} ${g.title}${g.workspace ? c.green(`  (workspace ${g.workspace})`) : ''}`);
+    if (r.errors.length && !r.groups.length) process.exit(1);
+    if (!r.groups.length) console.log('No open pull requests.');
+  });
+
+program
+  .command('pull')
+  .description('bring a workspace up to date with what was pushed to its branches (fast-forward only)')
+  .argument('<key>')
+  .action(async (key: string) => {
+    const p = await project();
+    const { pullUpdates } = await import('./core/pulls.js');
+    const r = await pullUpdates(p, normalizeKey(key)).catch(fail);
+    for (const x of r) console.log(`${x.repo.padEnd(12)} ${x.ok ? x.result : c.red(x.result)}`);
+    if (r.some((x) => !x.ok)) process.exit(1);
+  });
+
 program
   .command('add')
   .description('create a workspace: root worktree, repo worktrees, port block and stack')
@@ -239,40 +359,7 @@ program
         cache: o.cache === false ? false : undefined,
         start: o.start,
       };
-      let plan = await p.plan(input);
-      if (!plan.trusted && plan.trustRef && !o.dryRun) {
-        await ensureTrusted(p, undefined, o.trust, plan.trustRef);
-        plan = await p.plan(input);
-      }
-      console.log(`${c.bold(plan.key)} ${c.dim(`→ ${plan.folder}`)}`);
-      for (const r of [plan.root, ...plan.repos]) console.log(`  ${r.name.padEnd(12)} ${r.branch ?? '(detached)'}  ${c.dim(r.error ?? r.describe)}`);
-      if (plan.services.length || plan.hostServices.length)
-        console.log(`  ${'stack'.padEnd(12)} ${plan.stack}${plan.block ? ` · ports ${plan.block.lo}–${plan.block.hi} on 127.0.0.1` : ' · internal only'}${plan.memoryNeeded ? c.dim(` · about ${plan.memoryNeeded} GB`) : ''}`);
-      else console.log(c.dim('  Root only: no stack starts; add a repo later with ty add-repo.'));
-      let problems = plan.problems;
-      if (o.dryRun && !plan.trusted) {
-        console.log(c.yellow(`! ${problems[0]}`));
-        problems = problems.slice(1);
-      }
-      if (problems.length) fail(`Can’t create yet:\n  ${problems.join('\n  ')}`);
-      if (plan.memoryNeeded && input.start !== false) {
-        const m = await memory();
-        const free = (m.limit - m.used) / 1024 ** 3;
-        if (m.limit && plan.memoryNeeded > free) console.log(c.yellow(`! Needs about ${plan.memoryNeeded.toFixed(1)} GB of Docker memory; ${free.toFixed(1)} GB free. Stop another stack first, or it may not start.`));
-      }
-      if (o.dryRun) {
-        console.log(c.dim('\nSteps:'));
-        plan.steps.forEach((s, i) => console.log(c.dim(`  ${i + 1}. ${s}`)));
-        return;
-      }
-      console.log('');
-      const t0 = Date.now();
-      await p.create(input, progressPrinter(o.verbose)).catch((e) => handleCreateFailure(p, key, e, o));
-      console.log(`\n${ok} ${c.bold(key)} is ready in ${Math.round((Date.now() - t0) / 1000)} s.`);
-      const env = await p.env(key);
-      for (const [n, u] of Object.entries(env.urls)) console.log(`  ${n.padEnd(12)} ${u}`);
-      for (const s of (await p.status(key, { git: false })).services.filter((x) => x.hostCommand)) console.log(`  ${s.name} on the host: ${c.cyan(s.hostCommand!)}`);
-      console.log(c.dim(`  cd ${env.root}`));
+      await createWorkspace(p, input, o);
     } catch (e) {
       fail(e);
     }
@@ -822,6 +909,7 @@ program
   .option('--no-open', 'don’t open a browser')
   .option('--machine', 'serve every registered project, as the machine service does')
   .option('--local', 'always run this project’s own UI, even when the machine service runs')
+  .option('--network', 'also accept other computers on the local network, with their own link (plain HTTP: trusted networks only)')
   .option('--health-check', 'load every registered project and exit (used before switching versions)')
   .option('--quiet', 'don’t print the session link (the machine service keeps it out of its log)')
   .action(async (o) => {
@@ -833,7 +921,7 @@ program
       if (o.open && (await which(opener))) spawnProc([opener, link]).on('error', () => {}).unref();
     };
     if (o.healthCheck) {
-      const ui = await serve(null, { port: 0, open: false, quiet: true, machine: true });
+      const ui = await serve(null, { port: 0, open: false, quiet: true, machine: true, network: false });
       const res = await fetch(`http://127.0.0.1:${ui.port}/api/state`, { headers: { 'x-ty-token': ui.token } });
       await ui.close();
       if (!res.ok && res.status !== 404) fail(`state returned ${res.status}`);
@@ -842,11 +930,11 @@ program
     }
     if (o.machine) {
       const st = await S.serviceState();
-      await serve(null, { port: o.port ? Number(o.port) : st.port, open: o.open, machine: true, token: st.token, quiet: !!o.quiet });
+      await serve(null, { port: o.port ? Number(o.port) : st.port, open: o.open, machine: true, token: st.token, quiet: !!o.quiet, network: o.network || undefined });
       return;
     }
     const p = await project();
-    if (!o.local) {
+    if (!o.local && !o.network) {
       const svc = await S.serviceStatus().catch(() => null);
       if (svc?.running && svc.url) {
         const pin = await P.pinnedVersion(p.root);
@@ -860,7 +948,7 @@ program
         console.log(c.yellow(`! The machine service runs ${svc.version}, outside this project’s ${pin.installed ?? pin.range}; using this project’s own copy. Upgrade the project or the service to share one UI.`));
       }
     }
-    await serve(p, { port: o.port ? Number(o.port) : 0, open: o.open });
+    await serve(p, { port: o.port ? Number(o.port) : 0, open: o.open, network: o.network || undefined });
   });
 
 const projectCmd = program.command('project').description('projects the machine service shows');
@@ -978,6 +1066,96 @@ service
     if (v !== 'on' && v !== 'off') fail(`Expected on or off, got "${v}"`);
     const s = await writeSettings({ autoUpdate: v === 'on' });
     console.log(`Automatic patch updates ${s.autoUpdate ? 'on' : 'off'}`);
+  });
+
+program
+  .command('mcp')
+  .description('serve Treeyard to AI agents over MCP (stdio); agents start this, see ty agents')
+  .action(async () => {
+    // stdout carries the protocol; anything else printed goes to stderr.
+    console.log = console.info = console.warn = console.error;
+    const { serveMcp } = await import('./mcp.js');
+    await serveMcp();
+  });
+
+const agents = program.command('agents').description('set Treeyard up as an MCP server in AI agents (Claude Code, Codex, Cursor…)');
+agents
+  .command('ls', { isDefault: true })
+  .description('supported agents: installed, set up, and the command they start')
+  .option('--json', 'print JSON')
+  .action(async (o) => {
+    const A = await import('./core/agents.js');
+    const current = A.detectCommand();
+    const rows = (await A.statuses()).map((s) => ({ s, ...A.rowState(s, current) }));
+    if (o.json) {
+      const out = rows.map(({ s, state, detail }) => ({ id: s.client.id, name: s.client.name, installed: s.installed, state, detail, config: s.config, command: s.registration.kind === 'registered' ? s.registration.command : null }));
+      return console.log(JSON.stringify({ command: current, agents: out }, null, 2));
+    }
+    const mark = { ready: ok, 'not-set-up': c.dim('·'), 'other-copy': c.yellow('!'), moved: c.yellow('!'), unreadable: no } as const;
+    for (const { s, state, detail } of rows) {
+      if (!s.installed && state !== 'unreadable') continue;
+      console.log(`${mark[state]} ${s.client.id.padEnd(16)} ${s.client.name.padEnd(20)} ${c.dim(detail)}`);
+    }
+    const missing = rows.filter((r) => !r.s.installed && r.state !== 'unreadable').map((r) => r.s.client.id);
+    if (missing.length) console.log(c.dim(`Not found: ${missing.join(', ')}`));
+    console.log(c.dim(current ? `Agents start: ${A.displayCommand(current)}` : 'Build Treeyard first (npm run build): no dist/cli.js to start'));
+    if (rows.some((r) => r.s.installed && A.pending(r.state))) console.log(`Set up with: ${c.cyan('ty agents add --all')}`);
+  });
+const pickAgents = async (ids: string[], all: boolean, keep: (s: import('./core/agents.js').Status) => boolean) => {
+  const A = await import('./core/agents.js');
+  if (all) return (await A.statuses()).filter(keep).map((s) => s.client);
+  if (!ids.length) fail('Name the agents (see ty agents ls) or pass --all');
+  return ids.map((id) => A.client(id) ?? fail(`Unknown agent "${id}"; run ty agents ls for the ids`));
+};
+agents
+  .command('add')
+  .alias('register')
+  .description('register Treeyard in these agents (their other settings and comments stay)')
+  .argument('[ids...]', 'agent ids from ty agents ls, e.g. claude-code codex')
+  .option('--all', 'every installed agent')
+  .action(async (ids: string[], o) => {
+    const A = await import('./core/agents.js');
+    const command = A.detectCommand() ?? fail('Build Treeyard first (npm run build): no dist/cli.js to start');
+    const env = A.currentEnv();
+    let failed = 0;
+    const done: string[] = [];
+    for (const cl of await pickAgents(ids, o.all, (s) => s.installed)) {
+      try {
+        const change = await A.register(cl, env, command);
+        done.push(cl.id);
+        console.log(`${ok} ${cl.name}: ${change === 'unchanged' ? 'already set up' : change === 'added' ? 'set up' : 'updated'} ${c.dim(A.tilde(cl.config(env)))}`);
+      } catch (e) {
+        failed++;
+        console.log(`${no} ${cl.name}: ${(e as Error).message}`);
+      }
+    }
+    await A.remember({ registered: done });
+    if (done.length) console.log(c.dim('Restart the agents to load Treeyard.'));
+    if (failed) process.exit(1);
+  });
+agents
+  .command('rm')
+  .alias('unregister')
+  .description('remove Treeyard from these agents; their other settings stay')
+  .argument('[ids...]', 'agent ids from ty agents ls')
+  .option('--all', 'every agent Treeyard is set up in')
+  .action(async (ids: string[], o) => {
+    const A = await import('./core/agents.js');
+    const env = A.currentEnv();
+    let failed = 0;
+    const removed: string[] = [];
+    for (const cl of await pickAgents(ids, o.all, (s) => s.registration.kind === 'registered')) {
+      try {
+        const change = await A.unregister(cl, env);
+        removed.push(cl.id);
+        console.log(`${ok} ${cl.name}: ${change === 'removed' ? 'removed' : 'wasn’t set up'}`);
+      } catch (e) {
+        failed++;
+        console.log(`${no} ${cl.name}: ${(e as Error).message}`);
+      }
+    }
+    await A.remember({ removed });
+    if (failed) process.exit(1);
   });
 
 program.addOption(new Option('--cwd <dir>').hideHelp());

@@ -130,6 +130,8 @@ export interface WorkspaceStatus {
 const ROOT = 'root';
 const busyOps = new Map<string, string>();
 
+const LAST_TEST_LINES = 2000;
+
 /** One operation per workspace at a time in this process; other processes are kept out by the journal. */
 function claim(key: string, op: string): void {
   const cur = busyOps.get(key);
@@ -208,6 +210,7 @@ export class Project {
 
   /** How to call ty in this project, for commands shown to people. */
   async ty(): Promise<string> {
+    if (process.env.TREEYARD_DESKTOP) return 'ty';
     if (await exists(join(this.root, 'pnpm-lock.yaml'))) return 'pnpm ty';
     if (await exists(join(this.root, 'yarn.lock'))) return 'yarn ty';
     if (await exists(join(this.root, 'bun.lockb')) || (await exists(join(this.root, 'bun.lock')))) return 'bunx ty';
@@ -261,7 +264,7 @@ export class Project {
   private async trustSource(target?: WorkspaceRecord | { ref: string }): Promise<{ read: Reader; config: TreeyardConfig }> {
     const main = this.loaded!;
     if (!target) return { read: fsReader(this.root), config: main.config };
-    const read: Reader =
+    const own: Reader =
       'ref' in target
         ? async (path) => {
             const r = await G.git(this.root, ['show', `${target.ref}:${path}`]);
@@ -271,11 +274,18 @@ export class Project {
           ? fsReader(target.path)
           : fsReader(this.root);
     // Only a config whose text is trusted (or unchanged) may be executed to learn its file list.
-    if (!('ref' in target)) {
-      const l = await this.configOf(target, false);
-      return { read, config: l.config };
-    }
-    return { read, config: main.config };
+    const config = 'ref' in target ? main.config : (await this.configOf(target, false)).config;
+    // What a branch lacks comes from the main checkout: its config when the branch has none, and the files
+    // that `files` copies in from it.
+    const fromMain = new Map<string, string>([[this.configRel, this.configRel]]);
+    for (const f of config.files ?? []) if (f.copy) fromMain.set(f.target, typeof f.copy === 'string' ? f.copy : f.target);
+    const mainRead = fsReader(this.root);
+    const read: Reader = async (path) => {
+      const text = await own(path);
+      const src = fromMain.get(path);
+      return text === '' && src ? mainRead(src) : text;
+    };
+    return { read, config };
   }
 
   async trustReview(target?: WorkspaceRecord | { ref: string }): Promise<TrustReview> {
@@ -1415,9 +1425,26 @@ export class Project {
       if (!c.commands?.test) throw new Error('No test command in treeyard.config.ts (set `commands: { test: { run: [...] } }`)');
       const blocker = this.commandBlocker(w, c, 'test');
       if (blocker) throw new Error(`Tests ${blocker}; add its repo with ty add-repo`);
-      const r = await this.runStep(w, c, 'test', onLine, args ?? (pattern ? [pattern] : []), signal);
+      const lines: string[] = [];
+      const r = await this.runStep(
+        w,
+        c,
+        'test',
+        (l) => {
+          lines.push(l);
+          if (lines.length > LAST_TEST_LINES) lines.shift();
+          onLine(l);
+        },
+        args ?? (pattern ? [pattern] : []),
+        signal,
+      );
       const cancelled = signal?.aborted ?? false;
       const summary = cancelled ? 'cancelled' : summarizeTests(r.stdout + '\n' + r.stderr, r.code === 0);
+      if (!cancelled) {
+        const dir = paths.logs(this.config.name, key);
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, 'last-test.log'), lines.join('\n') + '\n');
+      }
       if (!cancelled)
         await patchWorkspace(this.root, key, (x) => {
           x.lastTest = { pattern, ok: r.code === 0, summary, at: new Date().toISOString() };
@@ -1427,6 +1454,12 @@ export class Project {
     } finally {
       busyOps.delete(key);
     }
+  }
+
+  /** The output of the last finished test run, as the UI's Tests tab shows it. */
+  async lastTestOutput(key: string): Promise<string[]> {
+    const text = await readFile(join(paths.logs(this.config.name, key), 'last-test.log'), 'utf8').catch(() => '');
+    return text ? text.replace(/\n$/, '').split('\n') : [];
   }
 
   async check(key: string, onLine: (l: string) => void, signal?: AbortSignal): Promise<{ ok: boolean; results: Array<{ repo: string; name: string; ok: boolean; ms: number }> }> {

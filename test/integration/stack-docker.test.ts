@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Project } from '../../src/core/project.js';
 import { caches, evictCaches, housekeep, mainStack, orphans, pruneOrphan } from '../../src/core/machine.js';
@@ -73,6 +73,12 @@ describe.skipIf(!docker)('workspace stacks on Docker', () => {
     const lines: string[] = [];
     const t = await p.test('DOCK-1', 'test/health.test.js', (l) => lines.push(l));
     expect(t).toMatchObject({ ok: true, summary: '1 / 1 passed' });
+    expect(await p.lastTestOutput('DOCK-1')).toEqual(lines);
+    // The stack runs the worktree's code, so a test added there runs without a rebuild.
+    writeFileSync(join(w.path, 'services/api/test/new.test.js'), "import { test } from 'node:test';\ntest('new', () => { throw new Error('not yet'); });\n");
+    expect(await p.test('DOCK-1', 'test/new.test.js', () => {})).toMatchObject({ ok: false, summary: '1 failed · 0 passed' });
+    expect((await p.lastTestOutput('DOCK-1')).join('\n')).toContain('not yet');
+    unlinkSync(join(w.path, 'services/api/test/new.test.js'));
     const checks = await p.check('DOCK-1', () => {});
     expect(checks.ok).toBe(true);
     expect(checks.results.map((r) => `${r.repo} · ${r.name}`)).toEqual(['root · compose config check', 'api · lint', 'api · test', 'web · lint']);

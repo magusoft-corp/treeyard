@@ -253,6 +253,20 @@ describe('workspaces on git (no Docker needed)', () => {
     expect(r.changes[0].diff.some((l) => l.t === '+' && l.s.includes('postCreate'))).toBe(true);
   });
 
+  it('trusts a workspace that runs an uncommitted config and compose file of the main checkout', async () => {
+    const { main } = fixture();
+    git(main, 'rm', '-q', '--cached', 'treeyard.config.ts', 'docker-compose.treeyard.yml');
+    git(main, 'commit', '-qm', 'keep Treeyard local');
+    git(main, 'push', '-q', 'origin', 'main');
+    writeFileSync(join(main, '.git/info/exclude'), 'treeyard.config.ts\ndocker-compose.treeyard.yml\n');
+    writeFileSync(join(main, 'treeyard.config.ts'), gitOnlyConfig().replace("files: [{ copy: 'local.secrets', target: 'config/local.env' }],", "compose: { files: ['docker-compose.treeyard.yml'], services: {} },\n  files: [{ copy: true, target: 'docker-compose.treeyard.yml' }],"));
+    const p = await trusted(main);
+    const w = await p.create({ key: 'LOCAL-1', start: false });
+    expect(readFileSync(join(w.path, 'docker-compose.treeyard.yml'), 'utf8')).toBe(readFileSync(join(main, 'docker-compose.treeyard.yml'), 'utf8'));
+    expect((await p.trustReview(w)).trusted).toBe(true);
+    await p.remove('LOCAL-1');
+  });
+
   it('checks out the requested ref for a detached review, root included', async () => {
     const { main } = fixture({ config: gitOnlyConfig() });
     writeFileSync(join(main, 'local.secrets'), '');

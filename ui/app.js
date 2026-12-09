@@ -93,7 +93,30 @@ const S = {
   sig: '',
 };
 const ws = () => S.st?.workspaces ?? [];
+
+// Where you are lives in the address (?view=agents, ?ws=SHOP-142&tab=tests), so a reload keeps it and a link opens it.
+const VIEWS = ['worktrees', 'pulls', 'ports', 'main', 'orphans', 'caches', 'updates', 'agents', 'network'];
+const START = new URLSearchParams(location.search);
+if (VIEWS.includes(START.get('view'))) S.view = START.get('view');
+if (START.get('ws')) S.selected = START.get('ws');
+if (START.get('tab')) S.tab = START.get('tab');
+function syncAddress() {
+  const q = new URLSearchParams();
+  if (PROJECT) q.set('project', PROJECT);
+  if (S.view !== 'worktrees') q.set('view', S.view);
+  else if (S.selected) {
+    q.set('ws', S.selected);
+    if (S.tab !== 'services') q.set('tab', S.tab);
+  }
+  const next = `/${q.size ? `?${q}` : ''}`;
+  if (next !== location.pathname + location.search) history.replaceState(null, '', next);
+}
 const cur = () => ws().find((w) => w.key === S.selected);
+// A network session: this page runs on another computer than Treeyard and its stacks.
+const remote = () => !!S.st?.remote;
+const ON_HOST = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+const svcHost = () => (ON_HOST ? 'localhost' : location.hostname);
+const svcNote = () => (!ON_HOST && !S.st?.network?.ports ? '<span class="note">These links work on the host only: forwarding stack ports is off (see Network).</span>' : '');
 const ty = () => S.st?.project.ty ?? 'npx ty';
 const repoNames = () => (S.meta?.repos ?? []).map((r) => r.name);
 const repoColor = (name) => (name === 'root' ? 'var(--grey)' : REPO_COLORS[Math.max(0, repoNames().indexOf(name)) % REPO_COLORS.length]);
@@ -153,7 +176,7 @@ async function refresh() {
 
 function detailSig() {
   const w = cur();
-  return JSON.stringify([S.view, S.tab, w, w && S.details[w.key], w && S.runs[w.key], S.justCreated, S.views[S.view]]);
+  return JSON.stringify([S.view, S.tab, w, w && S.details[w.key], w && S.runs[w.key], S.justCreated, S.views[S.view], S.view === 'pulls' && PL, S.st?.network, S.st?.remote]);
 }
 
 async function loadDetail(key) {
@@ -169,7 +192,10 @@ async function loadView(v) {
     if (v === 'main') S.views.main = await get('/api/main');
     if (v === 'orphans') S.views.orphans = await get('/api/orphans');
     if (v === 'caches') S.views.caches = await get('/api/caches');
+    if (v === 'agents' && !remote()) S.views.agents = await get('/api/agents');
     if (v === 'updates') S.views.updates = await get('/api/updates');
+    if (v === 'pulls') S.views.pulls = await get('/api/pulls');
+    if (v === 'network') S.views.network = await get('/api/network');
     if (S.view === v) render();
   } catch (e) {
     fail(e);
@@ -198,14 +224,14 @@ function openProjects(btn) {
   const m = $('#menu');
   const r = btn.getBoundingClientRect();
   const st = S.st;
-  const machine = st.mode === 'machine';
+  const machine = st.mode !== 'project';
   m.innerHTML =
     st.projects
       .map(
         (p) => `<button type="button" data-p="${esc(p.id)}"><span class="logo" style="width:18px;height:18px;border-radius:5px;display:grid;place-items:center;font-size:10px;font-weight:700;background:${p.compatible ? 'var(--accent)' : 'var(--yellow)'};color:var(--accent-fg);flex:none">${esc(p.name[0]?.toUpperCase() ?? '?')}</span><span style="display:grid;min-width:0"><span>${esc(p.name)}${p.compatible ? '' : ' <span class="note" style="color:var(--yellow)">version mismatch</span>'}</span><span class="note" style="overflow-wrap:anywhere">${esc(p.root)}${p.pinned ? ` · ${esc(p.pinned)}` : ''}</span></span>${p.id === st.projectId ? '<span class="kbd">✓</span>' : ''}</button>`,
       )
       .join('') +
-    (machine ? '<hr><button type="button" data-p="add">Add project…</button>' : '') +
+    (machine && !st.remote ? '<hr><button type="button" data-p="add">Add project…</button>' : '') +
     `<div class="note" style="padding:6px 8px;border-top:1px solid var(--line);margin-top:4px">${machine ? `Machine service ${esc(st.machine?.version ?? st.version)} serves every registered project.` : `This is ${esc(st.project.name)}’s own UI. Run <span class="mono">ty service install</span> for one UI across projects.`}</div>`;
   m.hidden = false;
   m.style.top = r.bottom + 4 + 'px';
@@ -240,10 +266,13 @@ function openAddProject() {
 
 function renderSide() {
   const st = S.st;
+  if (st.remote && S.view === 'agents') S.view = 'worktrees';
+  const agentsNav = $('.nav[data-view="agents"]');
+  if (agentsNav) agentsNav.hidden = !!st.remote;
   document.querySelectorAll('.nav[data-view]').forEach((b) => b.setAttribute('aria-current', b.dataset.view === S.view ? 'page' : 'false'));
   $('#projName').textContent = st.project.name;
-  $('#projMode').textContent = st.mode === 'machine' ? `${st.projects.length} project${st.projects.length === 1 ? '' : 's'}` : '';
-  $('#projMode').hidden = st.mode !== 'machine';
+  $('#projMode').textContent = st.mode !== 'project' ? `${st.projects.length} project${st.projects.length === 1 ? '' : 's'}` : '';
+  $('#projMode').hidden = st.mode === 'project';
   $('#projLogo').textContent = st.project.name[0]?.toUpperCase() ?? 'T';
   $('#mProj').textContent = st.project.name;
   $('#nProj').textContent = st.project.name;
@@ -268,7 +297,7 @@ function renderSide() {
     $('#memBar').style.width = '0';
     $('#memNote').textContent = 'Docker memory unknown';
   }
-  const line = !st.docker.ok ? ['var(--red)', 'Docker isn’t running'] : st.registryError ? ['var(--yellow)', `Treeyard ${st.version} · version mismatch`] : st.project.configError ? ['var(--red)', 'treeyard.config has an error'] : ['var(--green)', `Treeyard ${st.version} · ${st.mode === 'machine' ? 'machine service' : 'project install'}`];
+  const line = !st.docker.ok ? ['var(--red)', 'Docker isn’t running'] : st.registryError ? ['var(--yellow)', `Treeyard ${st.version} · version mismatch`] : st.project.configError ? ['var(--red)', 'treeyard.config has an error'] : ['var(--green)', `Treeyard ${st.version} · ${st.mode === 'desktop' ? 'desktop app' : st.mode === 'machine' ? 'machine service' : 'project install'}${st.remote ? ' · network session' : ''}`];
   $('#svcLine').innerHTML = `<span style="width:6px;height:6px;border-radius:50%;background:${line[0]};flex:none"></span>${esc(line[1])}`;
 }
 
@@ -320,8 +349,10 @@ function renderList() {
     const sc = $('.scroll', p);
     const items = banners();
     const t = S.st.trust;
-    if (t && !t.trusted) items.push(['warn', `<b>${t.firstTime ? 'Review the project’s hooks and compose files' : 'Hooks or compose files changed'}.</b> They won’t run until you review them.`, '<button class="btn" type="button" id="trustBtn">Review</button>']);
+    if (t && !t.trusted) items.push(['warn', `<b>${t.firstTime ? 'Review the project’s hooks and compose files' : 'Hooks or compose files changed'}.</b> They won’t run until you review them${remote() ? ' in Treeyard on the host' : ''}.`, '<button class="btn" type="button" id="trustBtn">Review</button>']);
     if (S.st.merged.length) items.push(['ok', `<b>${esc(S.st.merged.join(', '))}</b>: branches merged or deleted on origin.`, '<button class="btn" type="button" id="mergedRm">Remove…</button>']);
+    const sug = S.st.agents?.suggestion ?? [];
+    if (sug.length) items.push(['ok', `<b>Use Treeyard from ${esc(agentNames(sug))}.</b> Your AI agents can then create workspaces, run tests in them and clean up.`, '<div class="attn-a"><button class="btn" type="button" id="agNo">Not now</button><button class="btn primary" type="button" id="agYes">Set up</button></div>']);
     for (const k of S.st.failed) items.push(['err', `<b>${esc(k)}</b> didn’t finish. Retry or roll back.`, `<button class="btn" type="button" data-goto="${esc(k)}">Show</button>`]);
     if (items.length)
       sc.insertAdjacentHTML(
@@ -335,6 +366,15 @@ function renderList() {
     if (tb) tb.onclick = () => openTrust();
     const rc = $('#reloadCfg');
     if (rc) rc.onclick = reloadConfig;
+    const ay = $('#agYes');
+    if (ay) ay.onclick = () => setUpAgents(sug.map((x) => x.id));
+    const an = $('#agNo');
+    if (an)
+      an.onclick = async () => {
+        await post('/api/agents/dismiss', { ids: sug.map((x) => x.id) }).catch(fail);
+        S.st.agents.suggestion = [];
+        render();
+      };
     sc.querySelectorAll('[data-goto]').forEach((b) => (b.onclick = () => select(b.dataset.goto)));
     return;
   }
@@ -356,11 +396,11 @@ function renderList() {
   } else if (S.view === 'updates') {
     const s = S.st.settings;
     p.innerHTML = `${head('Updates')}<div class="scroll" style="padding:16px;display:grid;gap:14px;align-content:start">${banner}
-      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install mode</span><span class="chip">${S.st.mode === 'machine' ? 'Machine service' : 'Project'}</span></div>
-      <p class="muted" style="margin:0">${S.st.mode === 'machine' ? 'Treeyard runs as a machine service for every registered project. It installs new versions next to the current one, checks their health before switching, and keeps the old one for rollback.' : 'Treeyard is a dev dependency of this project, pinned in <span class="mono">package.json</span>, so everyone runs the same version. Updating changes the project files; you commit that like any other change.'}</p>
-      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Check for updates<div class="note">Sends only the package name to your npm registry; never project names or paths</div></span><button class="switch" type="button" role="switch" id="uCheck" aria-checked="${s.updateCheck}" aria-label="Check for updates"></button></div>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install mode</span><span class="chip">${S.st.mode === 'desktop' ? 'Desktop app' : S.st.mode === 'machine' ? 'Machine service' : 'Project'}</span></div>
+      <p class="muted" style="margin:0">${S.st.mode === 'desktop' ? 'Treeyard runs as a desktop app for every registered project. A new version is a new installer from the GitHub releases page; install it over this one.' : S.st.mode === 'machine' ? 'Treeyard runs as a machine service for every registered project. It installs new versions next to the current one, checks their health before switching, and keeps the old one for rollback.' : 'Treeyard is a dev dependency of this project, pinned in <span class="mono">package.json</span>, so everyone runs the same version. Updating changes the project files; you commit that like any other change.'}</p>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Check for updates<div class="note">${S.st.mode === 'desktop' ? 'Asks GitHub for the newest release; never sends project names or paths' : 'Sends only the package name to your npm registry; never project names or paths'}</div></span><button class="switch" type="button" role="switch" id="uCheck" aria-checked="${s.updateCheck}" aria-label="Check for updates"></button></div>
       <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Channel</span><span class="seg" role="group" aria-label="Channel"><button type="button" data-ch="stable" aria-pressed="${s.channel === 'stable'}">Stable</button><button type="button" data-ch="beta" aria-pressed="${s.channel === 'beta'}">Beta</button></span></div>
-      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install patch releases automatically<div class="note">${S.st.mode === 'machine' ? 'Patch releases only, never younger than 3 days, and only while nothing runs; minor and major versions always ask' : 'Not available in a project: the version is pinned with the project'}</div></span><button class="switch" type="button" role="switch" id="uAuto" aria-checked="${S.st.mode === 'machine' && !!s.autoUpdate}" aria-label="Install patch releases automatically" ${S.st.mode === 'machine' ? '' : 'disabled'}></button></div>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install patch releases automatically<div class="note">${S.st.mode === 'machine' ? 'Patch releases only, never younger than 3 days, and only while nothing runs; minor and major versions always ask' : S.st.mode === 'desktop' ? 'Not available in the desktop app: download the new installer' : 'Not available in a project: the version is pinned with the project'}</div></span><button class="switch" type="button" role="switch" id="uAuto" aria-checked="${S.st.mode === 'machine' && !!s.autoUpdate}" aria-label="Install patch releases automatically" ${S.st.mode === 'machine' ? '' : 'disabled'}></button></div>
       <p class="note" style="margin:0">Settings live in <span class="mono">~/.treeyard/config.json</span>.</p>
       ${S.st.machine?.history?.length ? `<div class="sect"><h3>History</h3><div class="files">${S.st.machine.history.map((h) => `<div><span class="mono" style="width:56px">${esc(h.version)}</span><span class="muted">${esc(new Date(h.at).toLocaleDateString())} · ${esc(h.status)}</span></div>`).join('')}</div></div>` : ''}</div>`;
     const ua = $('#uAuto');
@@ -385,6 +425,17 @@ function renderList() {
       toast(on ? 'Update checks on' : `Update checks off; check by hand with <span class="mono">${esc(ty())} update --check</span>`);
       refresh();
     };
+  } else if (S.view === 'pulls') {
+    renderPullsList(p, head, banner);
+  } else if (S.view === 'network') {
+    renderNetworkList(p, head, banner);
+  } else if (S.view === 'agents') {
+    const v = S.views.agents;
+    p.innerHTML = `${head('AI agents')}<div class="scroll" style="padding:16px;display:grid;gap:12px;align-content:start">${banner}
+      <p class="muted" style="margin:0">AI agents such as Claude Code, Codex and Cursor can use Treeyard as an MCP server: create a workspace for a task, run its tests against its own stack, read logs and remove it. Everything stays on this computer.</p>
+      ${v?.note ? `<div class="callout warn">${WARN}<div class="grow">${esc(v.note)}</div></div>` : ''}
+      <details class="more"><summary>What agents can do</summary><p class="muted">List, plan, create and remove workspaces; read a workspace’s folders, branches, ports and URLs; start and stop its stack; run its tests, checks and named commands; read its logs and diff. Agents can’t trust a project’s hooks: a project you haven’t reviewed asks you to run <span class="mono">${esc(ty())} trust</span> first. Removal refuses uncommitted changes and keeps branches.</p></details>
+      ${v?.command ? `<div class="prop" style="grid-template-columns:minmax(0,1fr)"><span>Agents start<div class="note mono" style="overflow-wrap:anywhere">${esc(v.command)}</div></span></div>` : ''}</div>`;
   } else if (S.view === 'caches') {
     const enabled = S.views.caches?.enabled ?? true;
     p.innerHTML = `${head('Caches')}<div class="scroll" style="padding:16px;display:grid;gap:12px;align-content:start">${banner}
@@ -418,7 +469,10 @@ function renderDetail() {
   }
   if (S.view === 'updates') return renderUpdatesDetail();
   if (S.view === 'caches') return renderCachesDetail();
+  if (S.view === 'agents') return renderAgentsDetail();
   if (S.view === 'orphans') return renderOrphansDetail();
+  if (S.view === 'pulls') return renderPullsDetail();
+  if (S.view === 'network') return renderNetworkDetail();
   const w = cur();
   if (!w) {
     d.innerHTML = `<div class="empty">${ws().length ? 'Select a workspace' : 'Create a workspace to start'}</div>`;
@@ -442,7 +496,7 @@ function renderDetail() {
         <div class="crumbs"><span>Workspaces</span><span>›</span><b>${esc(w.key)}</b></div><span class="sp"></span>
         ${stack && !unfinished ? (running ? `<button class="btn" type="button" data-act="stop" ${w.state === 'busy' ? 'disabled' : ''}>Stop</button>` : `<button class="btn" type="button" data-act="start">Start</button>`) : ''}
         ${stack && !unfinished ? (run ? '<button class="btn" type="button" data-act="cancelrun">Cancel run</button>' : `<button class="btn primary" type="button" data-act="test" title="Run tests (T)" aria-keyshortcuts="T" ${running && testable ? '' : 'disabled'}>Run tests</button>`) : ''}
-        <button class="btn" type="button" id="vscBtn" title="Open in VS Code (E)" aria-keyshortcuts="E" ${w.state === 'removing' ? 'disabled' : ''}>${ICON.vsc}VS Code</button>
+        <button class="btn" type="button" id="vscBtn" title="${remote() ? 'VS Code opens on the host only' : 'Open in VS Code (E)'}" aria-keyshortcuts="E" ${w.state === 'removing' || remote() ? 'disabled' : ''}>${ICON.vsc}VS Code</button>
         <button class="ibtn" type="button" id="moreBtn" aria-label="More actions" aria-haspopup="menu">${ICON.more}</button>
       </div>
       <div class="content">
@@ -467,9 +521,9 @@ function renderDetail() {
         <div class="prop"><span class="k">Memory</span><span class="v">${running && memB ? MEM(memB) : '—'}</span></div>
         <div class="prop"><span class="k">Disk</span><span class="v">${(() => { const dk = S.st.disk?.[w.key]; return dk ? `${MEM(dk.folder + dk.volumes)} <span class="muted">+ shared images</span>` : '<span class="muted">measuring…</span>'; })()}</span></div>
         <div class="prop"><span class="k">Caches</span><span class="v"><button class="link" type="button" id="shLink">${w.cache ? 'Images reused' : 'Built for this workspace'}</button></span></div>
-        ${S.meta?.debug ? `<div class="prop"><span class="k">Debug</span><span class="v"><button class="btn sm" type="button" id="dbgBtn">Write attach config</button></span></div>` : ''}
+        ${S.meta?.debug && !remote() ? `<div class="prop"><span class="k">Debug</span><span class="v"><button class="btn sm" type="button" id="dbgBtn">Write attach config</button></span></div>` : ''}
       </div>` : ''}
-      <div class="pgrp"><h4>Branches<button class="btn sm" type="button" id="fetchBtn" style="margin-left:auto">Fetch</button></h4>
+      <div class="pgrp"><h4>Branches<span style="margin-left:auto;display:flex;gap:6px"><button class="btn sm" type="button" id="pullBtn" title="Fast-forward each branch to what was pushed">Pull</button><button class="btn sm" type="button" id="fetchBtn">Fetch</button></span></h4>
         ${[det.root, ...det.repos]
           .map(
             (r) => `<div class="prop" style="align-items:start"><span class="k">${repoChip(r.name)}</span><span class="v muted" style="display:grid;gap:2px"><span class="mono" style="font-size:11.5px">${esc(r.branch ?? 'detached')}</span>
@@ -478,7 +532,8 @@ function renderDetail() {
           .join('')}
       </div>
       <div class="pgrp"><h4>Links</h4>
-        ${w.services.filter((s) => s.runtime !== 'off').flatMap((s) => s.ports.filter((p) => p.http && p.port).map((p) => `<a class="link" style="text-align:left" href="http://localhost:${p.port}" target="_blank" rel="noopener">${esc(s.name)} · localhost:${p.port} ${ICON.ext}</a>`)).join('') || '<span class="muted">No exposed web ports</span>'}
+        ${w.services.filter((s) => s.runtime !== 'off').flatMap((s) => s.ports.filter((p) => p.http && p.port).map((p) => `<a class="link" style="text-align:left" href="http://${svcHost()}:${p.port}" target="_blank" rel="noopener">${esc(s.name)} · ${esc(svcHost())}:${p.port} ${ICON.ext}</a>`)).join('') || '<span class="muted">No exposed web ports</span>'}
+        ${svcNote()}
         ${det.tracker ? `<a class="link" style="text-align:left" href="${esc(det.tracker)}" target="_blank" rel="noopener">${esc(w.key)} in the tracker ${ICON.ext}</a>` : ''}
         <span class="note" style="margin-top:6px">Created ${when(w.createdAt)}</span>
       </div>
@@ -488,6 +543,7 @@ function renderDetail() {
       (b.onclick = () => {
         S.tab = b.dataset.tab;
         renderDetail();
+        syncAddress();
       }),
   );
   $('.tabs')?.addEventListener('keydown', (e) => {
@@ -516,6 +572,17 @@ function renderDetail() {
         act(w, 'test');
       };
   }
+  $('#pullBtn').onclick = async () => {
+    $('#pullBtn').disabled = true;
+    try {
+      const r = await post(`/api/workspaces/${encodeURIComponent(w.key)}/pull`);
+      toast(r.repos.map((x) => `${x.ok ? '' : ICON.fail + ' '}${esc(x.repo)}: ${esc(x.result)}`).join(' · '), { error: r.repos.some((x) => !x.ok) });
+      loadDetail(w.key);
+    } catch (e) {
+      fail(e);
+    }
+    if ($('#pullBtn')) $('#pullBtn').disabled = false;
+  };
   $('#fetchBtn').onclick = async () => {
     $('#fetchBtn').disabled = true;
     try {
@@ -725,7 +792,7 @@ function renderTab(w, det) {
         <td>${esc(s.name)}${s.optional ? `<div class="note">${esc(s.optional)} · opt-in</div>` : ''}${s.state && s.state !== 'running' && !off ? `<div class="note">${esc(s.state)}</div>` : ''}</td>
         <td data-label="Runs">${seg}</td>
         <td data-label="Host port">${off ? '<span class="muted">—</span>' : ports.length ? ports.map((p) => `<div><input class="portin" value="${p.port}" data-port="${esc(p.env)}" data-was="${p.port}" inputmode="numeric" aria-label="${esc(s.name)} host port ${esc(p.env)}" title="${esc(p.env)} · block ${w.block ? `${w.block.lo}–${w.block.hi}` : ''}; Escape reverts"></div>`).join('') : `<span class="muted" style="white-space:nowrap">${w.block ? 'internal' : 'internal only'}</span>`}</td>
-        <td>${http && !off && running && s.runtime === 'docker' && s.state === 'running' ? `<a class="link" href="http://localhost:${http.port}" target="_blank" rel="noopener">Open ${ICON.ext}</a>` : ''}</td></tr>`;
+        <td>${http && !off && running && s.runtime === 'docker' && s.state === 'running' ? `<a class="link" href="http://${svcHost()}:${http.port}" target="_blank" rel="noopener">Open ${ICON.ext}</a>` : ''}</td></tr>`;
     };
     const G = [
       ['App', w.services.filter((s) => s.role === 'app')],
@@ -889,6 +956,18 @@ function renderTab(w, det) {
       })
       .catch(() => {});
     $('#seedBtn').onclick = () => act(w, 'seed');
+    if (!lines?.length && w.lastTest)
+      get(`/api/workspaces/${k}/last-test`)
+        .then(({ lines: last }) => {
+          if (!last.length || S.out[w.key]?.length) return;
+          S.out[w.key] = [`$ ${ty()} test ${w.key} ${w.lastTest.pattern ?? ''}`.trim(), ...last];
+          const term = $('#term');
+          if (!term || S.tab !== 'tests' || S.selected !== w.key) return;
+          term.removeAttribute('data-empty');
+          term.innerHTML = S.out[w.key].map(colorLine).join('\n');
+          term.scrollTop = 1e9;
+        })
+        .catch(() => {});
   } else if (S.tab === 'logs') {
     const svcs = w.services.filter((s) => s.runtime === 'docker' || (s.runtime === 'host' && s.state));
     const sel = S.logSvc && svcs.some((s) => s.name === S.logSvc) ? S.logSvc : svcs[0]?.name;
@@ -1028,7 +1107,7 @@ function renderPortsDetail() {
         <div class="acts"><button class="btn" type="button" data-fix="${esc(c.owner)}">Start ${esc(c.owner)} on a free port</button></div></div></div>`).join('')}
       <div class="tablewrap"><table class="table"><thead><tr><th>Port</th><th>Service</th><th>Owner</th><th>State</th><th></th></tr></thead><tbody>
       ${v.rows.map((p) => `<tr><td class="mono">${p.owner === 'Main stack' ? '' : '127.0.0.1:'}${p.port}</td><td>${esc(p.service)}</td><td>${p.owner === 'Main stack' ? '<span class="muted">Main stack</span>' : esc(p.owner)}</td><td>${CHIP[p.state]}</td>
-        <td>${p.http && p.state === 'listening' ? `<a class="link" href="http://localhost:${p.port}" target="_blank" rel="noopener">localhost:${p.port} ${ICON.ext}</a>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No ports in use.</td></tr>'}
+        <td>${p.http && p.state === 'listening' ? `<a class="link" href="http://${svcHost()}:${p.port}" target="_blank" rel="noopener">${esc(svcHost())}:${p.port} ${ICON.ext}</a>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No ports in use.</td></tr>'}
       </tbody></table></div>
       <div class="cli">CLI <code>${esc(ty())} ports</code></div>
     </div></div>`;
@@ -1075,6 +1154,251 @@ function renderCachesDetail() {
   const cu = $('#clrUnused');
   if (cu) cu.onclick = () => rm(unused);
   d.querySelectorAll('[data-clr]').forEach((b) => (b.onclick = () => rm([rows[+b.dataset.clr]])));
+}
+
+const agentNames = (list) => (list.length <= 1 ? (list[0]?.name ?? '') : `${list.slice(0, -1).map((x) => x.name).join(', ')} and ${list[list.length - 1].name}`);
+
+/** Registers Treeyard in these agents and says how it went, like Settings › AI Agents in Snaptern. */
+async function setUpAgents(ids) {
+  try {
+    const { results } = await post('/api/agents/register', { ids });
+    const ok = results.filter((r) => r.ok);
+    const bad = results.filter((r) => !r.ok);
+    if (bad.length === 1) toast(`${ICON.fail} Couldn’t change the settings of ${esc(bad[0].name)}: ${esc(bad[0].error)}`, { error: true });
+    else if (bad.length) toast(`${ICON.fail} Some agents couldn’t be set up; see AI agents`, { error: true });
+    else if (ok.length) toast(`${ICON.ok} ${esc(agentNames(ok))} can use Treeyard; restart ${ok.length === 1 ? 'it' : 'them'}`);
+  } catch (e) {
+    fail(e);
+  }
+  if (S.st?.agents) S.st.agents.suggestion = [];
+  if (S.view === 'agents') loadView('agents');
+  else render();
+}
+
+function renderAgentsDetail() {
+  const d = $('#paneDetail');
+  const v = S.views.agents;
+  const label = { 'not-set-up': 'Set up', ready: 'Remove', 'other-copy': 'Update', moved: 'Update' };
+  const dot = { 'not-set-up': 'var(--grey)', ready: 'var(--green)', 'other-copy': 'var(--yellow)', moved: 'var(--yellow)', unreadable: 'var(--red)' };
+  const rows = v?.rows ?? [];
+  d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>AI agents</b></div><span class="sp"></span>
+    ${v?.available && v.pending ? '<button class="btn primary" type="button" id="agAll">Set up all</button>' : ''}</div>
+    <div class="content">
+    <div class="sect"><h3>Agents on this computer</h3>
+    ${
+      !v
+        ? '<div class="muted">Looking for AI agents…</div>'
+        : rows.length
+          ? `<div class="tablewrap"><table class="table"><tbody>${rows
+              .map(
+                (r) => `<tr><td style="width:36%"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${dot[r.state]};margin-right:8px"></span>${esc(r.name)}</td>
+              <td class="muted">${esc(r.detail)}<div class="note mono">${esc(r.config)}</div></td>
+              <td style="text-align:right">${r.state === 'unreadable' ? '' : `<button class="btn sm${r.state === 'ready' ? '' : ' primary'}" type="button" data-ag="${esc(r.id)}" data-st="${r.state}" ${v.available ? '' : 'disabled'}>${label[r.state]}</button>`}</td></tr>`,
+              )
+              .join('')}</tbody></table></div>`
+          : '<div class="muted">No AI agents found. To use Treeyard with another agent, add the setup below to its MCP settings.</div>'
+    }
+    <p class="note" style="margin:8px 0 0">Restart an agent after setting it up. Treeyard edits only its own entry in each agent’s settings file, keeps a backup of the original next to it, and keeps agents pointing at it when Treeyard or Node moves.</p></div>
+    <div class="sect"><h3>Manual setup</h3><p class="muted" style="margin:0 0 8px">Most agents that support MCP accept this in their MCP settings file.</p>
+    <pre class="term" style="height:auto;margin:0">${esc(v?.snippet ?? '')}</pre><div class="acts" style="margin-top:8px"><button class="btn" type="button" id="agCopy">Copy</button></div></div>
+    <div class="cli">CLI <code>${esc(ty())} agents</code> · <code>${esc(ty())} agents add --all</code> · <code>${esc(ty())} agents rm &lt;id&gt;</code></div></div></div>`;
+  const all = $('#agAll');
+  if (all) all.onclick = () => setUpAgents(rows.filter((r) => ['not-set-up', 'other-copy', 'moved'].includes(r.state)).map((r) => r.id));
+  $('#agCopy').onclick = () => copy(v?.snippet ?? '');
+  d.querySelectorAll('[data-ag]').forEach(
+    (b) =>
+      (b.onclick = async () => {
+        if (b.dataset.st !== 'ready') return setUpAgents([b.dataset.ag]);
+        const r = rows.find((x) => x.id === b.dataset.ag);
+        try {
+          await post('/api/agents/unregister', { id: r.id });
+          toast(`Removed Treeyard from ${esc(r.name)}`);
+        } catch (e) {
+          fail(e);
+        }
+        loadView('agents');
+      }),
+  );
+}
+
+// ---------- pull requests ----------
+
+const PL = { sel: null, tab: null, details: {} };
+const pullGroups = () => S.views.pulls?.groups ?? [];
+const pullId = (x) => `${x.repo}#${x.number}`;
+const pullKey = (x) => `${PROJECT}:${pullId(x)}`;
+const PR_STATE = { open: 'var(--green)', merged: 'var(--accent)', closed: 'var(--red)' };
+
+function renderPullsList(p, head, banner) {
+  const v = S.views.pulls;
+  const groups = pullGroups();
+  $('#cPulls').textContent = groups.length || '';
+  if (!groups.some((g) => g.query === PL.sel)) PL.sel = narrow() ? null : (groups[0]?.query ?? null);
+  const rows = groups
+    .map(
+      (g) => `<button class="row row2" type="button" data-pull="${esc(g.query)}" aria-current="${g.query === PL.sel}" title="${esc(g.title)}"
+        aria-label="${esc(g.title)}, ${esc(g.pulls.map(pullId).join(', '))}${g.workspace ? `, open in workspace ${esc(g.workspace)}` : ''}">
+        <span class="si">${g.workspace ? ICON.running : ICON.none}</span>
+        <span class="l1"><span class="id">${esc(g.pulls.map((x) => '#' + x.number).join(' '))}</span>${g.pulls.map((x) => `<span class="rb"><span class="dot" style="background:${repoColor(x.repo)}"></span>${esc(x.repo)}</span>`).join('')}<span style="flex:1"></span><span class="lt muted">${esc(g.author)}</span></span>
+        <span class="t">${esc(g.title)}</span>
+      </button>`,
+    )
+    .join('');
+  const empty = !v
+    ? `<div class="empty" style="height:auto;padding:40px 24px">${ICON.busy} Loading pull requests…</div>`
+    : !v.gh
+      ? `<div class="callout warn" style="margin:12px 16px">${WARN}<div class="grow"><b>The GitHub CLI isn’t installed.</b> Install <span class="mono">gh</span> and run <span class="mono">gh auth login</span> to list pull requests here. A pasted link or a branch name works without it.</div></div>`
+      : groups.length
+        ? ''
+        : '<div class="empty" style="height:auto;padding:40px 24px">No open pull requests.</div>';
+  const errors = (v?.errors ?? []).map((e) => `<div class="callout warn" style="margin:12px 16px">${WARN}<div class="grow">${esc(e)}</div></div>`).join('');
+  p.innerHTML = `<div class="bar"><h1 style="white-space:nowrap">Pull requests</h1><span class="sp"></span><button class="btn sm" type="button" id="plFrom">From link…</button><button class="btn sm" type="button" id="plReload">Reload</button></div>
+    <div class="scroll">${banner}${errors}${rows}${empty}</div>`;
+  p.querySelectorAll('[data-pull]').forEach(
+    (b) =>
+      (b.onclick = () => {
+        PL.sel = b.dataset.pull;
+        PL.tab = null;
+        render();
+      }),
+  );
+  $('#plFrom').onclick = () => openNew({ from: '' });
+  $('#plReload').onclick = () => {
+    PL.details = {};
+    S.views.pulls = null;
+    render();
+    loadView('pulls');
+  };
+}
+
+async function loadPull(x) {
+  const id = pullKey(x);
+  if (PL.details[id]) return;
+  PL.details[id] = { loading: true };
+  try {
+    PL.details[id] = await get(`/api/pulls/detail?repo=${encodeURIComponent(x.repo)}&number=${x.number}`);
+  } catch (e) {
+    PL.details[id] = { error: e.message };
+  }
+  if (S.view === 'pulls') render(false);
+}
+
+function renderPullsDetail() {
+  const d = $('#paneDetail');
+  const g = pullGroups().find((x) => x.query === PL.sel);
+  if (!g) {
+    d.innerHTML = `<div class="empty">${pullGroups().length ? 'Select a pull request' : 'Open a pull request or a colleague’s branch as a workspace: every repo that has the branch gets it checked out, with its own stack.'}</div>`;
+    return;
+  }
+  const pull = g.pulls.find((x) => pullId(x) === PL.tab) ?? g.pulls[0];
+  const det = PL.details[pullKey(pull)];
+  if (!det) loadPull(pull);
+  const lines = det?.patch ? det.patch.split('\n') : [];
+  const body = !det || det.loading
+    ? `<div class="muted">${ICON.busy} Loading ${esc(pullId(pull))}…</div>`
+    : det.error
+      ? `<div class="callout err">${ICON.orphan}<div class="grow">${esc(det.error)}</div></div>`
+      : `<div class="sect"><h3>Description</h3><div class="prbody">${det.body.trim() ? esc(det.body.trim()) : '<span class="muted">No description.</span>'}</div></div>
+         <div class="sect"><h3>Files changed <span class="muted">· ${det.files.length} · <span style="color:var(--green)">+${det.additions}</span> <span style="color:var(--red)">−${det.deletions}</span></span></h3>
+           <div class="files">${det.files.map((f) => `<div><span class="m" style="width:auto;min-width:64px"><span style="color:var(--green)">+${f.additions}</span> <span style="color:var(--red)">−${f.deletions}</span></span>${esc(f.path)}</div>`).join('') || '<span class="muted">None</span>'}</div></div>
+         <div class="sect"><h3>Diff</h3>${lines.length ? `<pre class="term" style="height:auto;max-height:70vh;margin:0">${lines.slice(0, 4000).map(diffLine).join('\n')}</pre>${det.truncated || lines.length > 4000 ? `<p class="note" style="margin:0">The diff is long; the rest is on <a class="link" href="${esc(pull.url)}/files" target="_blank" rel="noopener">GitHub ${ICON.ext}</a>.</p>` : ''}` : '<span class="muted">No diff.</span>'}</div>`;
+  d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>${esc(g.title)}</b> <span class="mono">${esc(g.branch)}</span></div><span class="sp"></span>
+      ${g.workspace ? `<button class="btn" type="button" id="plGo">Open workspace ${esc(g.workspace)}</button>` : '<button class="btn primary" type="button" id="plNew">Create workspace…</button>'}</div>
+    <div class="content">
+      <div class="tablewrap"><table class="table"><thead><tr><th>Repo</th><th>Pull request</th><th>Into</th><th>Checks</th><th>Review</th><th>Author</th></tr></thead><tbody>${g.pulls
+        .map(
+          (x) => `<tr><td>${repoChip(x.repo)}</td>
+            <td><a class="link" href="${esc(x.url)}" target="_blank" rel="noopener">#${x.number} ${ICON.ext}</a> <span class="chip"><span class="sq" style="background:${PR_STATE[x.state] ?? 'var(--grey)'}"></span>${x.draft ? 'draft' : esc(x.state)}</span>${x.fork ? ' <span class="chip">fork</span>' : ''}</td>
+            <td class="mono">${esc(x.base)}</td><td class="muted">${esc(x.checks)}</td><td class="muted">${esc(x.review || '—')}</td><td class="muted">${esc(x.author)}</td></tr>`,
+        )
+        .join('')}</tbody></table></div>
+      ${g.pulls.length > 1 ? `<div><span class="seg">${g.pulls.map((x) => `<button type="button" data-pltab="${esc(pullId(x))}" aria-pressed="${x === pull}">${esc(pullId(x))}</button>`).join('')}</span></div>` : ''}
+      ${body}
+      <div class="cli">CLI <code>${esc(ty())} review ${esc(shq(g.query))}</code></div>
+    </div></div>`;
+  d.querySelectorAll('[data-pltab]').forEach(
+    (b) =>
+      (b.onclick = () => {
+        PL.tab = b.dataset.pltab;
+        render();
+      }),
+  );
+  const open = $('#plGo');
+  if (open) open.onclick = () => select(g.workspace);
+  const nw = $('#plNew');
+  if (nw) nw.onclick = () => openNew({ from: g.query });
+}
+
+// ---------- network ----------
+
+const NET_WARNING = 'Treeyard serves plain HTTP, without encryption: use this only on a network you trust, or over a VPN such as Tailscale. Anyone with the link controls the workspaces on this machine.';
+
+async function setNetwork(patch) {
+  try {
+    S.views.network = await post('/api/network', patch);
+    await refresh();
+    render();
+  } catch (e) {
+    fail(e);
+  }
+}
+
+function renderNetworkList(p, head, banner) {
+  const v = S.views.network;
+  const on = v?.enabled ?? !!S.st.network?.enabled;
+  const ports = v?.ports ?? !!S.st.network?.ports;
+  const prop = (label, note, id, checked, enabled) =>
+    `<div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>${label}<div class="note">${note}</div></span><button class="switch" type="button" role="switch" id="${id}" aria-checked="${checked}" aria-label="${label}" ${enabled ? '' : 'disabled'}></button></div>`;
+  p.innerHTML = `${head('Network')}<div class="scroll" style="padding:16px;display:grid;gap:12px;align-content:start">${banner}
+    <p class="muted" style="margin:0">Use this Treeyard from another computer on the same network: the stacks run here, the browser runs there.</p>
+    ${remote() ? `<div class="callout">${ICON.ok}<div class="grow"><b>This is a network session.</b> Treeyard and its stacks run on <span class="mono">${esc(location.hostname)}</span>. Opening VS Code or a terminal, debug configs, trusting hooks, AI agents, adding projects and these settings work on that computer only.</div></div>` : ''}
+    ${prop('Network access', 'Other computers open Treeyard with the network link. Off: only this computer.', 'nwOn', on, !remote())}
+    ${prop('Forward stack ports', 'Makes the ports of running stacks reachable at this computer’s network addresses, so service links open from other computers. Forwarded ports have no password.', 'nwPorts', on && ports, on && !remote())}
+    <div class="callout warn">${WARN}<div class="grow">${esc(v?.warning ?? NET_WARNING)}</div></div>
+    ${remote() ? '' : '<p class="note" style="margin:0">Settings live in <span class="mono">~/.treeyard/config.json</span>; the token of the link in <span class="mono">~/.treeyard/network.json</span>.</p>'}</div>`;
+  $('#nwOn').onclick = () => {
+    if (on) return setNetwork({ enabled: false });
+    confirmBox('Turn on network access', `<p style="margin:0">${esc(NET_WARNING)}</p>`, 'Turn on', () => setNetwork({ enabled: true }));
+  };
+  $('#nwPorts').onclick = () => {
+    if (ports) return setNetwork({ ports: false });
+    confirmBox('Forward stack ports', '<p style="margin:0">Every device on the network can then open the ports of running stacks (web apps, databases) without a password. Use this only on a network you trust.</p>', 'Forward ports', () => setNetwork({ ports: true }));
+  };
+}
+
+function renderNetworkDetail() {
+  const d = $('#paneDetail');
+  const v = S.views.network;
+  const links = v?.links ?? [];
+  const body = remote()
+    ? `<div class="muted">You opened Treeyard on <span class="mono">${esc(location.hostname)}</span> over the network. Its links are shown on that computer only.</div>`
+    : !v
+      ? '<div class="muted">Loading…</div>'
+      : !v.enabled
+        ? '<div class="muted">Network access is off: Treeyard answers only on this computer.</div>'
+        : links.length
+          ? `<div class="tablewrap"><table class="table"><tbody>${links.map((l, i) => `<tr><td class="mono" style="overflow-wrap:anywhere">${esc(l)}</td><td style="text-align:right"><button class="btn sm" type="button" data-nl="${i}">Copy</button></td></tr>`).join('')}</tbody></table></div>
+            <p class="note" style="margin:8px 0 0">One link per network address of this computer. A link carries the access token; a new browser tab needs the link again. “New link” replaces the token and signs out every other computer.</p>`
+          : `<div class="callout warn">${WARN}<div class="grow">This computer has no network address right now. Connect it to a network and the links appear here.</div></div>`;
+  d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Network</b></div><span class="sp"></span>
+    ${v?.enabled && !remote() ? '<button class="btn" type="button" id="nwRotate">New link…</button>' : ''}</div>
+    <div class="content">
+    <div class="sect"><h3>Links for other computers</h3>${body}</div>
+    ${v?.hosts?.length ? `<div class="sect"><h3>Accepted addresses</h3><div class="note mono" style="overflow-wrap:anywhere">${esc(v.hosts.join(' · '))}</div><p class="note" style="margin:0">Treeyard refuses other names. To use one (a DNS alias, a Tailscale name), add it to <span class="mono">networkHosts</span> in <span class="mono">~/.treeyard/config.json</span>.</p></div>` : ''}
+    <div class="sect"><h3>Service links</h3><p class="muted" style="margin:0">${(v?.enabled ?? S.st.network?.enabled) && (v?.ports ?? S.st.network?.ports) ? 'Stack ports are forwarded: service links open from other computers, without a password.' : 'Stack ports stay on the host: from another computer you manage workspaces, but their service links open on the host only.'}</p></div>
+    <div class="cli">CLI <code>${esc(ty())} ui --network</code></div></div></div>`;
+  d.querySelectorAll('[data-nl]').forEach((b) => (b.onclick = () => copy(links[Number(b.dataset.nl)], 'Copied the network link')));
+  const rot = $('#nwRotate');
+  if (rot)
+    rot.onclick = () =>
+      confirmBox('Make a new network link', '<p style="margin:0">The current link stops working and every other computer is signed out. Send them the new link.</p>', 'Make new link', async () => {
+        try {
+          S.views.network = await post('/api/network/rotate');
+          render();
+        } catch (e) {
+          fail(e);
+        }
+      });
 }
 
 function renderOrphansDetail() {
@@ -1124,7 +1448,10 @@ function renderUpdatesDetail() {
               : `<div class="callout"><div class="grow"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">Treeyard ${esc(u.latest)}</b><span class="chip">${esc(u.channel)}</span>${u.notes ? `<a class="link" href="${esc(u.notes)}" target="_blank" rel="noopener">Release notes ${ICON.ext}</a>` : ''}</div>
             ${u.breaking ? `<div class="callout warn" style="margin-top:8px">${ICON.orphan}<div class="grow"><b>Breaking change.</b> ${esc(u.latest)} may need changes to treeyard.config.ts; read the release notes first.<label class="note" style="display:flex;gap:6px;align-items:center;margin-top:6px"><input type="checkbox" id="uAck"> I’ve read the breaking change</label></div></div>` : '<p style="margin:8px 0">Read the release notes before updating.</p>'}
             ${
-              S.st.mode === 'machine'
+              S.st.mode === 'desktop'
+                ? `<div class="acts"><a class="btn primary" href="${esc(u.download ?? u.notes ?? '')}" target="_blank" rel="noopener">Download ${esc(u.latest)}</a></div>
+              <div class="note">Install the download over this version. Workspaces, stacks and settings stay as they are.</div>`
+                : S.st.mode === 'machine'
                 ? `<div class="note" style="margin-top:8px">${S.st.ops.length ? `<span style="color:var(--yellow)">Waiting: ${S.st.ops.length} operation${S.st.ops.length > 1 ? 's are' : ' is'} running. Stacks keep running either way.</span>` : 'Running stacks keep running.'}</div>
               <ol class="steps" id="uSteps" style="margin-top:10px" hidden>${['Verify signatures and provenance; install scripts are skipped', `Install ${u.latest} next to ${S.st.version}`, 'Health check: the new version loads every project', 'Back up the registry; the new version reads its format', 'Switch over and restart the service'].map((x) => `<li>${ICON.none}<span>${esc(x)}</span></li>`).join('')}</ol>
               <div class="term" id="uLog" style="height:auto;max-height:200px" hidden></div>
@@ -1251,9 +1578,9 @@ function openMenu(btn, w) {
   const m = $('#menu');
   const r = btn.getBoundingClientRect();
   const stack = hasStack(w);
-  m.innerHTML = `<button type="button" data-m="editor">Open in VS Code…<span class="kbd">E</span></button>
+  m.innerHTML = `${remote() ? '' : `<button type="button" data-m="editor">Open in VS Code…<span class="kbd">E</span></button>
     <button type="button" data-m="agent">Open agent here</button>
-    <button type="button" data-m="term">Open terminal here</button><hr>
+    <button type="button" data-m="term">Open terminal here</button><hr>`}
     <button type="button" data-m="env">Copy environment as JSON</button>
     <button type="button" data-m="copy">Copy folder path</button><hr>
     ${stack && S.meta ? '<button type="button" data-m="seed">Re-seed test data</button>' : ''}
@@ -1296,11 +1623,16 @@ async function openEnv(w) {
   }
 }
 
+/** One shell word, quoted when it needs it, for commands people copy. */
+const shq = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`);
+
+const diffLine = (l) => (l.startsWith('+') && !l.startsWith('+++') ? `<span class="g">${esc(l)}</span>` : l.startsWith('-') && !l.startsWith('---') ? `<span class="r">${esc(l)}</span>` : l.startsWith('@@') || l.startsWith('diff ') ? `<span class="d">${esc(l)}</span>` : esc(l));
+
 async function openDiff(w) {
   modal(`<div class="mh">Diff of ${esc(w.key)} against each base</div><div class="mb"><div class="muted">${ICON.busy} Collecting…</div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
   try {
     const list = await get(`/api/workspaces/${encodeURIComponent(w.key)}/diff`);
-    const color = (l) => (l.startsWith('+') && !l.startsWith('+++') ? `<span class="g">${esc(l)}</span>` : l.startsWith('-') && !l.startsWith('---') ? `<span class="r">${esc(l)}</span>` : l.startsWith('@@') || l.startsWith('diff ') ? `<span class="d">${esc(l)}</span>` : esc(l));
+    const color = diffLine;
     const body = list.map((d) => `<div class="sect"><h3>${esc(d.repo)} <span class="muted">against ${esc(d.base)}</span></h3>${d.patch ? `<pre class="term" style="height:auto;max-height:45vh;margin:0">${d.patch.split('\n').slice(0, 4000).map(color).join('\n')}</pre>` : '<span class="muted">No changes</span>'}</div>`).join('');
     if ($('#rmScrim').hidden) return;
     modal(`<div class="mh">Diff of ${esc(w.key)} against each base</div><div class="mb">${body}<div class="cli">CLI <code>${esc(ty())} diff ${esc(w.key)}</code></div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
@@ -1349,7 +1681,7 @@ function openAddRepo(w) {
 }
 
 function openKeys() {
-  const K = [['C', 'New workspace'], ['E', 'Open in VS Code'], ['T', 'Run tests'], ['J / K', 'Next / previous workspace'], ['P', 'Ports'], ['⌘K / Ctrl K', 'Command menu'], ['Esc', 'Close dialog or menu'], ['?', 'This list']];
+  const K = [['C', 'New workspace'], ['E', 'Open in VS Code'], ['T', 'Run tests'], ['J / K', 'Next / previous workspace'], ['P', 'Ports'], ['R', 'Pull requests'], ['⌘K / Ctrl K', 'Command menu'], ['Esc', 'Close dialog or menu'], ['?', 'This list']];
   modal(`<div class="mh">Keyboard shortcuts</div><div class="mb"><div class="files" style="font-family:var(--sans);font-size:13px;gap:8px">${K.map(([k, d]) => `<div><span class="kbd" style="min-width:70px;text-align:center">${k}</span><span>${d}</span></div>`).join('')}</div></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
 }
 
@@ -1377,8 +1709,8 @@ async function openTrust(key, ref, after) {
     modal(`<div class="mh">Review before Treeyard runs it</div><div class="mb">
       <p style="margin:0">${key ? `Files on ${esc(key)}’s branch. ` : ref ? `Files at ${esc(ref)}, which the new workspace checks out. ` : ''}${r.firstTime ? 'Treeyard runs these files from the repo: hooks and commands in the config, compose files and templates.' : 'These files changed since you last trusted them.'} Treeyard won’t run them until you trust this version.</p>
       ${r.changes.map((c) => `<div class="sect"><h3 class="mono">${esc(c.file)}</h3><pre class="term" style="height:auto;max-height:40vh;margin:0">${c.diff.map((l) => (l.t === '+' ? `<span class="g">+ ${esc(l.s)}</span>` : l.t === '-' ? `<span class="r">- ${esc(l.s)}</span>` : `<span class="d">  ${esc(l.s)}</span>`)).join('\n')}</pre></div>`).join('')}
-    </div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Not now</button><button class="btn primary" type="button" id="trustOk">Trust this version</button></div>`);
-    $('#trustOk').onclick = async () => {
+    </div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Not now</button>${remote() ? '<span class="note">Trust is given in Treeyard on the host only.</span>' : '<button class="btn primary" type="button" id="trustOk">Trust this version</button>'}</div>`);
+    ($('#trustOk') ?? {}).onclick = async () => {
       try {
         await post('/api/trust', key ? { key } : ref ? { ref } : {});
         $('#rmScrim').hidden = true;
@@ -1456,6 +1788,7 @@ async function openRemove(key, resume = false) {
 // ---------- VS Code ----------
 
 async function openVsc(btn, w) {
+  if (remote()) return toast('VS Code opens on the host only');
   const p = $('#vsc');
   const r = btn.getBoundingClientRect();
   const k = encodeURIComponent(w.key);
@@ -1509,7 +1842,7 @@ async function openVsc(btn, w) {
 
 // ---------- new workspace ----------
 
-const N = { op: null, opener: null, timer: null, plan: null, seq: 0, pref: {} };
+const N = { op: null, opener: null, timer: null, plan: null, seq: 0, fromSeq: 0, pref: {} };
 const normKey = () => {
   const raw = $('#nKey').value.trim();
   const m = raw.match(/([A-Za-z][A-Za-z0-9]*-\d+)(?!.*[A-Za-z][A-Za-z0-9]*-\d+)/);
@@ -1572,7 +1905,8 @@ function nState() {
     const b = $('#b_' + i);
     if (!b.dataset.touched) b.value = `feature/${key || 'KEY'}${title ? '-' + slug(title) : ''}`;
     const base = $('#x_' + i).value;
-    return { ...r, i, on: !!r.fixed || $('#r_' + i).checked, branch: normBranch(b.value), base: base === '@detached' ? r.bases[0] : base, detached: base === '@detached' };
+    const detached = base === '@detached' || base === '@pr';
+    return { ...r, i, on: !!r.fixed || $('#r_' + i).checked, branch: normBranch(b.value), base: detached ? r.bases[0] : base, detached, ref: base === '@pr' };
   });
   const root = rows[0];
   const repos = rows.slice(1).filter((r) => r.on);
@@ -1586,7 +1920,7 @@ function nState() {
   const input = {
     key,
     title: title || undefined,
-    root: root.detached ? { detached: true, base: root.base } : { branch: root.branch, base: root.base },
+    root: root.detached ? (root.ref ? { detached: true, branch: root.branch } : { detached: true, base: root.base }) : { branch: root.branch, base: root.base },
     repos: repos.map((r) => (r.detached ? { name: r.name, branch: r.branch, detached: true } : { name: r.name, branch: r.branch, base: r.base })),
     runtimes,
     optional,
@@ -1599,10 +1933,10 @@ function nState() {
 function nCli(st) {
   const def = (r) => r.bases[0];
   return (
-    `${ty()} add ${st.key || '<KEY>'}` +
-    (st.title ? ` --title ${JSON.stringify(st.title)}` : '') +
-    ` root=${st.root.detached ? '@detached' : st.root.branch}${!st.root.detached && st.root.base !== def(st.root) ? '@' + st.root.base : ''}` +
-    st.repos.map((r) => ` ${r.name}=${r.branch}${r.detached ? '@detached' : r.base !== def(r) ? '@' + r.base : ''}`).join('') +
+    `${ty()} add ${st.key ? shq(st.key) : '<KEY>'}` +
+    (st.title ? ` --title ${/^[^"$\`\\!]*$/.test(st.title) ? `"${st.title}"` : shq(st.title)}` : '') +
+    ` ${shq(`root=${st.root.detached ? `${st.root.ref ? st.root.branch : ''}@detached` : st.root.branch}${!st.root.detached && st.root.base !== def(st.root) ? '@' + st.root.base : ''}`)}` +
+    st.repos.map((r) => ` ${shq(`${r.name}=${r.branch}${r.detached ? '@detached' : r.base !== def(r) ? '@' + r.base : ''}`)}`).join('') +
     Object.entries(st.input.runtimes)
       .map(([s, v]) => ` --run ${s}=${v}`)
       .join('') +
@@ -1678,6 +2012,73 @@ async function nPlan(st) {
   $('#nCreate').disabled = !!plan.problems.length || !!N.op;
 }
 
+/** Fills the dialog from a pull request link or a branch: repos that have the branch are ticked with it. */
+async function nResolve() {
+  const q = $('#nFrom').value.trim();
+  const msg = $('#nFromMsg');
+  if (!q || N.op) return;
+  const seq = ++N.fromSeq;
+  $('#nFromBtn').disabled = true;
+  msg.hidden = false;
+  msg.style.color = '';
+  msg.innerHTML = `${ICON.busy} Looking for the branch in every repo…`;
+  try {
+    const t = await post('/api/pulls/resolve', { query: q });
+    if (seq !== N.fromSeq) return;
+    $('#nTitle').value = t.title;
+    $('#nKey').value = t.key;
+    const option = (sel, value, label) => {
+      if (![...sel.options].some((o) => o.value === value)) sel.add(new Option(label, value));
+      sel.value = value;
+    };
+    nRows().forEach((r, i) => {
+      if (!r.available) return;
+      const x = t.repos.find((y) => y.name === r.name);
+      const b = $('#b_' + i);
+      const sel = $('#x_' + i);
+      if (!r.fixed) $('#r_' + i).checked = !!x?.hasBranch;
+      b.dataset.touched = '1';
+      if (x?.hasBranch) {
+        b.value = x.branch;
+        if (!x.detached) option(sel, x.base, `from ${x.base}`);
+        else if (r.fixed) option(sel, '@pr', `detached at ${x.branch}`);
+        else sel.value = '@detached';
+      } else {
+        // Not part of the change: when included anyway, it stands at its base, detached.
+        b.value = r.bases[0];
+        sel.value = '@detached';
+      }
+    });
+    const has = t.repos.filter((r) => r.hasBranch);
+    const prs = has.filter((r) => r.pr).map((r) => `<a class="link" href="${esc(r.pr.url)}" target="_blank" rel="noopener">${esc(r.name)}#${r.pr.number} ${ICON.ext}</a>`);
+    msg.innerHTML =
+      `Found <span class="mono">${esc(t.branch)}</span> in ${esc(has.map((r) => r.name).join(', '))}${prs.length ? ` · ${prs.join(' ')}` : ''}. Tick the repos to check out.` +
+      (t.workspace ? `<div style="color:var(--yellow)">Already checked out in the workspace ${esc(t.workspace)}. <button class="link" type="button" id="nFromOpen">Open it</button></div>` : '') +
+      t.warnings.map((w) => `<div style="color:var(--yellow)">${esc(w)}</div>`).join('');
+    const open = $('#nFromOpen');
+    if (open)
+      open.onclick = () => {
+        closeNew();
+        select(t.workspace);
+      };
+    nPreview();
+  } catch (e) {
+    if (seq !== N.fromSeq) return;
+    msg.style.color = 'var(--red)';
+    msg.textContent = e.message;
+  } finally {
+    $('#nFromBtn').disabled = false;
+  }
+}
+$('#nFromBtn').onclick = nResolve;
+$('#nFrom').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    nResolve();
+  }
+});
+$('#nFrom').addEventListener('paste', () => setTimeout(nResolve));
+
 function nFreeze(on) {
   $('#nCreate').hidden = on;
   $('#nFields').hidden = on;
@@ -1698,7 +2099,7 @@ function resetNew() {
   $('#nCancel').hidden = false;
   $('#nCancel').disabled = false;
 }
-async function openNew() {
+async function openNew(opts) {
   if (N.op) {
     $('#newScrim').hidden = false;
     return;
@@ -1712,9 +2113,14 @@ async function openNew() {
   $('#nTitle').value = '';
   $('#nKey').value = '';
   $('#nShare').value = S.meta.cache ? 'on' : 'off';
+  const from = typeof opts?.from === 'string' ? opts.from : null;
+  N.fromSeq++;
+  $('#nFrom').value = from ?? '';
+  $('#nFromMsg').hidden = true;
   $('#newScrim').hidden = false;
   nPreview();
-  $('#nTitle').focus();
+  $(from === null ? '#nTitle' : '#nFrom').focus();
+  if (from) nResolve();
 }
 function closeNew(force) {
   if (N.op && !force) return;
@@ -1883,6 +2289,8 @@ function palItems(q) {
   items.push(
     { g: G, label: 'New workspace', kbd: 'C', run: openNew },
     { g: G, label: 'Go to Ports', kbd: 'P', run: () => go('ports') },
+    { g: G, label: 'Go to Pull requests', kbd: 'R', run: () => go('pulls') },
+    { g: G, label: 'Review a pull request or branch…', run: () => openNew({ from: '' }) },
     { g: G, label: 'Go to Caches', run: () => go('caches') },
     { g: G, label: 'Check for Treeyard updates', run: () => go('updates') },
     { g: G, label: 'Run doctor', run: openDoctor },
@@ -1996,6 +2404,7 @@ document.addEventListener('keydown', (e) => {
     openNew();
   }
   if (e.key === 'p') go('ports');
+  if (e.key === 'r') go('pulls');
   if (e.key === 'e' && S.view === 'worktrees' && cur()) {
     e.preventDefault();
     openVsc($('#vscBtn'), cur());
@@ -2034,6 +2443,7 @@ function render(force = true) {
   $('#paneDetail').classList.toggle('noprops', S.view !== 'worktrees' || !cur());
   $('#app').classList.toggle('nosel', S.view === 'worktrees' && !S.selected);
   $('#app').classList.toggle('vother', S.view !== 'worktrees');
+  syncAddress();
 }
 
 // Keep focus on the same control across re-renders.
@@ -2134,4 +2544,9 @@ setInterval(async () => {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refresh();
 });
-refresh().then(() => get('/api/caches').then((c) => ((S.views.caches = c), S.st && renderSide())).catch(() => {}));
+refresh()
+  .then(() => {
+    if (S.view !== 'worktrees') loadView(S.view);
+    if (START.get('new') === '1' && S.st && !S.st.project.configError) openNew();
+  })
+  .then(() => get('/api/caches').then((c) => ((S.views.caches = c), S.st && renderSide())).catch(() => {}));
