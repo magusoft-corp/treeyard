@@ -75,9 +75,14 @@ jobs:
       - run: scripts/service-smoke.sh
 
   desktop:
-    name: desktop package (Linux, unpacked)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    name: desktop packages (${{ matrix.os }})
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux x64: AppImage and .deb. macOS arm64: .dmg, signed ad hoc.
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -85,12 +90,37 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run desktop:dir
-      - name: The packaged app serves the UI and writes a ty command that needs no Node
+      - run: npm run build
+      - name: Package
         run: |
-          export TREEYARD_HOME="$RUNNER_TEMP/treeyard-home"
-          # Runners restrict unprivileged user namespaces and the unpacked chrome-sandbox isn't setuid; the .deb installs it setuid with an AppArmor profile.
-          xvfb-run -a dist-desktop/linux-unpacked/treeyard --no-sandbox &
-          for i in $(seq 1 30); do [ -x "$TREEYARD_HOME/bin/ty" ] && curl -fsS -o /dev/null "http://127.0.0.1:7701/?t=$(node -p 'require(process.env.TREEYARD_HOME + "/desktop.json").token')" && break; sleep 1; done
-          curl -fsS -o /dev/null "http://127.0.0.1:7701/?t=$(node -p 'require(process.env.TREEYARD_HOME + "/desktop.json").token')"
-          test "$(env -i HOME="$HOME" PATH=/usr/bin:/bin TREEYARD_HOME="$TREEYARD_HOME" "$TREEYARD_HOME/bin/ty" --version)" = "$(node -p 'require("./package.json").version')"
+          extra=()
+          [ "$RUNNER_OS" != macOS ] || extra+=(-c.mac.identity=- -c.mac.notarize=false)
+          npx electron-builder --publish never "${extra[@]}"
+      - name: The installed .deb starts with its sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ./dist-desktop/*.deb xvfb libfuse2t64
+          scripts/desktop-smoke.sh xvfb-run -a /opt/Treeyard/treeyard
+      - name: The AppImage starts
+        if: runner.os == 'Linux'
+        run: |
+          chmod +x dist-desktop/*.AppImage
+          # AppArmor on Ubuntu 24.04 stops the sandbox of an AppImage; the README sends those users to the .deb.
+          scripts/desktop-smoke.sh xvfb-run -a dist-desktop/*.AppImage --no-sandbox
+      - name: The app from the DMG starts
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil attach dist-desktop/*.dmg -nobrowse -mountpoint "$RUNNER_TEMP/dmg"
+          cp -R "$RUNNER_TEMP/dmg/Treeyard.app" "$RUNNER_TEMP/Treeyard.app"
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          codesign --verify --deep --strict "$RUNNER_TEMP/Treeyard.app"
+          scripts/desktop-smoke.sh "$RUNNER_TEMP/Treeyard.app/Contents/MacOS/Treeyard"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: treeyard-desktop-${{ matrix.os }}
+          path: |
+            dist-desktop/*.AppImage
+            dist-desktop/*.deb
+            dist-desktop/*.dmg
+          retention-days: 14
