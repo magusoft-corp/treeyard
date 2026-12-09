@@ -93,6 +93,12 @@ The desktop app and its `ty` command set these for themselves:
 | `TREEYARD_DESKTOP` | Set to `1` by the desktop app and its `ty` command. Commands shown to you read `ty …` instead of `npx ty …`, update checks ask GitHub releases, and `TREEYARD_UPDATE_FROM` and `updateFrom` are ignored. |
 | `TREEYARD_TY` | Path of the desktop app's `ty` command (`~/.treeyard/bin/ty`). When it exists, `ty agents add` registers it as the command agents start. |
 
+For trying the desktop app's over-the-air update:
+
+| Variable | Effect |
+| --- | --- |
+| `TREEYARD_UPDATE_FEED` | URL of a folder with `latest-linux.yml` or `latest-mac.yml` and the files they name, as `electron-builder` writes them. A packaged desktop app started with it takes its updates from there instead of GitHub releases. |
+
 For tests and sandboxes:
 
 | Variable | Effect |

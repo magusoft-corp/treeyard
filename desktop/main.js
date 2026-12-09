@@ -242,7 +242,14 @@ async function start() {
   wrapper = await writeWrapper();
   process.env.TREEYARD_DESKTOP = '1';
   if (wrapper) process.env.TREEYARD_TY = wrapper;
-  const updater = createUpdater();
+  const updater = createUpdater({
+    beforeQuit: () => (quitting = true),
+    // An AppImage update is written under the new version's file name, so ty must follow it.
+    moved: (path) => {
+      process.env.APPIMAGE = path;
+      void writeWrapper().catch(() => {});
+    },
+  });
   srv = await serve(null, { machine: true, desktop: true, desktopUpdate: updater, port: (await portFree(config.port)) ? config.port : 0, token: config.token, open: false, quiet: true });
   for (const part of ['persist:remote', 'prompt']) session.fromPartition(part).setPermissionRequestHandler((_c, _p, done) => done(false));
   buildMenu();

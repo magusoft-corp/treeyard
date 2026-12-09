@@ -68,8 +68,9 @@ Download it from the [releases page](https://github.com/magusoft-corp/treeyard/r
 - **The `ty` command:** every start of an installed app writes `~/.treeyard/bin/ty`, which runs the CLI and the MCP server from inside the app.
   **Treeyard → Install ty command** links it to `~/.local/bin/ty` and tells you when that folder is not on your `PATH`.
   AI agents registered from the app start the same command.
-- **Updates:** the Updates view asks GitHub for the newest release (pre-releases too on the beta channel) and links to the download.
-  Install the new file over the old one; workspaces, stacks and settings stay.
+- **Updates:** the app updates itself from GitHub releases (pre-releases too on the beta channel): it downloads a new version in the background and installs it on **Restart to update**; a `.deb` asks for your password.
+  macOS installs updates only for a build signed with a Developer ID; an ad hoc signed build links to the download instead, which you install over the old app.
+  Workspaces, stacks and settings stay.
 - **Other machines:** **Treeyard → Connect to another Treeyard…** opens the network link of another machine in its own window.
   With network access on, closing the window keeps Treeyard serving from the tray; otherwise closing it quits.
 

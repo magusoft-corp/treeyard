@@ -397,7 +397,7 @@ function renderList() {
     const s = S.st.settings;
     p.innerHTML = `${head('Updates')}<div class="scroll" style="padding:16px;display:grid;gap:14px;align-content:start">${banner}
       <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install mode</span><span class="chip">${S.st.mode === 'desktop' ? 'Desktop app' : S.st.mode === 'machine' ? 'Machine service' : 'Project'}</span></div>
-      <p class="muted" style="margin:0">${S.st.mode === 'desktop' ? 'Treeyard runs as a desktop app for every registered project. A new version is a new installer from the GitHub releases page; install it over this one.' : S.st.mode === 'machine' ? 'Treeyard runs as a machine service for every registered project. It installs new versions next to the current one, checks their health before switching, and keeps the old one for rollback.' : 'Treeyard is a dev dependency of this project, pinned in <span class="mono">package.json</span>, so everyone runs the same version. Updating changes the project files; you commit that like any other change.'}</p>
+      <p class="muted" style="margin:0">${S.st.mode === 'desktop' ? 'Treeyard runs as a desktop app for every registered project. New versions download in the background from the GitHub releases and install when you restart it.' : S.st.mode === 'machine' ? 'Treeyard runs as a machine service for every registered project. It installs new versions next to the current one, checks their health before switching, and keeps the old one for rollback.' : 'Treeyard is a dev dependency of this project, pinned in <span class="mono">package.json</span>, so everyone runs the same version. Updating changes the project files; you commit that like any other change.'}</p>
       <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Check for updates<div class="note">${S.st.mode === 'desktop' ? 'Asks GitHub for the newest release; never sends project names or paths' : 'Sends only the package name to your npm registry; never project names or paths'}</div></span><button class="switch" type="button" role="switch" id="uCheck" aria-checked="${s.updateCheck}" aria-label="Check for updates"></button></div>
       <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Channel</span><span class="seg" role="group" aria-label="Channel"><button type="button" data-ch="stable" aria-pressed="${s.channel === 'stable'}">Stable</button><button type="button" data-ch="beta" aria-pressed="${s.channel === 'beta'}">Beta</button></span></div>
       <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install patch releases automatically<div class="note">${S.st.mode === 'machine' ? 'Patch releases only, never younger than 3 days, and only while nothing runs; minor and major versions always ask' : S.st.mode === 'desktop' ? 'The desktop app downloads every update in the background while update checks are on, and installs it when you restart' : 'Not available in a project: the version is pinned with the project'}</div></span><button class="switch" type="button" role="switch" id="uAuto" aria-checked="${S.st.mode === 'machine' && !!s.autoUpdate}" aria-label="Install patch releases automatically" ${S.st.mode === 'machine' ? '' : 'disabled'}></button></div>
@@ -1553,12 +1553,15 @@ function renderUpdatesDetail() {
     };
   const back = $('#uBack');
   if (back) back.onclick = () => machineOp('/api/machine/rollback', {}, `${ICON.ok} Rolled back to ${esc(S.st.machine.previous)}; workspaces created meanwhile are kept`);
-  const ota = (body) => post('/api/desktop/update', body).then((x) => ((S.st.desktopUpdate = x), render()), fail);
-  if ($('#uOta')) $('#uOta').onclick = () => ota({ action: 'check' });
+  if ($('#uOta'))
+    $('#uOta').onclick = () => {
+      $('#uOta').disabled = true;
+      post('/api/desktop/update', { action: 'check' }).then(() => toast('Downloading the update in the background'), fail);
+    };
   if ($('#uRestart'))
     $('#uRestart').onclick = () => {
       $('#uRestart').disabled = true;
-      ota({ action: 'install' });
+      post('/api/desktop/update', { action: 'install' }).then(() => toast('Restarting to install the update…'), (e) => (($('#uRestart').disabled = false), fail(e)));
     };
   $('#uNow').onclick = async () => {
     if (S.st.mode === 'desktop' && S.st.desktopUpdate?.supported) post('/api/desktop/update', { action: 'check' }).catch(() => {});

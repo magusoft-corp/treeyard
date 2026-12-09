@@ -17,7 +17,7 @@ extraMetadata:
   main: desktop/main.js
   desktopName: treeyard.desktop
 artifactName: Treeyard-${version}-${os}-${arch}.${ext}
-# Over-the-air updates read latest-*.yml, or beta-*.yml for a beta version, from the GitHub release of each version.
+# Over-the-air updates read latest-linux.yml and latest-mac.yml from the GitHub release of each version.
 publish:
   provider: github
   owner: magusoft-corp
