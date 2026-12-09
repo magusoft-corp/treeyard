@@ -4,6 +4,8 @@ Treeyard gives each development task its own checkout and its own Docker Compose
 A workspace is a git worktree of your root repo plus worktrees of the repos or submodules the task touches, with an isolated stack on its own block of ports.
 You drive it from the `ty` command or from a local web UI (`ty ui`).
 
+**[Read the user guide and reference](https://magusoft-corp.github.io/treeyard/)**: installation, a tutorial, every command and config key.
+
 ![The Treeyard web UI with four workspaces of the example shop project](docs/images/hero.png)
 
 It works with any project that runs its local stack with Docker Compose: a single repo, or a root repo with submodules or nested repos.
@@ -17,7 +19,7 @@ Each project describes itself in a committed `treeyard.config.ts`; Treeyard know
 ## Requirements
 
 - Linux on x64, or macOS on Apple silicon (arm64). Linux on arm64 and macOS on Intel aren't supported yet.
-- Node.js 22.12 or newer.
+- Node.js 22.12 or newer, for the npm install and the machine service; the [desktop app](#desktop-app) needs none.
 - Git 2.38 or newer.
 - Docker with Compose v2.24 or newer (Docker Desktop, OrbStack or Colima all work).
 
@@ -63,7 +65,7 @@ Download it from the [releases page](https://github.com/magusoft-corp/treeyard/r
 - **macOS without a notarized build:** when macOS says the app can't be opened, run `xattr -dr com.apple.quarantine /Applications/Treeyard.app` once, or allow it under System Settings → Privacy & Security.
 - **Windows:** there is no Windows build.
   Install the `.deb` inside WSL2 (Ubuntu), where Git and Docker run too; with WSLg the window opens on the Windows desktop.
-- **The `ty` command:** every start of the app writes `~/.treeyard/bin/ty`, which runs the CLI and the MCP server from inside the app.
+- **The `ty` command:** every start of an installed app writes `~/.treeyard/bin/ty`, which runs the CLI and the MCP server from inside the app.
   **Treeyard → Install ty command** links it to `~/.local/bin/ty` and tells you when that folder is not on your `PATH`.
   AI agents registered from the app start the same command.
 - **Updates:** the Updates view asks GitHub for the newest release (pre-releases too on the beta channel) and links to the download.
@@ -192,7 +194,7 @@ A command that runs in a service or repo the workspace doesn't include is listed
 
 ### The compose file
 
-Write a compose file for workspace stacks (it can extend your main one) with these rules, which `ty check` and every start enforce:
+Write a compose file for workspace stacks (it can extend your main one) with these rules, which `ty check` and every start enforce (the [compose file reference](https://magusoft-corp.github.io/treeyard/reference/compose-file) lists every rule):
 
 - Publish ports only as `"127.0.0.1:${SOME_PORT}:<container port>"`, using the env vars from `compose.services.*.ports`.
   Test databases use known passwords, so nothing binds other interfaces.
@@ -220,6 +222,8 @@ Compose files, templates, hooks and `ty env` see:
 | `COMPOSE_PROJECT_NAME`, `COMPOSE_FILE` | So hooks can call `docker compose` directly |
 
 ## Commands
+
+Every option of every command is in the [command line reference](https://magusoft-corp.github.io/treeyard/reference/cli).
 
 | Command | What it does |
 |---|---|
@@ -333,7 +337,7 @@ For any other agent, add the setup that `ty agents ls --json` or the AI agents v
 `<workspaces dir>/<KEY>/` is a worktree of the root repo.
 Each chosen repo is added with `git -C <main checkout>/<path> worktree add <workspace>/<path>`, so it shares the main checkout's objects and nothing is cloned.
 Repos you didn't choose stay empty folders.
-The [spike](docs/spike-nested-worktrees.md) records how Git behaves with this layout.
+The [spike](docs/contributing/spike-nested-worktrees.md) records how Git behaves with this layout.
 
 **Ports.**
 Each workspace gets a block of 100 ports at `20000 + slot × 100`, below 32768 and so outside Linux's ephemeral range.
@@ -453,7 +457,7 @@ node <path-to-treeyard>/dist/cli.js ui
 
 ## How the spec is covered
 
-[docs/spec-coverage.md](docs/spec-coverage.md) maps every requirement of the [spec](docs/spec.md) to where it is built and the test that proves it, with the known limits.
+[docs/contributing/spec-coverage.md](docs/contributing/spec-coverage.md) maps every requirement of the [spec](docs/contributing/spec.md) to where it is built and the test that proves it, with the known limits.
 
 ## Development
 

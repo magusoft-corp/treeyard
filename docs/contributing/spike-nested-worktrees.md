@@ -1,7 +1,7 @@
 # Spike: nested root-plus-submodule worktrees
 
 This answers the spec's open question "Does the nested root-plus-submodule worktree layout hold up on current Git versions?".
-The script is [scripts/spike-nested-worktrees.sh](../scripts/spike-nested-worktrees.sh); CI runs it on Linux and macOS.
+The script is [scripts/spike-nested-worktrees.sh](https://github.com/magusoft-corp/treeyard/blob/master/scripts/spike-nested-worktrees.sh); CI runs it on Linux and macOS.
 
 ## Result
 
