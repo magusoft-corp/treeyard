@@ -67,7 +67,11 @@ async function writeWrapper() {
     'const p=require("node:path"),f=require("node:fs"),u=require("node:url");const d=p.dirname(process.execPath);' +
     'const c=[p.join(d,"resources","app","dist","cli.js"),p.join(d,"..","Resources","app","dist","cli.js")].find((x)=>f.existsSync(x));' +
     'if(!c){console.error("Treeyard: the command line was not found in the app. Start Treeyard once to repair ty.");process.exit(127)}' +
+    'if(process.env.APPIMAGE&&process.argv[1]==="--no-sandbox")process.argv.splice(1,1);' +
     'import(u.pathToFileURL(c).href)';
+  // An AppImage adds --no-sandbox itself where user namespaces are off, in front of -e, which Node refuses.
+  // Passing the flag as an argument stops that; the boot script drops it again.
+  const mark = process.env.APPIMAGE ? ' --no-sandbox' : '';
   const script = `#!/bin/sh
 app=${shq(exe)}
 if [ ! -x "$app" ]; then
@@ -75,7 +79,7 @@ if [ ! -x "$app" ]; then
   exit 127
 fi
 export TREEYARD_DESKTOP=1 TREEYARD_TY=${shq(file)}
-ELECTRON_RUN_AS_NODE=1 exec "$app" -e ${shq(boot)} -- "$@"
+ELECTRON_RUN_AS_NODE=1 exec "$app" -e ${shq(boot)} --${mark} "$@"
 `;
   await mkdir(join(paths.home(), 'bin'), { recursive: true });
   await writeFile(`${file}.tmp`, script, { mode: 0o755 });

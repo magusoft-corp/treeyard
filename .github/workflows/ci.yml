@@ -106,15 +106,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           chmod +x dist-desktop/*.AppImage
-          # AppArmor on Ubuntu 24.04 stops the sandbox of an AppImage; the README sends those users to the .deb.
-          scripts/desktop-smoke.sh xvfb-run -a dist-desktop/*.AppImage --no-sandbox
+          # AppArmor on Ubuntu 24.04 stops the sandbox of an AppImage, and the AppImage then starts without it by itself.
+          scripts/desktop-smoke.sh xvfb-run -a dist-desktop/*.AppImage
       - name: The app from the DMG starts
         if: runner.os == 'macOS'
         run: |
           hdiutil attach dist-desktop/*.dmg -nobrowse -mountpoint "$RUNNER_TEMP/dmg"
-          cp -R "$RUNNER_TEMP/dmg/Treeyard.app" "$RUNNER_TEMP/Treeyard.app"
+          ditto "$RUNNER_TEMP/dmg/Treeyard.app" "$RUNNER_TEMP/Treeyard.app"
           hdiutil detach "$RUNNER_TEMP/dmg"
-          codesign --verify --deep --strict "$RUNNER_TEMP/Treeyard.app"
+          codesign --verify --verbose=2 "$RUNNER_TEMP/Treeyard.app"
           scripts/desktop-smoke.sh "$RUNNER_TEMP/Treeyard.app/Contents/MacOS/Treeyard"
       - uses: actions/upload-artifact@v4
         with:

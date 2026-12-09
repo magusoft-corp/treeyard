@@ -222,7 +222,10 @@ describe.skipIf(!LAN)('port forwarding', () => {
   const fw = new PortForwarder();
 
   beforeAll(async () => {
-    echo = createServer((s) => s.on('data', (d) => s.write(`echo:${d}`)));
+    echo = createServer((s) => {
+      s.on('error', () => {});
+      s.on('data', (d) => s.write(`echo:${d}`));
+    });
     await new Promise<void>((r) => echo.listen(0, LOCAL, () => r()));
     port = (echo.address() as { port: number }).port;
   });
