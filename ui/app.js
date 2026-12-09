@@ -176,7 +176,7 @@ async function refresh() {
 
 function detailSig() {
   const w = cur();
-  return JSON.stringify([S.view, S.tab, w, w && S.details[w.key], w && S.runs[w.key], S.justCreated, S.views[S.view], S.view === 'pulls' && PL, S.st?.network, S.st?.remote]);
+  return JSON.stringify([S.view, S.tab, w, w && S.details[w.key], w && S.runs[w.key], S.justCreated, S.views[S.view], S.view === 'pulls' && PL, S.st?.network, S.st?.remote, S.view === 'updates' && S.st?.desktopUpdate]);
 }
 
 async function loadDetail(key) {
@@ -278,7 +278,7 @@ function renderSide() {
   $('#nProj').textContent = st.project.name;
   $('#cWt').textContent = ws().length;
   $('#cOrph').textContent = st.orphans || '';
-  $('#cUpd').textContent = st.update?.newer ? '1 new' : '';
+  $('#cUpd').textContent = st.desktopUpdate?.status === 'ready' ? 'Restart' : st.update?.newer ? '1 new' : '';
   $('#cPorts').textContent = ws().filter((w) => w.block).length ? `${ws().filter((w) => w.block).length} blocks` : '';
   const caches = S.views.caches?.rows;
   $('#cCache').textContent = caches ? `${GB(caches.reduce((a, c) => a + c.size, 0))} GB` : '';
@@ -400,7 +400,7 @@ function renderList() {
       <p class="muted" style="margin:0">${S.st.mode === 'desktop' ? 'Treeyard runs as a desktop app for every registered project. A new version is a new installer from the GitHub releases page; install it over this one.' : S.st.mode === 'machine' ? 'Treeyard runs as a machine service for every registered project. It installs new versions next to the current one, checks their health before switching, and keeps the old one for rollback.' : 'Treeyard is a dev dependency of this project, pinned in <span class="mono">package.json</span>, so everyone runs the same version. Updating changes the project files; you commit that like any other change.'}</p>
       <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Check for updates<div class="note">${S.st.mode === 'desktop' ? 'Asks GitHub for the newest release; never sends project names or paths' : 'Sends only the package name to your npm registry; never project names or paths'}</div></span><button class="switch" type="button" role="switch" id="uCheck" aria-checked="${s.updateCheck}" aria-label="Check for updates"></button></div>
       <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Channel</span><span class="seg" role="group" aria-label="Channel"><button type="button" data-ch="stable" aria-pressed="${s.channel === 'stable'}">Stable</button><button type="button" data-ch="beta" aria-pressed="${s.channel === 'beta'}">Beta</button></span></div>
-      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install patch releases automatically<div class="note">${S.st.mode === 'machine' ? 'Patch releases only, never younger than 3 days, and only while nothing runs; minor and major versions always ask' : S.st.mode === 'desktop' ? 'Not available in the desktop app: download the new installer' : 'Not available in a project: the version is pinned with the project'}</div></span><button class="switch" type="button" role="switch" id="uAuto" aria-checked="${S.st.mode === 'machine' && !!s.autoUpdate}" aria-label="Install patch releases automatically" ${S.st.mode === 'machine' ? '' : 'disabled'}></button></div>
+      <div class="prop" style="grid-template-columns:minmax(0,1fr) auto"><span>Install patch releases automatically<div class="note">${S.st.mode === 'machine' ? 'Patch releases only, never younger than 3 days, and only while nothing runs; minor and major versions always ask' : S.st.mode === 'desktop' ? 'The desktop app downloads every update in the background while update checks are on, and installs it when you restart' : 'Not available in a project: the version is pinned with the project'}</div></span><button class="switch" type="button" role="switch" id="uAuto" aria-checked="${S.st.mode === 'machine' && !!s.autoUpdate}" aria-label="Install patch releases automatically" ${S.st.mode === 'machine' ? '' : 'disabled'}></button></div>
       <p class="note" style="margin:0">Settings live in <span class="mono">~/.treeyard/config.json</span>.</p>
       ${S.st.machine?.history?.length ? `<div class="sect"><h3>History</h3><div class="files">${S.st.machine.history.map((h) => `<div><span class="mono" style="width:56px">${esc(h.version)}</span><span class="muted">${esc(new Date(h.at).toLocaleDateString())} · ${esc(h.status)}</span></div>`).join('')}</div></div>` : ''}</div>`;
     const ua = $('#uAuto');
@@ -1435,11 +1435,22 @@ function renderOrphansDetail() {
 function renderUpdatesDetail() {
   const d = $('#paneDetail');
   const u = S.views.updates ?? S.st.update;
+  const du = S.st.mode === 'desktop' ? S.st.desktopUpdate : null;
+  const otaBusy = du?.supported && ['downloading', 'ready'].includes(du.status);
   d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Updates</b></div><span class="sp"></span><button class="btn" type="button" id="uNow">Check now</button></div>
     <div class="content">
       <div class="prop"><span class="k">Running</span><span class="v mono">${esc(S.st.version)}</span></div>
       ${
-        !u?.checked
+        otaBusy
+          ? `<div class="callout"><div class="grow"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">Treeyard ${esc(du.version ?? '')}</b>${u?.notes && u.latest === du.version ? `<a class="link" href="${esc(u.notes)}" target="_blank" rel="noopener">Release notes ${ICON.ext}</a>` : ''}</div>
+            ${
+              du.status === 'ready'
+                ? `<p style="margin:8px 0">${ICON.ok} Downloaded. Restart Treeyard to finish the update${du.kind === 'deb' ? '; your system asks for your password to install the package' : ''}.</p>
+              <div class="acts"><button class="btn primary" type="button" id="uRestart">Restart to update</button></div>
+              <div class="note">Workspaces, stacks and settings stay as they are.${du.kind === 'deb' ? '' : ' Quitting Treeyard installs it too.'}</div>`
+                : `<p style="margin:8px 0">${ICON.busy} Downloading in the background… ${esc(String(du.percent))}%</p><div class="note">Treeyard keeps working meanwhile.</div>`
+            }</div></div>`
+          : !u?.checked
           ? '<div class="callout"><div class="grow">Update checks are off.</div></div>'
           : u.error
             ? `<div class="callout"><div class="grow">${esc(u.error)}. That’s not a failure; Treeyard keeps working.</div></div>`
@@ -1449,7 +1460,10 @@ function renderUpdatesDetail() {
             ${u.breaking ? `<div class="callout warn" style="margin-top:8px">${ICON.orphan}<div class="grow"><b>Breaking change.</b> ${esc(u.latest)} may need changes to treeyard.config.ts; read the release notes first.<label class="note" style="display:flex;gap:6px;align-items:center;margin-top:6px"><input type="checkbox" id="uAck"> I’ve read the breaking change</label></div></div>` : '<p style="margin:8px 0">Read the release notes before updating.</p>'}
             ${
               S.st.mode === 'desktop'
-                ? `<div class="acts"><a class="btn primary" href="${esc(u.download ?? u.notes ?? '')}" target="_blank" rel="noopener">Download ${esc(u.latest)}</a></div>
+                ? du?.supported && du.status !== 'error'
+                  ? `<div class="acts"><button class="btn primary" type="button" id="uOta">Update to ${esc(u.latest)}</button></div>
+              <div class="note">Downloads in the background, then asks you to restart. Workspaces, stacks and settings stay as they are.</div>`
+                  : `${du?.status === 'error' ? `<div class="note" style="color:var(--yellow)">The update couldn’t be installed from here: ${esc(du.error ?? 'unknown error')}.</div>` : ''}<div class="acts"><a class="btn primary" href="${esc(u.download ?? u.notes ?? '')}" target="_blank" rel="noopener">Download ${esc(u.latest)}</a></div>
               <div class="note">Install the download over this version. Workspaces, stacks and settings stay as they are.</div>`
                 : S.st.mode === 'machine'
                 ? `<div class="note" style="margin-top:8px">${S.st.ops.length ? `<span style="color:var(--yellow)">Waiting: ${S.st.ops.length} operation${S.st.ops.length > 1 ? 's are' : ' is'} running. Stacks keep running either way.</span>` : 'Running stacks keep running.'}</div>
@@ -1539,11 +1553,19 @@ function renderUpdatesDetail() {
     };
   const back = $('#uBack');
   if (back) back.onclick = () => machineOp('/api/machine/rollback', {}, `${ICON.ok} Rolled back to ${esc(S.st.machine.previous)}; workspaces created meanwhile are kept`);
+  const ota = (body) => post('/api/desktop/update', body).then((x) => ((S.st.desktopUpdate = x), render()), fail);
+  if ($('#uOta')) $('#uOta').onclick = () => ota({ action: 'check' });
+  if ($('#uRestart'))
+    $('#uRestart').onclick = () => {
+      $('#uRestart').disabled = true;
+      ota({ action: 'install' });
+    };
   $('#uNow').onclick = async () => {
+    if (S.st.mode === 'desktop' && S.st.desktopUpdate?.supported) post('/api/desktop/update', { action: 'check' }).catch(() => {});
     try {
       S.views.updates = await get('/api/updates?force=1');
       const x = S.views.updates;
-      toast(!x.checked ? 'Update checks are off' : x.error ? esc(x.error) : x.newer ? `${esc(x.latest)} is available` : 'Checked npm: no newer version');
+      toast(!x.checked ? 'Update checks are off' : x.error ? esc(x.error) : x.newer ? `${esc(x.latest)} is available` : `Checked ${S.st.mode === 'desktop' ? 'GitHub' : 'npm'}: no newer version`);
       render();
     } catch (e) {
       fail(e);

@@ -107,9 +107,11 @@ jobs:
             dist-desktop/*.AppImage
             dist-desktop/*.deb
             dist-desktop/*.dmg
+            dist-desktop/*.zip
       - name: Upload to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          gh release upload "$GITHUB_REF_NAME" dist-desktop/*.AppImage dist-desktop/*.deb dist-desktop/*.dmg --clobber
+          # latest-*.yml (beta-*.yml for a beta), the zip and the block maps feed the app's over-the-air updates.
+          gh release upload "$GITHUB_REF_NAME" dist-desktop/*.AppImage dist-desktop/*.deb dist-desktop/*.dmg dist-desktop/*.zip dist-desktop/latest*.yml dist-desktop/beta*.yml dist-desktop/*.blockmap --clobber

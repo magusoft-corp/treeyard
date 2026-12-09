@@ -26,6 +26,8 @@ describe('network sessions', () => {
       ['POST', '/api/projects'],
       ['POST', '/api/projects/remove'],
       ['POST', '/api/machine/update'],
+      ['GET', '/api/desktop/update'],
+      ['POST', '/api/desktop/update'],
       ['POST', '/api/settings'],
       ['POST', '/api/network'],
       ['POST', '/api/network/rotate'],
