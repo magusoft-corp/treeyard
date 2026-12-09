@@ -202,6 +202,12 @@ button { cursor: pointer }
 .fieldrow { display: flex; flex-wrap: wrap; gap: 6px }
 .pick { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--raise); font-size: 12.5px; color: var(--fg-2) }
 .pick select { border: 0; background: none; padding: 0; outline: none }
+.pfilter { flex: none; padding: 8px 12px 8px 16px; border-bottom: 1px solid var(--line); align-items: center }
+.pfilter .pick { padding: 0 6px }
+.pfilter .pick select { max-width: 160px; font-size: 12px }
+.pfilter .pick.on { border-color: var(--fg-2); color: var(--fg) }
+.pfcount { flex: none; padding: 6px 16px 0 }
+@media (max-width: 720px) { .pfilter .pick { height: 36px } }
 .repos { border: 1px solid var(--line); border-radius: 8px }
 .repos .rr { display: grid; grid-template-columns: 18px 120px minmax(0, 1fr); gap: 8px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line) }
 .repos .rr:last-child { border-bottom: 0 }

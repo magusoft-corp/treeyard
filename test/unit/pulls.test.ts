@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseQuery, remoteSlug, summarizeChecks } from '../../src/core/pulls.js';
+import { matchPull, parseQuery, remoteSlug, summarizeChecks, type Pull } from '../../src/core/pulls.js';
 
 describe('pull request queries', () => {
   it('reads a pull request link on any host', () => {
@@ -42,5 +42,28 @@ describe('summarizeChecks', () => {
     expect(summarizeChecks([{ status: 'COMPLETED', conclusion: 'SUCCESS' }])).toBe('checks passing');
     expect(summarizeChecks([{ status: 'IN_PROGRESS' }, { status: 'COMPLETED', conclusion: 'SUCCESS' }])).toBe('checks running');
     expect(summarizeChecks([{ status: 'COMPLETED', conclusion: 'FAILURE' }, { status: 'IN_PROGRESS' }])).toBe('1 failing');
+  });
+});
+
+describe('matchPull', () => {
+  const base: Pull = { repo: 'api', number: 1, title: 't', url: '', author: 'ann', branch: 'b', base: 'main', state: 'open', draft: false, fork: false, checks: '', review: 'review required', updatedAt: '', labels: ['Bug'], assignees: [], requested: ['Me'], reviewers: [] };
+  it('needs every criterion to pass', () => {
+    expect(matchPull(base, {}, 'me')).toBe(true);
+    expect(matchPull(base, { repo: 'web' }, 'me')).toBe(false);
+    expect(matchPull(base, { label: 'bug', draft: false }, 'me')).toBe(true);
+    expect(matchPull(base, { draft: true }, 'me')).toBe(false);
+    expect(matchPull(base, { me: 'requested' }, 'me')).toBe(true);
+    expect(matchPull(base, { me: 'assigned' }, 'me')).toBe(false);
+    expect(matchPull(base, { me: 'involved' }, 'me')).toBe(true);
+    expect(matchPull(base, { me: 'author' }, 'ann')).toBe(true);
+  });
+  it('tells your reviews from the decision', () => {
+    expect(matchPull(base, { review: 'not-mine' }, 'me')).toBe(true);
+    expect(matchPull({ ...base, reviewers: ['me'] }, { review: 'mine' }, 'me')).toBe(true);
+    expect(matchPull(base, { review: 'not-mine' }, 'ann')).toBe(false);
+    expect(matchPull(base, { review: 'pending' }, 'me')).toBe(true);
+    expect(matchPull({ ...base, review: 'approved' }, { review: 'pending' }, 'me')).toBe(false);
+    expect(matchPull({ ...base, review: 'changes requested' }, { review: 'changes-requested' }, 'me')).toBe(true);
+    expect(matchPull(base, { me: 'involved' }, '')).toBe(false);
   });
 });

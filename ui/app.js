@@ -1223,16 +1223,83 @@ function renderAgentsDetail() {
 
 // ---------- pull requests ----------
 
-const PL = { sel: null, tab: null, details: {} };
+const PL = { sel: null, tab: null, details: {}, filter: {}, filterFor: null };
 const pullGroups = () => S.views.pulls?.groups ?? [];
 const pullId = (x) => `${x.repo}#${x.number}`;
 const pullKey = (x) => `${PROJECT}:${pullId(x)}`;
 const PR_STATE = { open: 'var(--green)', merged: 'var(--accent)', closed: 'var(--red)' };
 
+// Filters mirror matchPull in src/core/pulls.ts; they stay per project for this browser.
+const PF_KEYS = ['repo', 'label', 'review', 'me', 'draft'];
+const PF_OPTS = {
+  review: [['', 'Any review'], ['not-mine', 'Not reviewed by me'], ['mine', 'Reviewed by me'], ['pending', 'Awaiting decision'], ['approved', 'Approved'], ['changes-requested', 'Changes requested']],
+  me: [['', 'Anyone’s'], ['involved', 'Involving me'], ['assigned', 'Assigned to me'], ['requested', 'My review requested'], ['author', 'Opened by me']],
+  draft: [['', 'Drafts and ready'], ['ready', 'Ready for review'], ['draft', 'Drafts only']],
+};
+const pfStore = () => `ty.pulls.filter.${PROJECT}`;
+function pullFilter() {
+  if (PL.filterFor !== PROJECT) {
+    PL.filterFor = PROJECT;
+    PL.filter = {};
+    try {
+      const saved = JSON.parse(localStorage.getItem(pfStore()) ?? '{}');
+      for (const k of PF_KEYS) if (typeof saved[k] === 'string') PL.filter[k] = saved[k];
+    } catch {}
+  }
+  return PL.filter;
+}
+function setPullFilter(k, val) {
+  const f = pullFilter();
+  if (val) f[k] = val;
+  else delete f[k];
+  try {
+    localStorage.setItem(pfStore(), JSON.stringify(f));
+  } catch {}
+}
+function matchPull(x, f, me) {
+  const same = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+  const mine = (list) => (list ?? []).some((l) => same(l, me));
+  if (f.repo && x.repo !== f.repo) return false;
+  if (f.label && !(x.labels ?? []).some((l) => same(l, f.label))) return false;
+  if (f.draft && x.draft !== (f.draft === 'draft')) return false;
+  if (f.review === 'mine' && !mine(x.reviewers)) return false;
+  if (f.review === 'not-mine' && (mine(x.reviewers) || same(x.author, me))) return false;
+  if (f.review === 'approved' && x.review !== 'approved') return false;
+  if (f.review === 'changes-requested' && x.review !== 'changes requested') return false;
+  if (f.review === 'pending' && ['approved', 'changes requested'].includes(x.review)) return false;
+  if (f.me === 'assigned' && !mine(x.assignees)) return false;
+  if (f.me === 'requested' && !mine(x.requested)) return false;
+  if (f.me === 'author' && !same(x.author, me)) return false;
+  if (f.me === 'involved' && !(mine(x.assignees) || mine(x.requested) || same(x.author, me))) return false;
+  return true;
+}
+const shownPulls = () => {
+  const f = pullFilter();
+  return pullGroups().filter((g) => g.pulls.some((x) => matchPull(x, f, S.views.pulls?.me ?? '')));
+};
+
+function pullFilterBar() {
+  const f = pullFilter();
+  const all = pullGroups().flatMap((g) => g.pulls);
+  const repos = [...new Set([...repoNames(), ...all.map((x) => x.repo)])];
+  const labels = [...new Set(all.flatMap((x) => x.labels ?? []))].sort((a, b) => a.localeCompare(b));
+  if (f.label && !labels.includes(f.label)) labels.unshift(f.label);
+  const opts = {
+    repo: [['', 'All repos'], ...['root', ...repos.filter((r) => r !== 'root')].map((r) => [r, r])],
+    label: [['', 'Any label'], ...labels.map((l) => [l, l])],
+    ...PF_OPTS,
+  };
+  const names = { repo: 'Repo', label: 'Label', review: 'Review', me: 'Whose', draft: 'Draft' };
+  const sel = (k) => `<label class="pick${f[k] ? ' on' : ''}"><select data-pf="${k}" aria-label="Filter by ${names[k].toLowerCase()}">${opts[k].map(([val, text]) => `<option value="${esc(val)}" ${(f[k] ?? '') === val ? 'selected' : ''}>${esc(text)}</option>`).join('')}</select></label>`;
+  const active = PF_KEYS.some((k) => f[k]);
+  return `<div class="fieldrow pfilter" role="group" aria-label="Filter pull requests">${PF_KEYS.map(sel).join('')}${active ? '<button class="link" type="button" id="pfClear">Clear</button>' : ''}</div>`;
+}
+
 function renderPullsList(p, head, banner) {
   const v = S.views.pulls;
-  const groups = pullGroups();
-  $('#cPulls').textContent = groups.length || '';
+  const groups = shownPulls();
+  const total = pullGroups().length;
+  $('#cPulls').textContent = total || '';
   if (!groups.some((g) => g.query === PL.sel)) PL.sel = narrow() ? null : (groups[0]?.query ?? null);
   const rows = groups
     .map(
@@ -1240,7 +1307,7 @@ function renderPullsList(p, head, banner) {
         aria-label="${esc(g.title)}, ${esc(g.pulls.map(pullId).join(', '))}${g.workspace ? `, open in workspace ${esc(g.workspace)}` : ''}">
         <span class="si">${g.workspace ? ICON.running : ICON.none}</span>
         <span class="l1"><span class="id">${esc(g.pulls.map((x) => '#' + x.number).join(' '))}</span>${g.pulls.map((x) => `<span class="rb"><span class="dot" style="background:${repoColor(x.repo)}"></span>${esc(x.repo)}</span>`).join('')}<span style="flex:1"></span><span class="lt muted">${esc(g.author)}</span></span>
-        <span class="t">${esc(g.title)}</span>
+        <span class="t">${g.pulls.every((x) => x.draft) ? '<span class="chip">draft</span> ' : ''}${esc(g.title)}${[...new Set(g.pulls.flatMap((x) => x.labels ?? []))].map((l) => ` <span class="chip">${esc(l)}</span>`).join('')}</span>
       </button>`,
     )
     .join('');
@@ -1250,10 +1317,28 @@ function renderPullsList(p, head, banner) {
       ? `<div class="callout warn" style="margin:12px 16px">${WARN}<div class="grow"><b>The GitHub CLI isn’t installed.</b> Install <span class="mono">gh</span> and run <span class="mono">gh auth login</span> to list pull requests here. A pasted link or a branch name works without it.</div></div>`
       : groups.length
         ? ''
-        : '<div class="empty" style="height:auto;padding:40px 24px">No open pull requests.</div>';
+        : total
+          ? '<div class="empty" style="height:auto;padding:40px 24px">No open pull request matches these filters.</div>'
+          : '<div class="empty" style="height:auto;padding:40px 24px">No open pull requests.</div>';
+  const meNote = v?.gh && !v.me && (pullFilter().me || ['mine', 'not-mine'].includes(pullFilter().review)) ? `<div class="callout warn" style="margin:12px 16px">${WARN}<div class="grow"><b>gh doesn’t know who you are.</b> Run <span class="mono">gh auth login</span> to filter by your reviews and assignments.</div></div>` : '';
+  const filters = v?.gh && total ? `${pullFilterBar()}${groups.length < total ? `<div class="note pfcount">${groups.length} of ${total} shown</div>` : ''}` : '';
   const errors = (v?.errors ?? []).map((e) => `<div class="callout warn" style="margin:12px 16px">${WARN}<div class="grow">${esc(e)}</div></div>`).join('');
   p.innerHTML = `<div class="bar"><h1 style="white-space:nowrap">Pull requests</h1><span class="sp"></span><button class="btn sm" type="button" id="plFrom">From link…</button><button class="btn sm" type="button" id="plReload">Reload</button></div>
-    <div class="scroll">${banner}${errors}${rows}${empty}</div>`;
+    ${filters}<div class="scroll">${banner}${errors}${meNote}${rows}${empty}</div>`;
+  p.querySelectorAll('[data-pf]').forEach(
+    (el) =>
+      (el.onchange = () => {
+        setPullFilter(el.dataset.pf, el.value);
+        render();
+        p.querySelector(`[data-pf="${el.dataset.pf}"]`)?.focus();
+      }),
+  );
+  const clear = $('#pfClear');
+  if (clear)
+    clear.onclick = () => {
+      for (const k of PF_KEYS) setPullFilter(k, '');
+      render();
+    };
   p.querySelectorAll('[data-pull]').forEach(
     (b) =>
       (b.onclick = () => {
@@ -1285,9 +1370,9 @@ async function loadPull(x) {
 
 function renderPullsDetail() {
   const d = $('#paneDetail');
-  const g = pullGroups().find((x) => x.query === PL.sel);
+  const g = shownPulls().find((x) => x.query === PL.sel);
   if (!g) {
-    d.innerHTML = `<div class="empty">${pullGroups().length ? 'Select a pull request' : 'Open a pull request or a colleague’s branch as a workspace: every repo that has the branch gets it checked out, with its own stack.'}</div>`;
+    d.innerHTML = `<div class="empty">${shownPulls().length ? 'Select a pull request' : pullGroups().length ? 'No open pull request matches these filters' : 'Open a pull request or a colleague’s branch as a workspace: every repo that has the branch gets it checked out, with its own stack.'}</div>`;
     return;
   }
   const pull = g.pulls.find((x) => pullId(x) === PL.tab) ?? g.pulls[0];

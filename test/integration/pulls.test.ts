@@ -21,7 +21,8 @@ if (a[0] === 'pr' && a[1] === 'view') {
 } else if (a[0] === 'pr' && a[1] === 'list') {
   const h = a.indexOf('--head');
   console.log(JSON.stringify(d.prs.filter((x) => (h >= 0 ? x.headRefName === a[h + 1] : x.state === 'OPEN'))));
-} else if (a[0] === 'pr' && a[1] === 'diff') console.log('diff --git a/discount.js b/discount.js\\n+1');
+} else if (a[0] === 'api' && a[1] === 'user') console.log('me');
+else if (a[0] === 'pr' && a[1] === 'diff') console.log('diff --git a/discount.js b/discount.js\\n+1');
 else process.exit(1);
 `;
 
@@ -69,7 +70,7 @@ describe('workspaces from pull requests and branches', () => {
     chmodSync(join(bin, 'gh'), 0o755);
     process.env.PATH = `${bin}:${path}`;
     process.env.FAKE_GH = join(bin, 'gh.json');
-    writeFileSync(process.env.FAKE_GH, JSON.stringify({ api: { prs: [pr(12, BRANCH), pr(7, 'patch-1', { isCrossRepository: true, title: 'Fix from a fork', author: { login: 'stranger' } })] }, web: { prs: [pr(31, 'feature/SHOP-10-cart', { title: 'SHOP-10 Show the cart total' })] }, shop: { prs: [] } }));
+    writeFileSync(process.env.FAKE_GH, JSON.stringify({ api: { prs: [pr(12, BRANCH), pr(7, 'patch-1', { isCrossRepository: true, title: 'Fix from a fork', author: { login: 'stranger' } })] }, web: { prs: [pr(31, 'feature/SHOP-10-cart', { title: 'SHOP-10 Show the cart total', isDraft: true, labels: [{ name: 'frontend' }], assignees: [{ login: 'me' }], latestReviews: [{ author: { login: 'me' }, state: 'COMMENTED' }] })] }, shop: { prs: [] } }));
     const web = clone('web');
     git(web, 'switch', '-q', '-c', 'feature/SHOP-10-cart');
     commit(web, 'cart.js', 'cart total');
@@ -168,6 +169,19 @@ describe('workspaces from pull requests and branches', () => {
     expect(d.patch).toContain('diff --git');
   });
 
+  it('filters the list by repo, label, review, assignment and draft', async () => {
+    const ids = async (f: Parameters<typeof listPulls>[1]) => (await listPulls(p, f)).groups.flatMap((g) => g.pulls.map((x) => `${x.repo}#${x.number}`)).sort();
+    expect((await listPulls(p)).me).toBe('me');
+    expect(await ids({ repo: 'web' })).toEqual(['web#31']);
+    expect(await ids({ label: 'Frontend' })).toEqual(['web#31']);
+    expect(await ids({ me: 'assigned' })).toEqual(['web#31']);
+    expect(await ids({ review: 'mine' })).toEqual(['web#31']);
+    expect(await ids({ review: 'not-mine' })).toEqual(['api#12', 'api#7']);
+    expect(await ids({ draft: false })).toEqual(['api#12', 'api#7']);
+    expect(await ids({ draft: true, repo: 'api' })).toEqual([]);
+    await expect(listPulls(p, { repo: 'nope' })).rejects.toThrow(/Unknown repo/);
+  });
+
   it('serves it to the UI and answers 400 to a bad query', async () => {
     const ui = await serve(p, { port: 0, open: false, quiet: true });
     const call = (path: string, body?: unknown) =>
@@ -202,6 +216,15 @@ describe('workspaces from pull requests and branches', () => {
       page.on('pageerror', (e) => errors.push(e.message));
       await page.goto(ui.link);
       await page.locator('.nav[data-view="pulls"]').click();
+      await page.locator('[data-pull="feature/SHOP-10-cart"]').waitFor();
+      await page.selectOption('[data-pf="draft"]', 'ready');
+      await expect.poll(() => page.locator('[data-pull]').count()).toBe(2);
+      await page.selectOption('[data-pf="me"]', 'assigned');
+      await expect.poll(() => page.textContent('#paneList')).toContain('No open pull request matches these filters.');
+      await page.click('#pfClear');
+      await page.selectOption('[data-pf="label"]', 'frontend');
+      await expect.poll(() => page.locator('[data-pull]').count()).toBe(1);
+      await page.click('#pfClear');
       await page.locator('[data-pull="feature/SHOP-10-cart"]').click();
       await expect.poll(() => page.textContent('.prbody')).toContain('Adds a discount.');
       await page.click('#plNew');

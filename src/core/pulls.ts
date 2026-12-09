@@ -6,6 +6,7 @@ import { normalizeKey, type Project } from './project.js';
 
 const ROOT = 'root';
 const PR_FIELDS = 'number,title,url,headRefName,baseRefName,state,isDraft,isCrossRepository,author,statusCheckRollup,reviewDecision,updatedAt';
+const LIST_FIELDS = `${PR_FIELDS},labels,assignees,reviewRequests,latestReviews`;
 
 export interface Pull {
   repo: string;
@@ -23,7 +24,26 @@ export interface Pull {
   checks: string;
   review: string;
   updatedAt: string;
+  labels: string[];
+  assignees: string[];
+  /** Users asked to review; teams aren't included. */
+  requested: string[];
+  /** Users who left a review, the author excluded. */
+  reviewers: string[];
 }
+
+export interface PullFilter {
+  repo?: string;
+  label?: string;
+  /** `mine`: you left a review; `not-mine`: you haven't; `pending`: neither approved nor changes requested. */
+  review?: 'mine' | 'not-mine' | 'approved' | 'changes-requested' | 'pending';
+  /** `involved`: any of assigned, requested or author. */
+  me?: 'assigned' | 'requested' | 'author' | 'involved';
+  draft?: boolean;
+}
+
+export const REVIEW_FILTERS = ['mine', 'not-mine', 'approved', 'changes-requested', 'pending'] as const;
+export const ME_FILTERS = ['assigned', 'requested', 'author', 'involved'] as const;
 
 export interface ReviewRepo {
   name: string;
@@ -83,6 +103,10 @@ interface GhPull {
   statusCheckRollup?: Array<{ conclusion?: string; state?: string; status?: string }>;
   reviewDecision?: string;
   updatedAt?: string;
+  labels?: Array<{ name?: string }>;
+  assignees?: Array<{ login?: string }>;
+  reviewRequests?: Array<{ login?: string }>;
+  latestReviews?: Array<{ author?: { login?: string } }>;
 }
 
 async function repos(p: Project): Promise<Repo[]> {
@@ -114,7 +138,46 @@ function toPull(repo: string, j: GhPull): Pull {
     checks: summarizeChecks(j.statusCheckRollup),
     review: (j.reviewDecision ?? '').toLowerCase().replace(/_/g, ' '),
     updatedAt: j.updatedAt ?? '',
+    labels: (j.labels ?? []).map((x) => x.name ?? '').filter(Boolean),
+    assignees: (j.assignees ?? []).map((x) => x.login ?? '').filter(Boolean),
+    requested: (j.reviewRequests ?? []).map((x) => x.login ?? '').filter(Boolean),
+    reviewers: [...new Set((j.latestReviews ?? []).map((x) => x.author?.login ?? '').filter((x) => x && x !== j.author?.login))],
   };
+}
+
+const same = (a: string, b: string) => !!a && a.toLowerCase() === b.toLowerCase();
+
+/** Whether a pull request passes every criterion of the filter; `me` is your GitHub login. */
+export function matchPull(x: Pull, f: PullFilter, me: string): boolean {
+  if (f.repo && x.repo !== f.repo) return false;
+  if (f.label && !x.labels.some((l) => same(l, f.label!))) return false;
+  if (f.draft !== undefined && x.draft !== f.draft) return false;
+  const mine = (list: string[]) => list.some((l) => same(l, me));
+  if (f.review === 'mine' && !mine(x.reviewers)) return false;
+  if (f.review === 'not-mine' && (mine(x.reviewers) || same(x.author, me))) return false;
+  if (f.review === 'approved' && x.review !== 'approved') return false;
+  if (f.review === 'changes-requested' && x.review !== 'changes requested') return false;
+  if (f.review === 'pending' && ['approved', 'changes requested'].includes(x.review)) return false;
+  if (f.me === 'assigned' && !mine(x.assignees)) return false;
+  if (f.me === 'requested' && !mine(x.requested)) return false;
+  if (f.me === 'author' && !same(x.author, me)) return false;
+  if (f.me === 'involved' && !(mine(x.assignees) || mine(x.requested) || same(x.author, me))) return false;
+  return true;
+}
+
+/** Groups with at least one pull request that passes the filter. */
+export const filterPulls = (groups: PullGroup[], f: PullFilter, me: string) => groups.filter((g) => g.pulls.some((x) => matchPull(x, f, me)));
+
+let login: Promise<string> | null = null;
+/** Your GitHub login as gh knows it; empty when gh isn't signed in. */
+function ghLogin(cwd: string): Promise<string> {
+  login ??= run(['gh', 'api', 'user', '--jq', '.login'], { cwd, timeoutMs: 30_000, env: { GH_PROMPT_DISABLED: '1', NO_COLOR: '1' } })
+    .then((r) => (r.code === 0 ? r.stdout.trim() : ''))
+    .catch(() => '');
+  return login.then((l) => {
+    if (!l) login = null;
+    return l;
+  });
 }
 
 /** `host/owner/repo` of a git remote URL, lower-cased; null when it isn't a hosted repo URL. */
@@ -300,15 +363,19 @@ export async function reviewTarget(p: Project, raw: string): Promise<ReviewTarge
   };
 }
 
-/** Open pull requests of the root and every repo, one entry per head branch, newest first. */
-export async function listPulls(p: Project): Promise<{ gh: boolean; groups: PullGroup[]; errors: string[] }> {
-  if (!(await which('gh'))) return { gh: false, groups: [], errors: [] };
+/** Open pull requests of the root and every repo, one entry per head branch, newest first, with your GitHub login as `me`. */
+export async function listPulls(p: Project, filter: PullFilter = {}): Promise<{ gh: boolean; me: string; groups: PullGroup[]; errors: string[] }> {
+  if (!(await which('gh'))) return { gh: false, me: '', groups: [], errors: [] };
   const errors: string[] = [];
+  const all = (await repos(p)).filter((r) => r.available);
+  if (filter.repo && !all.some((r) => r.name === filter.repo)) throw new Error(`Unknown repo “${filter.repo}”; this project has ${all.map((r) => r.name).join(', ')}`);
+  const me = await ghLogin(p.root);
+  if (!me && (filter.me || filter.review === 'mine' || filter.review === 'not-mine')) throw new Error('gh doesn’t know who you are; run `gh auth login`');
   const lists = await Promise.all(
-    (await repos(p))
-      .filter((r) => r.available)
+    all
+      .filter((r) => !filter.repo || r.name === filter.repo)
       .map(async (r) => {
-        const res = await gh(r.cwd, ['pr', 'list', '--state', 'open', '--limit', '60', '--json', PR_FIELDS]);
+        const res = await gh(r.cwd, ['pr', 'list', '--state', 'open', '--limit', '60', '--json', LIST_FIELDS]);
         if (res.code !== 0) {
           errors.push(`${r.name}: ${firstLine(res.stderr) || 'gh failed'}`);
           return [];
@@ -324,9 +391,9 @@ export async function listPulls(p: Project): Promise<{ gh: boolean; groups: Pull
     if (pull.updatedAt > g.updatedAt) g.updatedAt = pull.updatedAt;
     groups.set(id, g);
   }
-  const out = [...groups.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const out = filterPulls([...groups.values()], filter, me).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   for (const g of out) g.workspace = await workspaceOf(p, g.pulls.map((x) => ({ repo: x.repo, ref: g.branch })));
-  return { gh: true, groups: out, errors };
+  return { gh: true, me, groups: out, errors };
 }
 
 const MAX_PATCH = 600_000;

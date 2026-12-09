@@ -140,9 +140,35 @@ ty pulls
 ty pulls --json
 ```
 
-`ty pulls` lists the open pull requests of the root and every repo, newest first, one line per branch: the branch, the pull requests that share it (such as `root#40 api#12`), the title, and the workspace that already has it.
+`ty pulls` lists the open pull requests of the root and every repo, newest first, one line per branch: the branch, the pull requests that share it (such as `root#40 api#12`), the title, its labels, and the workspace that already has it.
 Pull requests from forks get a line each.
 It needs `gh`; a repo that `gh` can't read shows a warning and the others are still listed.
+
+### Filter the list
+
+```sh
+ty pulls --repo api --ready
+ty pulls --review not-mine --mine requested
+ty pulls --label bug --draft
+```
+
+Filters combine, and a branch is listed when at least one of its pull requests passes all of them.
+
+| Filter | Keeps |
+| --- | --- |
+| `--repo <name>` | Pull requests of one repo; `root` is the main repo |
+| `--label <label>` | Pull requests with that label, in any case |
+| `--review mine` | Pull requests you already reviewed |
+| `--review not-mine` | Pull requests you haven't reviewed yet, your own excluded |
+| `--review pending` | Pull requests that are neither approved nor sent back |
+| `--review approved`, `--review changes-requested` | Pull requests with that review decision |
+| `--mine assigned` | Pull requests assigned to you |
+| `--mine requested` | Pull requests that ask for your review |
+| `--mine author` | Pull requests you opened |
+| `--mine` | Any of the three above |
+| `--draft`, `--ready` | Only drafts, or only pull requests ready for review |
+
+"You" is the account `gh` is signed in with.
 
 ## Update after the author pushes
 
@@ -179,6 +205,10 @@ A long diff is cut short, with a link to the rest on GitHub.
 - **Open workspace** appears instead when a workspace already has the branch.
 - **From link…** opens the dialog for a link or branch that isn't in the list.
 - **Reload** asks `gh` again.
+
+The filters above the list narrow it by repo, label, review (not reviewed by me, reviewed by me, awaiting decision, approved, changes requested), whose it is (involving me, assigned to me, my review requested, opened by me), and draft or ready.
+They work like the `ty pulls` filters, apply at once, and are remembered per project in this browser.
+**Clear** removes them all.
 
 Without `gh`, the view explains how to install it and that a pasted link or branch name still works.
 
