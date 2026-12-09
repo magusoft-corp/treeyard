@@ -8,7 +8,7 @@ version="$(node -p 'require("./package.json").version')"
 "$@" > "$home/app.log" 2>&1 &
 pid=$!
 # xvfb-run doesn't pass the signal on, so the app itself is stopped by name.
-trap 'kill "$pid" 2>/dev/null || true; pkill -x treeyard 2>/dev/null || true; pkill -x Treeyard 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+trap 'kill "$pid" 2>/dev/null || true; pkill -x treeyard 2>/dev/null || true; pkill -x Treeyard 2>/dev/null || true; wait "$pid" 2>/dev/null || true; for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x treeyard >/dev/null || pgrep -x Treeyard >/dev/null || break; sleep 1; done' EXIT
 ok=
 for _ in $(seq 1 60); do
   if [ -x "$home/bin/ty" ] && [ -f "$home/desktop.json" ]; then
