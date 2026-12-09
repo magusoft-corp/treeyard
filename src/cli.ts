@@ -290,17 +290,29 @@ program
 program
   .command('pulls')
   .description('open pull requests of the root and every repo, one line per branch (through the GitHub CLI)')
+  .option('-r, --repo <name>', 'only pull requests of this repo (root for the main repo)')
+  .option('-l, --label <label>', 'only pull requests with this label')
+  .addOption(new Option('--review <state>', 'mine: you reviewed; not-mine: you haven’t; approved; changes-requested; pending').choices(['mine', 'not-mine', 'approved', 'changes-requested', 'pending']))
+  .addOption(new Option('--mine [how]', 'only pull requests that are yours: assigned, requested (your review), author, or involved (any of them)').choices(['assigned', 'requested', 'author', 'involved']).preset('involved'))
+  .option('--draft', 'only drafts')
+  .option('--ready', 'only pull requests that are ready for review')
   .option('--json')
   .action(async (o) => {
+    if (o.draft && o.ready) fail('Choose --draft or --ready, not both');
     const p = await project();
     const { listPulls } = await import('./core/pulls.js');
-    const r = await listPulls(p).catch(fail);
+    const filter = { repo: o.repo, label: o.label, review: o.review, me: o.mine, draft: o.draft ? true : o.ready ? false : undefined };
+    const r = await listPulls(p, filter).catch(fail);
     if (o.json) return console.log(JSON.stringify(r, null, 2));
     if (!r.gh) fail('gh isn’t on your PATH; install the GitHub CLI and run `gh auth login`');
     for (const e of r.errors) console.log(c.yellow(`! ${e}`));
-    for (const g of r.groups) console.log(`${g.branch.padEnd(40)} ${g.pulls.map((x) => `${x.repo}#${x.number}`).join(' ').padEnd(24)} ${g.title}${g.workspace ? c.green(`  (workspace ${g.workspace})`) : ''}`);
+    for (const g of r.groups) {
+      const labels = [...new Set(g.pulls.flatMap((x) => x.labels))];
+      const draft = g.pulls.every((x) => x.draft) ? c.dim('  draft') : '';
+      console.log(`${g.branch.padEnd(40)} ${g.pulls.map((x) => `${x.repo}#${x.number}`).join(' ').padEnd(24)} ${g.title}${draft}${labels.length ? c.dim(`  [${labels.join(', ')}]`) : ''}${g.workspace ? c.green(`  (workspace ${g.workspace})`) : ''}`);
+    }
     if (r.errors.length && !r.groups.length) process.exit(1);
-    if (!r.groups.length) console.log('No open pull requests.');
+    if (!r.groups.length) console.log(Object.values(filter).some((v) => v !== undefined) ? 'No open pull requests match.' : 'No open pull requests.');
   });
 
 program

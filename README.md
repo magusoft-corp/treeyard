@@ -231,7 +231,7 @@ Every option of every command is in the [command line reference](https://magusof
 | `ty add <KEY> [root=<branch>] [<repo>=<branch>[@<base>\|@detached]]…` | Create a workspace. Options: `--title`, `--run svc=docker\|host\|off`, `--with <optional services>`, `--no-ports` (internal only), `--no-cache`, `--no-start`, `--dry-run`, `--resume`, `--rollback`, `--keep` |
 | `ty add-repo <KEY> <repo>=<branch>` | Add a repo worktree to a workspace |
 | `ty review <pr-link\|#12\|repo#12\|branch> [repos…]` | Create a workspace from a pull request or a branch: every repo that has the branch gets it checked out. Options: `--key`, `--title`, and those of `ty add` |
-| `ty pulls [--json]` | Open pull requests of the root and every repo, one line per branch |
+| `ty pulls [--repo] [--label] [--review] [--mine] [--draft|--ready] [--json]` | Open pull requests of the root and every repo, one line per branch, filtered by repo, label, your review, assignment or draft |
 | `ty pull <KEY>` | Fast-forward a workspace's branches to what was pushed |
 | `ty ls [--json]` | Workspaces with state, port block, branches and last test |
 | `ty status <KEY> [--json]` | One workspace: ahead/behind each base, changes, services |

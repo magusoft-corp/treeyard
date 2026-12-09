@@ -297,16 +297,23 @@ ty review feature/SHOP-160-coupons api
 ### ty pulls
 
 ```sh
-ty pulls [--json]
+ty pulls [--repo <name>] [--label <label>] [--review <state>] [--mine [how]] [--draft | --ready] [--json]
 ```
 
-Lists the open pull requests of the root and every repo through the GitHub CLI, one line per branch, with the workspace that already has it.
+Lists the open pull requests of the root and every repo through the GitHub CLI, one line per branch, with its labels and the workspace that already has it.
+With filters, a branch is listed when at least one of its pull requests passes all of them.
 Exits with `1` when a repo failed to answer and no pull request was found.
 `gh` must be on your `PATH` and signed in with `gh auth login`.
 
 | Option | Meaning |
 | --- | --- |
-| `--json` | Print JSON. |
+| `-r, --repo <name>` | Only pull requests of this repo; `root` is the main repo. |
+| `-l, --label <label>` | Only pull requests with this label, in any case. |
+| `--review <state>` | `mine` (you reviewed), `not-mine` (you haven't, your own excluded), `pending` (neither approved nor changes requested), `approved` or `changes-requested`. |
+| `--mine [how]` | `assigned`, `requested` (your review is requested), `author`, or `involved` (any of them, the default). |
+| `--draft` | Only drafts. |
+| `--ready` | Only pull requests ready for review. |
+| `--json` | Print JSON, with your GitHub login as `me` and each pull request's labels, assignees, requested reviewers and reviewers. |
 
 ### ty pull
 

@@ -243,6 +243,7 @@ Lists the open pull requests of the root and every repo, one entry per branch, s
 Select one to see a table with each repo's pull request, target branch, checks, review and author, then its description, changed files and diff.
 **Create workspace…** opens the New workspace dialog with the branch filled in; when a workspace already has the branch, **Open workspace** goes there.
 **From link…** opens the dialog with an empty From field, and **Reload** fetches the list again.
+Filters above the list narrow it by repo, label, your review, whose it is (assigned to you, your review requested, opened by you) and draft; they are remembered per project, and **Clear** removes them.
 
 The list comes from the GitHub CLI.
 Without `gh`, or before `gh auth login`, the view says so; a pasted link or a branch name in the From field still works.
