@@ -254,6 +254,7 @@ describe.skipIf(!LAN)('port forwarding', () => {
 
   it('stops forwarding a port that is no longer wanted and cuts its connections', async () => {
     const open = connect(port, LAN);
+    open.on('error', () => {});
     await new Promise((r) => open.once('connect', r));
     const closed = new Promise((r) => open.once('close', r));
     await fw.reconcile([], [LAN]);

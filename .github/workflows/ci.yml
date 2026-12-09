@@ -92,6 +92,9 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Package
+        env:
+          # electron-builder skips signing on pull requests, and an arm64 Mac won't start unsigned code.
+          CSC_FOR_PULL_REQUEST: 'true'
         run: |
           extra=()
           [ "$RUNNER_OS" != macOS ] || extra+=(-c.mac.identity=- -c.mac.notarize=false)
