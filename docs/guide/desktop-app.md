@@ -147,12 +147,30 @@ A network session can create, test and remove workspaces, but it can't trust fil
 
 ## Updates
 
-The Updates view asks GitHub for the newest release, and includes pre-releases when you choose the beta channel there.
-When a newer version exists, it shows **Download &lt;version&gt;**, which opens the release page.
-Install the new file over the old one; workspaces, stacks and settings stay.
+The app updates itself over the air from the GitHub releases.
+It checks 10 seconds after it starts and every 4 hours after that, and includes pre-releases when you choose the beta channel in the Updates view.
+When a newer version exists, it downloads it in the background while you keep working; the Updates view shows the progress.
 
-The desktop app doesn't install updates by itself.
-Turn the check off in the Updates view when you don't want it to ask GitHub; it never sends project names or paths.
+When the download is done, the sidebar shows **Restart** next to Updates, and the Updates view shows **Restart to update**.
+Choose it, and Treeyard quits, installs the new version and starts again.
+Workspaces, stacks and settings stay as they are.
+
+| Installed from | How the update installs |
+| --- | --- |
+| AppImage | The new AppImage takes the old file's place, under the new version's file name, and the `ty` command follows it. Quitting Treeyard also installs a downloaded update. |
+| `.deb` | Your system asks for your password, then installs the new package with `dpkg`. Only **Restart to update** installs it, never quitting. |
+| DMG | The new app replaces the old one in Applications. Quitting Treeyard also installs a downloaded update. |
+
+When the check is off, nothing downloads; **Check now** in the Updates view checks and downloads once.
+Turn it off when you don't want the app to ask GitHub; it never sends project names or paths.
+
+::: warning macOS needs a signed build
+macOS installs an update only when it is signed with the same Developer ID as the app that is running.
+A build without the signing secrets is signed ad hoc, so it doesn't download updates; the Updates view shows **Download &lt;version&gt;** instead: install that file over the old app by hand.
+:::
+
+The same fallback, a link to the release page, appears whenever the app can't update itself, for example when it was started from an unpacked folder rather than an installed package.
+Downloads wait in `~/.cache/treeyard-updater` on Linux and `~/Library/Caches/treeyard-updater` on macOS.
 
 ## Port and token
 

@@ -83,7 +83,8 @@ npm run desktop:dist    # build, then package the installers into dist-desktop/
 ```
 
 `desktop:dist` builds the targets of the platform you run it on:
-an AppImage and a `.deb` for x64 on Linux, and a `.dmg` for arm64 on macOS.
+an AppImage and a `.deb` for x64 on Linux, and a `.dmg` and a `.zip` for arm64 on macOS.
+It also writes the update feed, `latest-linux.yml` or `latest-mac.yml` (for a beta version too), which the app's over-the-air updater reads from each GitHub release.
 Files are named `Treeyard-<version>-<os>-<arch>.<ext>`.
 
 The app is packaged without an asar archive, because the `ty` command runs `dist/cli.js` from inside the app with Electron running as Node.
@@ -102,6 +103,21 @@ scripts/desktop-smoke.sh xvfb-run -a dist-desktop/*.AppImage
 # macOS: the app copied out of the DMG
 scripts/desktop-smoke.sh /path/to/Treeyard.app/Contents/MacOS/Treeyard
 ```
+
+### Trying an over-the-air update
+
+Build an older and a newer version, serve the newer one's feed, and start the older app with `TREEYARD_UPDATE_FEED` pointing at it:
+
+```sh
+npm run desktop:dist                                    # 0.1.0 in dist-desktop/
+npx electron-builder --linux AppImage --publish never \
+  -c.extraMetadata.version=0.1.1 -c.directories.output=/tmp/feed
+(cd /tmp/feed && python3 -m http.server 8765 --bind 127.0.0.1) &
+TREEYARD_HOME=/tmp/ty-home TREEYARD_UPDATE_FEED=http://127.0.0.1:8765/ \
+  dist-desktop/Treeyard-0.1.0-linux-x86_64.AppImage
+```
+
+Within a few seconds the Updates view shows the download, then **Restart to update**, after which `Treeyard-0.1.1-linux-x86_64.AppImage` takes the place of the 0.1.0 file.
 
 ::: tip AppImage on Ubuntu
 An AppImage needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04).
@@ -162,9 +178,11 @@ In CI the macOS desktop package is always signed ad hoc, so it starts on the arm
 A tag `v*.*.*` starts `release.yml`:
 
 - **release** checks that the tag equals `v` plus the `package.json` version, runs the typecheck and every test, packs the npm package and attests its build provenance.
-  It creates the GitHub release with the package file and generated notes, and publishes the package to GitHub Packages as `@<owner>/treeyard`.
+  It creates the GitHub release as a draft with the package file and generated notes, and publishes the package to GitHub Packages as `@<owner>/treeyard`.
   With the `NPM_TOKEN` secret set, it also publishes to npm with provenance, which the machine service's verified updates require.
-- **desktop** then builds the desktop app on Linux and macOS, attests the installers' build provenance and uploads them to the same release.
+- **desktop** then builds the desktop app on Linux and macOS, attests the installers' build provenance and uploads them to the same release, with the update feed (`latest-*.yml`, the macOS zip and the block maps) that installed apps update from.
+  Without the macOS signing secrets, installed Macs can't update over the air and get a download link instead.
+- **publish** takes the release out of draft once both desktop jobs succeeded, so installed apps only ever see a release with its update files.
 
 A version with a prerelease suffix, such as `v0.2.0-beta.1`, is marked as a prerelease on GitHub and published under the `beta` tag instead of `latest`.
 

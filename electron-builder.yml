@@ -17,6 +17,11 @@ extraMetadata:
   main: desktop/main.js
   desktopName: treeyard.desktop
 artifactName: Treeyard-${version}-${os}-${arch}.${ext}
+# Over-the-air updates read latest-linux.yml and latest-mac.yml from the GitHub release of each version.
+publish:
+  provider: github
+  owner: magusoft-corp
+  repo: treeyard
 linux:
   target:
     - target: AppImage
@@ -31,6 +36,9 @@ linux:
 mac:
   target:
     - target: dmg
+      arch: arm64
+    # The updater installs from the zip; people install from the DMG.
+    - target: zip
       arch: arm64
   category: public.app-category.developer-tools
   hardenedRuntime: true

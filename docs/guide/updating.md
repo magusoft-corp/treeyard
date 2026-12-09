@@ -11,7 +11,7 @@ The status line at the bottom of the sidebar, and **Install mode** in the **Upda
 | --- | --- | --- |
 | Project | The `treeyard` dev dependency in the project's `package.json` | You bump the dependency and commit it |
 | Machine service | Its own installs under `~/.treeyard/versions` | `ty service update`, verified, with rollback and optional automatic patches |
-| Desktop app | The installed app | You install the new release over the old one |
+| Desktop app | The installed app | Over the air: it downloads the new release and installs it when you restart |
 
 A machine can have more than one: each project pins its own version, and the machine service or the desktop app runs its own.
 
@@ -73,8 +73,12 @@ Every step, the version range rule, offline updates and rollback are on the [Mac
 
 ## The desktop app
 
-The [desktop app](/guide/desktop-app) doesn't update itself.
-Its **Updates** view asks GitHub for the newest release and, when there is one, shows **Download 1.5.0**, which opens the release page.
+The [desktop app](/guide/desktop-app#updates) updates itself over the air.
+It downloads a newer release in the background and, when the download is done, its **Updates** view shows **Restart to update**.
+Choose it to install the new version and start again; a `.deb` asks for your password first.
+
+When the app can't update itself, the Updates view shows **Download 1.5.0** instead, which opens the release page.
+That happens with a macOS build that isn't signed with a Developer ID, and with an app started from an unpacked folder.
 Download the file for your system and install it over the old one, the same way you installed it:
 
 | System | File | Install |
@@ -91,7 +95,7 @@ The `ty` command at `~/.treeyard/bin/ty` is written again on the next start, so 
 Treeyard checks for a newer version and shows it in the **Updates** view, with a "1 new" counter in the sidebar.
 
 - A project install and the machine service ask your npm registry for the newest `treeyard` version, so a private registry in your `.npmrc` is honoured.
-- The desktop app asks GitHub for the newest release.
+- The desktop app asks GitHub for the newest release, and downloads it when there is one.
 
 Neither sends project names or paths.
 The answer is cached for 12 hours in `~/.treeyard/update-check.json`.

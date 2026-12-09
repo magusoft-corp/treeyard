@@ -143,6 +143,7 @@ describe('ty ui over the network', () => {
         ['POST', '/api/projects/remove'],
         ['POST', '/api/machine/update'],
         ['POST', '/api/machine/rollback'],
+        ['POST', '/api/desktop/update'],
         ['POST', '/api/settings'],
         ['POST', '/api/network'],
         ['POST', '/api/network/rotate'],
@@ -210,6 +211,35 @@ describe('ty ui over the network', () => {
       expect(JSON.parse((await call(LOCAL, desk.port, '/api/state', { headers: h })).body).mode).toBe('desktop');
       expect((await call(LOCAL, desk.port, '/api/machine/update', { headers: h, body: { version: '9.9.9' } })).status).toBe(400);
       expect((await call(LOCAL, desk.port, '/api/machine/rollback', { headers: h, body: {} })).status).toBe(400);
+      expect((await call(LOCAL, desk.port, '/api/desktop/update', { headers: h, body: { action: 'check' } })).status).toBe(400);
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it('drives the desktop app\'s own updater: state, check and install', async () => {
+    const calls: string[] = [];
+    let status = 'idle';
+    const desktopUpdate = {
+      state: () => ({ supported: true, kind: 'appimage', status, version: status === 'ready' ? '9.9.9' : null, percent: status === 'ready' ? 100 : 0, error: null }),
+      check: async (force?: boolean) => {
+        calls.push(`check:${force}`);
+        status = 'ready';
+      },
+      install: () => {
+        if (status !== 'ready') throw Object.assign(new Error('No update is downloaded yet'), { status: 409 });
+        calls.push('install');
+      },
+    };
+    const root = JSON.parse((await call(LOCAL, ui.port, '/api/state', { headers: local })).body).project.root;
+    const desk = await serve((await Project.open(root)) as Project, { port: 0, open: false, quiet: true, desktop: true, desktopUpdate });
+    try {
+      const h = { 'x-ty-token': desk.token };
+      expect(JSON.parse((await call(LOCAL, desk.port, '/api/state', { headers: h })).body).desktopUpdate).toMatchObject({ supported: true, status: 'idle' });
+      expect((await call(LOCAL, desk.port, '/api/desktop/update', { headers: h, body: { action: 'check' } })).status).toBe(202);
+      expect(JSON.parse((await call(LOCAL, desk.port, '/api/desktop/update', { headers: h })).body)).toMatchObject({ status: 'ready', version: '9.9.9' });
+      expect((await call(LOCAL, desk.port, '/api/desktop/update', { headers: h, body: { action: 'install' } })).status).toBe(202);
+      expect(calls).toEqual(['check:true', 'install']);
     } finally {
       await desk.close();
     }

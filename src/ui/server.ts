@@ -46,13 +46,21 @@ export interface ServeOptions {
   focus?: string;
   /** The desktop app: every registered project like the machine service, but updates come as new installers, not from npm. */
   desktop?: boolean;
+  /** The desktop app's over-the-air updater. */
+  desktopUpdate?: DesktopUpdater;
   /** Accept other machines on the network for this run; left out, the `network` setting decides. */
   network?: boolean;
 }
 
+export interface DesktopUpdater {
+  state(): { supported: boolean; kind: string | null; status: string; version: string | null; percent: number; error: string | null };
+  check(force?: boolean): Promise<void>;
+  install(): void;
+}
+
 /** What a network session may not do: anything that acts on the host's own desktop, settings or trust. */
 export function hostOnly(method: string, path: string): boolean {
-  if (path === '/api/agents' || path.startsWith('/api/agents/') || path.startsWith('/api/machine/') || path.startsWith('/api/projects') || path === '/api/settings') return true;
+  if (path === '/api/agents' || path.startsWith('/api/agents/') || path.startsWith('/api/machine/') || path.startsWith('/api/desktop/') || path.startsWith('/api/projects') || path === '/api/settings') return true;
   if (method === 'POST' && (path === '/api/trust' || path === '/api/network' || path.startsWith('/api/network/') || path === '/api/orphans/prune' || path === '/api/caches/remove')) return true;
   if (path === '/api/updates/preview') return true;
   return /^\/api\/workspaces\/[^/]+\/(code|terminal|debug|agent)$/.test(path);
@@ -333,6 +341,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       limits: p.loaded ? limits(p.loaded.config) : null,
       orphans: orphanList.length,
       update,
+      desktopUpdate: o.desktopUpdate && !remote ? o.desktopUpdate.state() : null,
       ops: [...ops.values()].filter((x) => !x.done).map((x) => ({ id: x.id, kind: x.kind, key: x.key })),
       registryError,
       settings: await M.readSettings(),
@@ -378,6 +387,13 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       const source = (await M.updateSource()) ?? undefined;
       const fn = path.endsWith('prepare') ? (line: (l: string) => void) => prepareUpdate(String(body.version), { source }, line, roots) : (line: (l: string) => void) => machineUpdate(String(body.version), { ack: !!body.ack, source }, line, roots);
       return send(res, 202, { op: newOp('update', undefined, (emit) => fn((l) => emit({ type: 'line', line: l }))).id });
+    }
+    if (path === '/api/desktop/update' && m === 'GET') return send(res, 200, o.desktopUpdate?.state() ?? null);
+    if (path === '/api/desktop/update' && m === 'POST') {
+      if (!o.desktopUpdate) return send(res, 400, { error: 'Only the desktop app updates itself' });
+      if (body.action === 'install') o.desktopUpdate.install();
+      else void o.desktopUpdate.check(true);
+      return send(res, 202, o.desktopUpdate.state());
     }
     if (path === '/api/machine/rollback' && m === 'POST') {
       if (!o.machine || o.desktop) return send(res, 400, { error: 'Only the machine service rolls back' });

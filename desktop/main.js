@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { readSettings } from '../dist/core/machine.js';
 import { paths } from '../dist/core/paths.js';
 import { serve } from '../dist/ui/server.js';
+import { createUpdater } from './updater.js';
 
 const ICON = fileURLToPath(new URL('./icon.png', import.meta.url));
 const LOCAL_BIN = join(homedir(), '.local', 'bin');
@@ -241,11 +242,20 @@ async function start() {
   wrapper = await writeWrapper();
   process.env.TREEYARD_DESKTOP = '1';
   if (wrapper) process.env.TREEYARD_TY = wrapper;
-  srv = await serve(null, { machine: true, desktop: true, port: (await portFree(config.port)) ? config.port : 0, token: config.token, open: false, quiet: true });
+  const updater = createUpdater({
+    beforeQuit: () => (quitting = true),
+    // An AppImage update is written under the new version's file name, so ty must follow it.
+    moved: (path) => {
+      process.env.APPIMAGE = path;
+      void writeWrapper().catch(() => {});
+    },
+  });
+  srv = await serve(null, { machine: true, desktop: true, desktopUpdate: updater, port: (await portFree(config.port)) ? config.port : 0, token: config.token, open: false, quiet: true });
   for (const part of ['persist:remote', 'prompt']) session.fromPartition(part).setPermissionRequestHandler((_c, _p, done) => done(false));
   buildMenu();
   createWindow();
   if ((await readSettings().catch(() => ({}))).network) showTray();
+  updater.start();
 }
 
 if (!app.requestSingleInstanceLock()) app.exit(0);
