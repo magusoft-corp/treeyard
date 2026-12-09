@@ -1,6 +1,6 @@
 {
   "name": "treeyard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "One git worktree set and one isolated Docker Compose stack per task, created and removed in one step.",
   "license": "GPL-3.0-only",
   "type": "module",
