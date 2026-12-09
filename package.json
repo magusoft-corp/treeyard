@@ -48,14 +48,21 @@
     "test:unit": "vitest run test/unit",
     "test:integration": "vitest run test/integration",
     "prepack": "npm run build",
+    "desktop": "npm run build && electron desktop/main.js",
+    "desktop:dir": "npm run build && electron-builder --dir --publish never",
+    "desktop:dist": "npm run build && electron-builder --publish never",
     "pretest": "npm run build"
   },
   "dependencies": {
     "commander": "^15.1.0",
-    "jiti": "^2.7.0"
+    "jiti": "^2.7.0",
+    "jsonc-parser": "^3.3.1",
+    "smol-toml": "^1.9.1"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",
+    "electron": "^45.6.2",
+    "electron-builder": "^26.18.0",
     "playwright-core": "^1.65.2",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

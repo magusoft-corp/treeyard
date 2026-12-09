@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
@@ -8,7 +9,8 @@ import { Project, type CreateInput } from '../core/project.js';
 import type { ProgressEvent } from '../core/journal.js';
 import { StepFailed } from '../core/journal.js';
 import * as M from '../core/machine.js';
-import { dockerInfo } from '../core/compose.js';
+import { PortForwarder, isLoopback, lanAddresses, networkHosts, networkToken, rotateNetworkToken } from '../core/network.js';
+import { dockerInfo, ownedContainers } from '../core/compose.js';
 import { limits } from '../core/config.js';
 import { start as spawnProc, which, quote } from '../core/exec.js';
 import { readJournal } from '../core/journal.js';
@@ -42,9 +44,22 @@ export interface ServeOptions {
   machine?: boolean;
   /** Project to show first. */
   focus?: string;
+  /** The desktop app: every registered project like the machine service, but updates come as new installers, not from npm. */
+  desktop?: boolean;
+  /** Accept other machines on the network for this run; left out, the `network` setting decides. */
+  network?: boolean;
+}
+
+/** What a network session may not do: anything that acts on the host's own desktop, settings or trust. */
+export function hostOnly(method: string, path: string): boolean {
+  if (path === '/api/agents' || path.startsWith('/api/agents/') || path.startsWith('/api/machine/') || path.startsWith('/api/projects') || path === '/api/settings') return true;
+  if (method === 'POST' && (path === '/api/trust' || path === '/api/network' || path.startsWith('/api/network/') || path === '/api/orphans/prune' || path === '/api/caches/remove')) return true;
+  if (path === '/api/updates/preview') return true;
+  return /^\/api\/workspaces\/[^/]+\/(code|terminal|debug|agent)$/.test(path);
 }
 
 export async function serve(initial: Project | null, o: ServeOptions) {
+  if (o.desktop) o = { ...o, machine: true };
   const projects = new Map<string, Project>();
   const load = async () => {
     const entries = o.machine ? await listProjects() : [];
@@ -107,6 +122,35 @@ export async function serve(initial: Project | null, o: ServeOptions) {
     return mem;
   };
 
+  /** Installed agents without Treeyard, offered once in the UI; refreshed at most every minute. */
+  let agentHint: { at: number; list: Array<{ id: string; name: string }> } | null = null;
+  const agentSuggestion = () => {
+    if (!agentHint || Date.now() - agentHint.at > 60_000) {
+      const hint = { at: Date.now(), list: agentHint?.list ?? [] };
+      agentHint = hint;
+      import('../core/agents.js')
+        .then((A) => A.suggestions())
+        .then((l) => (hint.list = l.map((c) => ({ id: c.id, name: c.name }))), () => {});
+    }
+    return agentHint.list;
+  };
+  const agentsView = async () => {
+    const A = await import('../core/agents.js');
+    const command = A.detectCommand();
+    const env = A.currentEnv();
+    const rows = (await A.statuses(env))
+      .filter((s) => s.installed || s.registration.kind === 'unreadable')
+      .map((s) => ({ id: s.client.id, name: s.client.name, config: A.tilde(s.config, env.home), ...A.rowState(s, command) }));
+    return {
+      available: !!command,
+      note: command ? '' : 'This copy of Treeyard has no built dist/cli.js for agents to start, so agents can’t be set up from here.',
+      command: command ? A.displayCommand(command) : null,
+      snippet: A.snippet(command ?? { command: 'npx', args: ['ty', 'mcp'] }),
+      rows,
+      pending: rows.some((r) => A.pending(r.state)),
+    };
+  };
+
   const newOp = (kind: string, key: string | undefined, fn: (emit: (e: OpEvent) => void, signal: AbortSignal) => Promise<unknown>): Op => {
     const op: Op = { id: randomBytes(8).toString('hex'), kind, key, events: [], listeners: new Set(), done: false, abort: new AbortController() };
     const emit = (e: OpEvent) => {
@@ -129,6 +173,8 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       },
     ).finally(() => {
       op.done = true;
+      // A stack that just started or stopped changes which ports are forwarded.
+      forward().catch(() => {});
       setTimeout(() => ops.delete(op.id), 30 * 60_000);
     });
     return op;
@@ -137,13 +183,81 @@ export async function serve(initial: Project | null, o: ServeOptions) {
   const lineOp = (kind: string, key: string, fn: (line: (l: string) => void, signal: AbortSignal) => Promise<unknown>) =>
     newOp(kind, key, (emit, signal) => fn((l) => emit({ type: 'line', line: l }), signal));
 
-  const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+  const settings0 = await M.readSettings();
+  const net = { enabled: o.network ?? !!settings0.network, ports: !!settings0.networkPorts, hosts: settings0.networkHosts ?? [], token: '' };
+  if (net.enabled) net.token = await networkToken();
+  const forwarder = new PortForwarder();
+  const sockets = new Set<Socket>();
+  let closed = false;
+  const isRemote = (req: IncomingMessage) => !isLoopback(req.socket.remoteAddress);
+  const dropRemote = () => {
+    for (const s of sockets) if (!isLoopback(s.remoteAddress)) s.destroy();
+  };
+  // Only ports Docker really publishes for Treeyard's own running containers: a port a workspace merely reserves
+  // may be held by some other program on this machine, which must not be exposed.
+  const listeningPorts = async (): Promise<number[]> => [...new Set((await ownedContainers()).filter((c) => c.state === 'running').flatMap((c) => c.ports))];
+  const forward = async () => {
+    const on = () => net.enabled && net.ports && !closed;
+    const ports = on() ? await listeningPorts().catch(() => []) : [];
+    // Asked again after the wait: the switch may have been turned off meanwhile.
+    if (!on()) return forwarder.close();
+    await forwarder.reconcile(ports.filter((x) => x !== port));
+  };
+  const listen = (host: string) =>
+    new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+  const bindHost = () => (net.enabled ? '0.0.0.0' : (o.host ?? '127.0.0.1'));
+  const applyNetwork = async (patch: { enabled?: boolean; ports?: boolean }) => {
+    const was = net.enabled;
+    if (patch.ports !== undefined) net.ports = patch.ports;
+    if (patch.enabled !== undefined && patch.enabled !== was) {
+      if (patch.enabled && !net.token) net.token = await networkToken();
+      net.enabled = patch.enabled;
+      // Open connections of this machine stay; only the listening address changes.
+      server.close();
+      try {
+        await listen(bindHost());
+      } catch (e) {
+        net.enabled = was;
+        await listen(bindHost());
+        throw e;
+      }
+      if (!net.enabled) dropRemote();
+    }
+    await forward();
+  };
+  const networkLinks = () => (net.enabled ? lanAddresses().map((a) => `http://${a}:${port}/?t=${net.token}`) : []);
+  const networkView = (remote: boolean) => ({
+    enabled: net.enabled,
+    ports: net.ports,
+    links: remote ? [] : networkLinks(),
+    hosts: remote || !net.enabled ? [] : networkHosts(net.hosts),
+    warning: `Treeyard serves plain HTTP, without encryption: use this only on a network you trust, or over a VPN such as Tailscale. Anyone with the link controls the workspaces on this machine.${net.ports ? ' Forwarded stack ports have no password at all: every device on the network can open them.' : ''}`,
+  });
 
+  const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, ...(net.enabled ? networkHosts(net.hosts).map((h) => `${h}:${port}`) : [])]);
+
+  /** A connection from this machine takes only the local token, one from the network only the network token. */
+  const tokenFor = (req: IncomingMessage) => (isRemote(req) ? (net.enabled ? net.token : '') : token);
+  // Another Treeyard on this machine may rotate the shared network token; the old link must stop working here too.
+  const followToken = async () => {
+    if (!net.enabled) return;
+    const t = await networkToken().catch(() => net.token);
+    if (t !== net.token) {
+      net.token = t;
+      dropRemote();
+    }
+  };
   const authed = (req: IncomingMessage, url: URL): boolean => {
     const given = String(req.headers['x-ty-token'] ?? (req.method === 'GET' ? (url.searchParams.get('t') ?? '') : ''));
     const a = Buffer.from(given);
-    const b = Buffer.from(token);
-    return a.length === b.length && timingSafeEqual(a, b);
+    const b = Buffer.from(tokenFor(req));
+    return b.length > 0 && a.length === b.length && timingSafeEqual(a, b);
   };
 
   const send = (res: ServerResponse, status: number, body: unknown) => {
@@ -177,7 +291,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
     };
   };
 
-  const state = async (id: string, p: Project) => {
+  const state = async (id: string, p: Project, remote: boolean) => {
     const docker = await dockerInfo();
     let registryError: string | null = null;
     const ws = p.loaded
@@ -204,7 +318,9 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       trust: trust ? { trusted: trust.trusted, firstTime: trust.firstTime, changes: trust.changes } : null,
       memory: m,
       disk: diskSizes(id, p),
-      mode: o.machine ? 'machine' : 'project',
+      mode: o.desktop ? 'desktop' : o.machine ? 'machine' : 'project',
+      remote,
+      network: { enabled: net.enabled, ports: net.ports },
       projectId: id,
       projects: await Promise.all(
         [...projects.entries()].map(async ([pid, x]) => {
@@ -220,13 +336,28 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       ops: [...ops.values()].filter((x) => !x.done).map((x) => ({ id: x.id, kind: x.kind, key: x.key })),
       registryError,
       settings: await M.readSettings(),
+      agents: { suggestion: remote ? [] : agentSuggestion() },
     };
   };
 
   const route = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
     const m = req.method ?? 'GET';
     const path = url.pathname;
+    const remote = isRemote(req);
+    if (remote && hostOnly(m, path)) return send(res, 403, { error: 'Not available in a network session; do this in Treeyard on the machine itself' });
     const body = m === 'POST' ? await readBody(req) : {};
+    if (path === '/api/network' && m === 'GET') return send(res, 200, networkView(remote));
+    if (path === '/api/network' && m === 'POST') {
+      await applyNetwork({ enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined, ports: typeof body.ports === 'boolean' ? body.ports : undefined });
+      // Only what was asked for is saved, so a one-off `ty ui --network` doesn't become the setting.
+      await M.writeSettings({ ...(typeof body.enabled === 'boolean' ? { network: net.enabled } : {}), ...(typeof body.ports === 'boolean' ? { networkPorts: net.ports } : {}) });
+      return send(res, 200, networkView(false));
+    }
+    if (path === '/api/network/rotate' && m === 'POST') {
+      net.token = await rotateNetworkToken();
+      dropRemote();
+      return send(res, 200, networkView(false));
+    }
     // Machine-wide routes: projects and updates of the machine service.
     if (path === '/api/projects' && m === 'POST') {
       const e = await addProject(String(body.path), (await Project.open(String(body.path))).name);
@@ -239,6 +370,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       return send(res, 200, { ok: true });
     }
     if ((path === '/api/machine/update' || path === '/api/machine/prepare') && m === 'POST') {
+      if (o.desktop) return send(res, 400, { error: 'The desktop app updates with a new installer, not from here' });
       if (!o.machine) return send(res, 400, { error: 'Updates install from the UI only in the machine service; in a project, bump the dev dependency' });
       const busy = [...ops.values()].some((x) => !x.done);
       if (busy) return send(res, 409, { error: 'Waiting for running operations to finish' });
@@ -248,7 +380,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       return send(res, 202, { op: newOp('update', undefined, (emit) => fn((l) => emit({ type: 'line', line: l }))).id });
     }
     if (path === '/api/machine/rollback' && m === 'POST') {
-      if (!o.machine) return send(res, 400, { error: 'Only the machine service rolls back' });
+      if (!o.machine || o.desktop) return send(res, 400, { error: 'Only the machine service rolls back' });
       return send(res, 202, { op: newOp('rollback', undefined, (emit) => machineRollback((l) => emit({ type: 'line', line: l }))).id });
     }
     const opm = /^\/api\/ops\/([a-f0-9]+)(?:\/(events|cancel))?$/.exec(path);
@@ -276,6 +408,44 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       }
       return send(res, 200, { id: op.id, kind: op.kind, key: op.key, done: op.done, ok: op.ok });
     }
+    if (path === '/api/agents' && m === 'GET') return send(res, 200, await agentsView());
+    if (path === '/api/agents/register' && m === 'POST') {
+      const A = await import('../core/agents.js');
+      const command = A.detectCommand();
+      if (!command) return send(res, 409, { error: 'Treeyard has no built dist/cli.js for agents to start; run npm run build' });
+      const env = A.currentEnv();
+      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+      const results = [];
+      for (const id of ids) {
+        const c = A.client(id);
+        if (!c) {
+          results.push({ id, name: id, ok: false, error: 'Unknown agent' });
+          continue;
+        }
+        try {
+          results.push({ id, name: c.name, ok: true, change: await A.register(c, env, command) });
+        } catch (e) {
+          results.push({ id, name: c.name, ok: false, error: (e as Error).message });
+        }
+      }
+      await A.remember({ offered: ids, registered: results.filter((r) => r.ok).map((r) => r.id) });
+      agentHint = null;
+      return send(res, 200, { results });
+    }
+    if (path === '/api/agents/unregister' && m === 'POST') {
+      const A = await import('../core/agents.js');
+      const c = A.client(String(body.id));
+      if (!c) return send(res, 404, { error: 'Unknown agent' });
+      const change = await A.unregister(c, A.currentEnv());
+      await A.remember({ removed: [c.id] });
+      return send(res, 200, { change });
+    }
+    if (path === '/api/agents/dismiss' && m === 'POST') {
+      const A = await import('../core/agents.js');
+      await A.remember({ offered: Array.isArray(body.ids) ? body.ids.map(String) : [] });
+      agentHint = null;
+      return send(res, 200, { ok: true });
+    }
     if (path === '/api/state' && o.machine && !projects.size) {
       await load();
       if (!projects.size) return send(res, 404, { error: 'No projects yet; add one with ty project add <path>', noProjects: true });
@@ -290,7 +460,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
     }
     const action = wsm?.[2] ?? '';
 
-    if (path === '/api/state' && m === 'GET') return send(res, 200, await state(id, p));
+    if (path === '/api/state' && m === 'GET') return send(res, 200, await state(id, p, remote));
     if (path === '/api/reload' && m === 'POST') {
       const np = await reload(id);
       return send(res, 200, { ok: true, configError: np.configError });
@@ -334,6 +504,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       if (action === 'diff' && m === 'GET') return send(res, 200, await p.diff(key, { stat: url.searchParams.get('stat') === '1' }));
       if (action === 'prs' && m === 'GET') return send(res, 200, await p.pullRequests(key));
       if (action === 'cache-keys' && m === 'GET') return send(res, 200, await p.cacheKeys(key));
+      if (action === 'last-test' && m === 'GET') return send(res, 200, { lines: await p.lastTestOutput(key) });
       if (action === 'journal' && m === 'GET') return send(res, 200, await readJournal(p.config.name, key));
       if (action === 'logs' && m === 'GET') {
         const write = sse(res);
@@ -369,6 +540,8 @@ export async function serve(initial: Project | null, o: ServeOptions) {
           return send(res, 202, { op: lineOp('check', key, (line, signal) => p.check(key, line, signal)).id });
         case 'fetch':
           return send(res, 200, { repos: await p.fetch(key) });
+        case 'pull':
+          return send(res, 200, { repos: await (await import('../core/pulls.js')).pullUpdates(p, key) });
         case 'resume':
           return send(res, 202, { op: newOp('create', key, (emit, signal) => p.resumeCreate(key, emit, signal)).id });
         case 'rollback':
@@ -409,6 +582,15 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       }
       return send(res, 404, { error: 'Unknown action' });
     }
+    if (path === '/api/pulls' && m === 'GET') return send(res, 200, await (await import('../core/pulls.js')).listPulls(p));
+    if (path === '/api/pulls/resolve' && m === 'POST') return send(
+        res,
+        200,
+        await (await import('../core/pulls.js')).reviewTarget(p, String(body.query ?? '')).catch((e: Error) => {
+          throw Object.assign(e, { status: 400 });
+        }),
+      );
+    if (path === '/api/pulls/detail' && m === 'GET') return send(res, 200, await (await import('../core/pulls.js')).pullDetail(p, String(url.searchParams.get('repo')), Number(url.searchParams.get('number'))));
     if (path === '/api/ports' && m === 'GET') return send(res, 200, await M.portsOverview(p));
     if (path === '/api/main' && m === 'GET') return send(res, 200, await M.mainStack(p));
     if (path === '/api/orphans' && m === 'GET') return send(res, 200, await M.orphans());
@@ -445,7 +627,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
   const server = createServer(async (req, res) => {
     try {
       const host = req.headers.host ?? '';
-      if (!allowedHosts().has(host)) {
+      if (!allowedHosts().has(host.toLowerCase())) {
         res.writeHead(421, { 'content-type': 'text/plain' });
         return res.end('Unknown host');
       }
@@ -460,16 +642,20 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       if (url.pathname === '/' && url.searchParams.get('t')) {
         if (!authed(req, url)) {
           res.writeHead(403);
-          return res.end('Wrong session token; start it again with ty ui');
+          return res.end(isRemote(req) ? 'Wrong or old network link; copy it again from Network in Treeyard on the host' : 'Wrong session token; start it again with ty ui');
         }
         // The token moves to the fragment: the page keeps it in this tab's sessionStorage and sends it as a header,
         // so it never sits in a cookie that the browser would also send to other servers on 127.0.0.1.
-        const focus = url.searchParams.get('project');
-        res.writeHead(302, { location: `${focus && /^[a-f0-9]+$/.test(focus) ? `/?project=${focus}` : '/'}#t=${token}` });
+        const keep = new URLSearchParams();
+        for (const k of ['project', 'view', 'ws', 'tab', 'new']) {
+          const v = url.searchParams.get(k);
+          if (v && /^[\w.-]{1,100}$/.test(v)) keep.set(k, v);
+        }
+        res.writeHead(302, { location: `/${keep.size ? `?${keep}` : ''}#t=${tokenFor(req)}` });
         return res.end();
       }
       if (url.pathname.startsWith('/api/')) {
-        if (!authed(req, url)) return send(res, 401, { error: 'This session is locked; open the link that ty ui printed' });
+        if (!authed(req, url)) return send(res, 401, { error: isRemote(req) ? 'This session is locked; open the network link from Network in Treeyard on the host' : 'This session is locked; open the link that ty ui printed' });
         if (req.method === 'POST' && !String(req.headers['content-type'] ?? '').startsWith('application/json')) return send(res, 415, { error: 'Expected JSON' });
         return await route(req, res, url);
       }
@@ -489,22 +675,55 @@ export async function serve(initial: Project | null, o: ServeOptions) {
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, o.host ?? '127.0.0.1', () => resolve());
+  server.on('connection', (s) => {
+    sockets.add(s);
+    s.on('close', () => sockets.delete(s));
   });
+  await listen(bindHost());
   port = (server.address() as { port: number }).port;
+  void forward().catch(() => {});
+  const nt = setInterval(() => {
+    if (!net.enabled) return;
+    M.readSettings().then((s) => (net.hosts = s.networkHosts ?? []), () => {});
+    void followToken();
+    forward().catch(() => {});
+  }, 10_000);
+  nt.unref();
   void refreshMem();
   const link = `http://127.0.0.1:${port}/?t=${token}`;
   if (!o.quiet) console.log(`Treeyard UI for ${o.machine ? `${projects.size} project${projects.size === 1 ? '' : 's'}` : (initial?.name ?? '')}: ${link}\nPress Ctrl+C to stop.`);
+  if (!o.quiet && net.enabled) console.log(networkLinks().length ? `On the network (plain HTTP, trusted networks only): ${networkLinks().join('  ')}` : 'Network access is on, but this machine has no network address right now.');
   if (o.open) {
     const opener = platform() === 'darwin' ? 'open' : 'xdg-open';
     if (await which(opener)) spawnProc([opener, link]).on('error', () => {}).unref();
   }
+  // Keep agents pointing at Treeyard when it or Node moved (an update, a new Node version).
+  void import('../core/agents.js')
+    .then(async (A) => {
+      const command = A.detectCommand();
+      const { registered } = await A.readPrefs();
+      if (command && registered.length) for (const c of await A.repairStale(A.currentEnv(), registered, command)) if (!o.quiet) console.log(`Updated the Treeyard server path in ${c.name}`);
+    })
+    .catch(() => {});
   const hk = setInterval(() => {
     for (const p of projects.values()) if (p.loaded) M.housekeep(p).catch(() => {});
-    if (o.machine) void autoUpdate((l) => !o.quiet && console.log(l), [...projects.values()].map((x) => x.root), () => [...ops.values()].some((x) => !x.done)).catch(() => {});
+    if (o.machine && !o.desktop) void autoUpdate((l) => !o.quiet && console.log(l), [...projects.values()].map((x) => x.root), () => [...ops.values()].some((x) => !x.done)).catch(() => {});
   }, 5 * 60_000);
   hk.unref();
-  return { server, port, token, link, close: () => new Promise<void>((r) => server.close(() => r())) };
+  return {
+    server,
+    port,
+    token,
+    link,
+    /** The first link for other machines, or null while network access is off. */
+    get networkLink(): string | null {
+      return networkLinks()[0] ?? null;
+    },
+    close: () => {
+      closed = true;
+      clearInterval(nt);
+      forwarder.close();
+      return new Promise<void>((r) => server.close(() => r()));
+    },
+  };
 }

@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Only the desktop job needs Electron, and electron-builder fetches its own copy.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+
 jobs:
   test:
     name: ${{ matrix.os }}
@@ -69,3 +73,24 @@ jobs:
           cache: npm
       - run: npm ci && npm run build
       - run: scripts/service-smoke.sh
+
+  desktop:
+    name: desktop package (Linux, unpacked)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run desktop:dir
+      - name: The packaged app serves the UI and writes a ty command that needs no Node
+        run: |
+          export TREEYARD_HOME="$RUNNER_TEMP/treeyard-home"
+          # Runners restrict unprivileged user namespaces and the unpacked chrome-sandbox isn't setuid; the .deb installs it setuid with an AppArmor profile.
+          xvfb-run -a dist-desktop/linux-unpacked/treeyard --no-sandbox &
+          for i in $(seq 1 30); do [ -x "$TREEYARD_HOME/bin/ty" ] && curl -fsS -o /dev/null "http://127.0.0.1:7701/?t=$(node -p 'require(process.env.TREEYARD_HOME + "/desktop.json").token')" && break; sleep 1; done
+          curl -fsS -o /dev/null "http://127.0.0.1:7701/?t=$(node -p 'require(process.env.TREEYARD_HOME + "/desktop.json").token')"
+          test "$(env -i HOME="$HOME" PATH=/usr/bin:/bin TREEYARD_HOME="$TREEYARD_HOME" "$TREEYARD_HOME/bin/ty" --version)" = "$(node -p 'require("./package.json").version')"

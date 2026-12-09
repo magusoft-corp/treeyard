@@ -12,6 +12,7 @@ export const paths = {
   settings: () => join(treeyardHome(), 'config.json'),
   trust: () => join(treeyardHome(), 'trust.json'),
   trustSnapshots: () => join(treeyardHome(), 'trust'),
+  network: () => join(treeyardHome(), 'network.json'),
   journal: (project: string, key: string) => join(treeyardHome(), 'journal', `${project}--${key}.json`),
   logs: (project: string, key: string) => join(treeyardHome(), 'logs', project, key),
   stack: (composeProject: string) => join(treeyardHome(), 'stacks', composeProject),
@@ -24,4 +25,5 @@ export const paths = {
   updateLog: (v: string) => join(treeyardHome(), 'logs', `update-${v}.log`),
   updateHistory: () => join(treeyardHome(), 'update-history.json'),
   updatePrepared: () => join(treeyardHome(), 'update-prepared.json'),
+  desktop: () => join(treeyardHome(), 'desktop.json'),
 };

@@ -14,12 +14,15 @@
     <button class="search" type="button" id="openPal"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>Search or run…<span class="kbd" style="margin-left:auto" id="palKbd">⌘K</span></button>
     <button class="btn sm" type="button" id="keysBtn" style="align-self:flex-start;margin:-2px 0 6px" aria-keyshortcuts="?">Shortcuts <span class="kbd">?</span></button>
     <button class="nav" type="button" data-view="worktrees"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4" cy="3.5" r="1.5"/><circle cx="4" cy="12.5" r="1.5"/><circle cx="12" cy="6" r="1.5"/><path d="M4 5v6M12 7.5c0 2.5-3 2-7 3.5"/></svg>Workspaces<span class="count" id="cWt"></span></button>
+    <button class="nav" type="button" data-view="pulls" aria-keyshortcuts="R"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4" cy="3.5" r="1.5"/><circle cx="4" cy="12.5" r="1.5"/><circle cx="12" cy="12.5" r="1.5"/><path d="M4 5v6M12 11V7.5c0-1.5-1-2.5-2.5-2.5H8M9.5 3.5 8 5l1.5 1.5"/></svg>Pull requests<span class="count" id="cPulls"></span></button>
     <button class="nav" type="button" data-view="ports" aria-keyshortcuts="P"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M5 7v2M8 7v2M11 7v2"/></svg>Ports<span class="count" id="cPorts"></span></button>
     <div class="group">Stacks</div>
     <button class="nav" type="button" data-view="main"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2 14 5 8 8 2 5z"/><path d="m2 8 6 3 6-3M2 11l6 3 6-3"/></svg>Main stack</button>
     <button class="nav" type="button" data-view="orphans"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M8 5v3.5M8 11h0"/></svg>Orphaned<span class="count" id="cOrph"></span></button>
     <button class="nav" type="button" data-view="caches"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="8" cy="4" rx="5.5" ry="2"/><path d="M2.5 4v8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V4M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/></svg>Caches<span class="count" id="cCache"></span></button>
     <button class="nav" type="button" data-view="updates"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 13V3M4 7l4-4 4 4"/><path d="M3 13.5h10"/></svg>Updates<span class="count" id="cUpd"></span></button>
+    <button class="nav" type="button" data-view="agents"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="5" width="10" height="8" rx="2"/><path d="M8 2.5V5M6 9h0M10 9h0M1.5 8.5v2M14.5 8.5v2"/></svg>AI agents</button>
+    <button class="nav" type="button" data-view="network"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c2 2 2 10 0 12M8 2c-2 2-2 10 0 12"/></svg>Network</button>
     <div class="foot">
       <div style="display:flex;justify-content:space-between"><span>Docker memory</span><span id="memTxt" class="mono"></span></div>
       <div class="membar"><i id="memBar"></i></div>
@@ -38,6 +41,8 @@
     <div class="mh"><span class="chip" id="nProj"></span><span>›</span><span>New workspace</span><span style="flex:1"></span><button class="ibtn" type="button" id="nX" aria-label="Close">✕</button></div>
     <div class="mb">
       <fieldset id="nFields" class="nwf">
+        <div class="nw-key nw-from"><label for="nFrom">From</label><input id="nFrom" class="nw-in mono" autocomplete="off" spellcheck="false" placeholder="Pull request link or branch to review (optional)"><button class="btn sm" type="button" id="nFromBtn">Find</button></div>
+        <div class="note" id="nFromMsg" hidden></div>
         <input class="mt" id="nTitle" aria-label="Title" placeholder="Title (optional, defaults to the ticket key)">
         <div class="nw-key"><label for="nKey">Ticket</label><input id="nKey" class="nw-in mono" autocomplete="off" spellcheck="false" placeholder="ABC-123"><span class="note" id="nKeyMsg"></span></div>
         <div class="nw-sec">Repos and branches</div>
