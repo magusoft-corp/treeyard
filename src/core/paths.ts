@@ -15,6 +15,7 @@ export const paths = {
   network: () => join(treeyardHome(), 'network.json'),
   journal: (project: string, key: string) => join(treeyardHome(), 'journal', `${project}--${key}.json`),
   logs: (project: string, key: string) => join(treeyardHome(), 'logs', project, key),
+  rolledBack: (project: string, key: string) => join(treeyardHome(), 'logs', project, key, 'rolled-back.json'),
   stack: (composeProject: string) => join(treeyardHome(), 'stacks', composeProject),
   updateCache: () => join(treeyardHome(), 'update-check.json'),
   projects: () => join(treeyardHome(), 'projects.json'),

@@ -86,6 +86,7 @@ Log: ~/.treeyard/logs/shop/SHOP-142/create.log
 - **Keep** leaves the workspace in the state Create failed.
 
 Without a terminal, Treeyard rolls back unless you passed `--keep`.
+The log stays: the UI's Needs attention list shows the failed step with a Log button, and `ty ls` prints the log's path.
 Continue or undo a kept or interrupted create later:
 
 ```sh
