@@ -6,7 +6,7 @@
  * (temp file + rename) and back the original up once to `<file>.treeyard-backup`.
  * A file that can't be parsed is never written; the error says why.
  */
-import { chmod, copyFile, lstat, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -265,7 +265,68 @@ export const CLIENTS: Client[] = [
   },
 ];
 
-export const client = (id: string) => CLIENTS.find((c) => c.id === id);
+const CLAUDE_PROFILE = 'claude-code@';
+const expandHome = (path: string, home: string) => (path === '~' ? home : path.startsWith('~/') ? join(home, path.slice(2)) : path);
+
+/**
+ * Claude Code in one more config folder (a CLAUDE_CONFIG_DIR profile), as its own agent:
+ * people with several profiles start each with a different CLAUDE_CONFIG_DIR.
+ */
+function claudeProfile(id: string): Client {
+  const dir = id.slice(CLAUDE_PROFILE.length);
+  return {
+    id,
+    name: `Claude Code (${dir})`,
+    config: (e) => join(expandHome(dir, e.home), '.claude.json'),
+    markers: (e) => [expandHome(dir, e.home)],
+    programs: [],
+    format: plain(['mcpServers'], { type: 'stdio', env: {} }),
+  };
+}
+
+export const client = (id: string): Client | undefined => (id.startsWith(CLAUDE_PROFILE) && id.length > CLAUDE_PROFILE.length ? claudeProfile(id) : CLIENTS.find((c) => c.id === id));
+
+/** CLAUDE_CONFIG_DIR of this user's running processes (Linux), so profiles started by direnv, aliases or other apps are found. */
+async function runningClaudeDirs(): Promise<string[]> {
+  if (process.platform !== 'linux') return [];
+  const uid = process.getuid?.();
+  const out = new Set<string>();
+  for (const pid of await readdir('/proc').catch(() => [] as string[])) {
+    if (!/^\d+$/.test(pid)) continue;
+    try {
+      if (uid !== undefined && (await stat(`/proc/${pid}`)).uid !== uid) continue;
+      const env = await readFile(`/proc/${pid}/environ`, 'latin1');
+      const v = env.split('\0').find((x) => x.startsWith('CLAUDE_CONFIG_DIR='));
+      if (v) out.add(v.slice('CLAUDE_CONFIG_DIR='.length));
+    } catch {}
+  }
+  return [...out];
+}
+
+/**
+ * Claude Code config folders besides the one `claude-code` stands for: the default (~) when
+ * CLAUDE_CONFIG_DIR moves it, folders seen in this or a running process, and ones seen before.
+ */
+export async function claudeProfiles(e: Env = currentEnv()): Promise<Client[]> {
+  const sandbox = !!process.env.TREEYARD_AGENTS_HOME;
+  const prefs = await readPrefs();
+  const seen = [...(prefs.claudeDirs ?? []), ...(e.vars.CLAUDE_CONFIG_DIR ? [e.vars.CLAUDE_CONFIG_DIR] : []), ...(sandbox ? [] : await runningClaudeDirs())];
+  const found = [...new Set(seen.filter((d) => isAbsolute(expandHome(d, e.home))).map((d) => tilde(expandHome(d, e.home).replace(/\/+$/, ''), e.home)))].filter((d) =>
+    existsSync(expandHome(d, e.home)),
+  );
+  const fresh = found.filter((d) => !(prefs.claudeDirs ?? []).includes(d));
+  if (fresh.length) await updateJson<AgentPrefs>(prefsFile(), { registered: [], suggested: [] }, (p) => ({ ...p, claudeDirs: [...new Set([...(p.claudeDirs ?? []), ...fresh])] }));
+  const base = dirname(client('claude-code')!.config(e));
+  const dirs = e.vars.CLAUDE_CONFIG_DIR ? ['~', ...found] : found;
+  return [...new Set(dirs)].filter((d) => expandHome(d, e.home) !== base).map((d) => claudeProfile(CLAUDE_PROFILE + d));
+}
+
+/** Every agent Treeyard knows on this computer, Claude Code profiles included. */
+export async function clients(e: Env = currentEnv()): Promise<Client[]> {
+  const profiles = await claudeProfiles(e);
+  const at = CLIENTS.findIndex((c) => c.id === 'claude-code') + 1;
+  return [...CLIENTS.slice(0, at), ...profiles, ...CLIENTS.slice(at)];
+}
 
 export function isInstalled(c: Client, e: Env): boolean {
   return c.markers(e).some((p) => existsSync(p)) || c.programs.some((p) => onPath(e, p));
@@ -316,7 +377,7 @@ export async function status(c: Client, e: Env): Promise<Status> {
 }
 
 export async function statuses(e: Env = currentEnv()): Promise<Status[]> {
-  return Promise.all(CLIENTS.map((c) => status(c, e)));
+  return Promise.all((await clients(e)).map((c) => status(c, e)));
 }
 
 /** Registers (or updates) Treeyard in one agent's configuration. */
@@ -642,6 +703,8 @@ export interface AgentPrefs {
   registered: string[];
   /** Agents already offered once in the UI. */
   suggested: string[];
+  /** Claude Code config folders (CLAUDE_CONFIG_DIR) seen on this computer, `~/…` when in the home folder. */
+  claudeDirs?: string[];
 }
 
 const prefsFile = () => join(paths.home(), 'agents.json');
@@ -655,6 +718,7 @@ export async function remember(opts: { offered?: string[]; registered?: string[]
   return updateJson<AgentPrefs>(prefsFile(), { registered: [], suggested: [] }, (p) => {
     const add = (list: string[], ids: string[] = []) => [...new Set([...list, ...ids])];
     return {
+      ...p,
       registered: add(p.registered ?? [], opts.registered).filter((id) => !opts.removed?.includes(id)),
       suggested: add(add(p.suggested ?? [], opts.offered), opts.registered),
     };
@@ -665,7 +729,7 @@ export async function remember(opts: { offered?: string[]; registered?: string[]
 export async function suggestions(e: Env = currentEnv()): Promise<Client[]> {
   const prefs = await readPrefs();
   const out: Client[] = [];
-  for (const c of CLIENTS) {
+  for (const c of await clients(e)) {
     if (prefs.suggested.includes(c.id) || prefs.registered.includes(c.id) || !isInstalled(c, e)) continue;
     if ((await status(c, e)).registration.kind === 'none') out.push(c);
   }

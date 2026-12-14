@@ -74,7 +74,7 @@ args = ["mcp"]
 ::: details Settings file and entry shape of every agent
 | Agent (id) | Settings file | Entry |
 | --- | --- | --- |
-| Claude Code (`claude-code`) | `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` | `mcpServers.treeyard` with `type: "stdio"`, `command`, `args`, `env: {}` |
+| Claude Code (`claude-code`, and `claude-code@<folder>` per other profile) | `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`; `<folder>/.claude.json` for a profile | `mcpServers.treeyard` with `type: "stdio"`, `command`, `args`, `env: {}` |
 | Claude Desktop (`claude-desktop`) | `Claude/claude_desktop_config.json` in the app settings folder | `mcpServers.treeyard` with `command`, `args` |
 | Codex (`codex`) | `~/.codex/config.toml`, or `$CODEX_HOME/config.toml` | `[mcp_servers.treeyard]` with `command`, `args` |
 | Gemini CLI (`gemini`) | `~/.gemini/settings.json` (under `$GEMINI_CLI_HOME` when set) | `mcpServers.treeyard` with `command`, `args` |
