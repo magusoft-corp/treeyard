@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, open, readFile, rename, writeFile, unlink, stat, link } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, rename, writeFile, unlink, stat, link } from 'node:fs/promises';
 import { basename, dirname, relative, isAbsolute } from 'node:path';
 import { treeyardHome } from './paths.js';
 
@@ -25,10 +25,17 @@ export async function ensureDir(dir: string): Promise<void> {
 const rand = () => randomBytes(6).toString('hex');
 
 export async function writeJsonAtomic(file: string, data: unknown, opts: { mode?: number } = {}): Promise<void> {
+  await writeTextAtomic(file, JSON.stringify(data, null, 2) + '\n', opts);
+}
+
+/** Writes a file through a temporary sibling and a rename, so readers never see half of it. */
+export async function writeTextAtomic(file: string, text: string, opts: { mode?: number } = {}): Promise<void> {
   await ensureDir(dirname(file));
   const tmp = `${file}.${process.pid}.${rand()}.tmp`;
   try {
-    await writeFile(tmp, JSON.stringify(data, null, 2) + '\n', { mode: opts.mode ?? 0o666, flag: 'wx' });
+    await writeFile(tmp, text, { mode: opts.mode ?? 0o666, flag: 'wx' });
+    // writeFile's mode is masked by the umask; an explicit mode is kept as given.
+    if (opts.mode !== undefined) await chmod(tmp, opts.mode);
     await rename(tmp, file);
   } catch (e) {
     await unlink(tmp).catch(() => {});

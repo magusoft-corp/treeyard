@@ -1,6 +1,6 @@
 {
   "name": "treeyard",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "One git worktree set and one isolated Docker Compose stack per task, created and removed in one step.",
   "license": "GPL-3.0-only",
   "type": "module",
@@ -58,7 +58,9 @@
     "electron-updater": "^6.8.11",
     "jiti": "^2.7.0",
     "jsonc-parser": "^3.3.1",
-    "smol-toml": "^1.9.1"
+    "magicast": "^0.5.5",
+    "smol-toml": "^1.9.1",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",

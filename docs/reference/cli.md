@@ -88,7 +88,7 @@ Describe your repos and services, then run [`ty doctor`](#ty-doctor); [Setting u
 ### ty add
 
 ```sh
-ty add <key> [repos...] [options]
+ty add [key] [repos...] [options]
 ```
 
 Creates a workspace: a worktree of the root repo, a worktree of each named repo, a port block and the stack.
@@ -97,7 +97,7 @@ Before anything runs, Treeyard shows the hooks, compose files and templates at t
 
 | Argument | Meaning |
 | --- | --- |
-| `<key>` | Ticket key or slug; a pasted URL or branch name works too. See [Workspace keys](#workspace-keys). |
+| `[key]` | Ticket key or slug; a pasted URL or branch name works too. See [Workspace keys](#workspace-keys). Left out, a free key is derived from `--title`, or `review-<base>` when the root is detached, e.g. `ty add root=develop@detached` creates `review-develop` checked out at `develop` without a branch. Without a key, name repos as `api=` so the first is not read as the key. |
 | `[repos...]` | `root=<branch>` and `<repo>=<branch>[@<base>\|@detached]`. See [Repo arguments](#repo-arguments). The stack runs the services of the chosen repos; with only the root, no stack starts unless you turn on an optional service. |
 
 | Option | Meaning | Default |

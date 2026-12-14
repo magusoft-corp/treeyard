@@ -196,10 +196,7 @@ export async function findProjectRoot(start: string): Promise<string | null> {
 export async function loadConfig(root: string): Promise<LoadedConfig> {
   const file = await findConfigFile(root);
   if (!file) throw new ConfigError(`No treeyard.config.ts in ${root}`);
-  const { createJiti } = await import('jiti');
-  const self = fileURLToPath(new URL('../index.js', import.meta.url));
-  const alias = { treeyard: (await exists(self)) ? self : self.replace(/\.js$/, '.ts') };
-  const jiti = createJiti(import.meta.url, { moduleCache: false, fsCache: false, interopDefault: true, alias });
+  const jiti = await configJiti();
   let mod: unknown;
   try {
     mod = await jiti.import(file, { default: true });
@@ -208,6 +205,25 @@ export async function loadConfig(root: string): Promise<LoadedConfig> {
   }
   const config = validateConfig(mod);
   return { config, file, root };
+}
+
+async function configJiti() {
+  const { createJiti } = await import('jiti');
+  const self = fileURLToPath(new URL('../index.js', import.meta.url));
+  const alias = { treeyard: (await exists(self)) ? self : self.replace(/\.js$/, '.ts') };
+  return createJiti(import.meta.url, { moduleCache: false, fsCache: false, interopDefault: true, alias });
+}
+
+/** Evaluates config source as if it were `file`, without writing it, and validates the result. */
+export async function evalConfig(text: string, file: string): Promise<TreeyardConfig> {
+  const jiti = await configJiti();
+  let mod: { default?: unknown };
+  try {
+    mod = (await jiti.evalModule(text, { filename: file, async: true, forceTranspile: true })) as { default?: unknown };
+  } catch (e) {
+    throw new ConfigError(`${file.split('/').pop()} doesn't load: ${(e as Error).message.split('\n')[0]}`);
+  }
+  return validateConfig(mod?.default ?? mod);
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);

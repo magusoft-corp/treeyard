@@ -332,8 +332,8 @@ program
 program
   .command('add')
   .description('create a workspace: root worktree, repo worktrees, port block and stack')
-  .argument('<key>', 'ticket key (ABC-123) or slug; a pasted URL or branch name works too')
-  .argument('[repos...]', 'root=<branch> and <repo>=<branch>[@<base>|@detached], e.g. api=feature/ABC-1 web=@detached')
+  .argument('[key]', 'ticket key (ABC-123) or slug; a pasted URL or branch name works too; left out, one is derived from the title or the checked-out ref')
+  .argument('[repos...]', 'root=<branch> and <repo>=<branch>[@<base>|@detached], e.g. api=feature/ABC-1 web=@detached root=develop@detached')
   .option('-t, --title <title>', 'title shown in the UI')
   .option('--run <service=runtime...>', 'docker, host or off per service', collect)
   .option('--with <services...>', 'turn on optional services', collect)
@@ -346,10 +346,18 @@ program
   .option('--trust', 'trust the project’s hooks and compose files without asking')
   .option('--dry-run', 'show the plan without changing anything')
   .option('-v, --verbose', 'print command output')
-  .action(async (keyRaw: string, specs: string[], o) => {
+  .action(async (keyRaw: string | undefined, specs: string[], o) => {
     const p = await project();
-    const key = normalizeKey(keyRaw);
+    // A first argument naming the root or a repo before `=` is a repo choice, not a key: `ty add root=develop@detached`.
+    // Anything else, such as a pasted ticket URL with a query string, stays a key.
+    const first = keyRaw?.split('=')[0] ?? '';
+    if (keyRaw?.includes('=') && (first === 'root' || Object.hasOwn(p.loaded?.config.repos ?? {}, first))) {
+      specs = [keyRaw, ...specs];
+      keyRaw = undefined;
+    }
+    let key = normalizeKey(keyRaw ?? '');
     try {
+      if (!key && (o.resume || o.rollback)) throw new Error('Name the workspace to resume or roll back');
       if (o.resume) {
         await p.resumeCreate(key, progressPrinter(o.verbose)).catch((e) => handleCreateFailure(p, key, e, o));
         console.log(`\n${ok} ${c.bold(key)} is ready.`);
@@ -362,10 +370,15 @@ program
       }
       const choices = specs.map(parseSpec);
       const root = choices.find((x) => x.name === 'root');
+      const rootChoice = root ? { branch: root.branch, base: root.base, detached: root.detached } : undefined;
+      const autoKey = !key;
+      key = await p.resolveKey({ key, title: o.title, root: rootChoice });
+      if (!key) throw new Error('Name the workspace: this project’s key pattern accepts no derived key');
       const input: CreateInput = {
         key,
+        autoKey,
         title: o.title,
-        root: root ? { branch: root.branch, base: root.base, detached: root.detached } : undefined,
+        root: rootChoice,
         repos: choices.filter((x) => x.name !== 'root'),
         runtimes: parsePairs(o.run, '--run') as Record<string, Runtime>,
         optional: o.with ?? [],

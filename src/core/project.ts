@@ -36,7 +36,10 @@ export interface RolledBack {
 }
 
 export interface CreateInput {
+  /** Workspace key; empty derives one from the title or the checked-out ref. */
   key: string;
+  /** The key was derived by resolveKey (callers that resolve it first say so, so branches match the preview). */
+  autoKey?: boolean;
   title?: string;
   root?: Omit<RepoChoice, 'name'>;
   repos?: RepoChoice[];
@@ -75,6 +78,8 @@ export interface CreatePlan {
   steps: string[];
   problems: string[];
   keyError?: string;
+  /** The key was derived because none was given. */
+  autoKey?: boolean;
   /** Whether the hooks, compose files and templates at the root's starting ref are trusted. */
   trusted: boolean;
   trustRef?: string;
@@ -343,14 +348,46 @@ export class Project {
     return { compose, host };
   }
 
+  /**
+   * The key a create uses: the given one, or, when none is given, one derived from the title, or from the
+   * root's ref for a review (`review-develop`), with `-2`, `-3`… added until it is free. Empty when the
+   * project's keyPattern accepts no derived key.
+   */
+  async resolveKey(input: Pick<CreateInput, 'key' | 'title' | 'root'>): Promise<string> {
+    const given = normalizeKey(input.key ?? '');
+    if (given) return given;
+    const c = this.config;
+    const root = input.root ?? {};
+    const ref = G.normalizeBranch(root.branch ?? '');
+    const seed =
+      slugify(input.title ?? '') ||
+      (root.detached || !ref ? `review-${slugify((root.detached ? ref : '') || root.base || c.base || 'main')}` : slugify(ref.split('/').pop() ?? '')) ||
+      'workspace';
+    const stem = seed.slice(0, 36).replace(/-+$/, '');
+    const reg = await readRegistry();
+    const owned = new Set((await C.ownedContainers()).map((o) => o.composeProject));
+    const stacks = new Set(reg.workspaces.map((x) => C.stackName(x.project, x.key)));
+    for (let n = 1; n <= 99; n++) {
+      // Normalized, so the key shown in a preview is the key a later create gets (fix-2 reads as FIX-2).
+      const k = normalizeKey(n === 1 ? stem : `${stem}-${n}`);
+      if (!keyPattern(c).test(k)) return '';
+      const stack = C.stackName(c.name, k);
+      if (findWorkspace(reg, this.root, k) || stacks.has(stack) || owned.has(stack) || (await exists(join(this.wsDir, k)))) continue;
+      if ((await this.volumesOf(stack)).length) continue;
+      return k;
+    }
+    return '';
+  }
+
   async plan(input: CreateInput): Promise<CreatePlan> {
     const c = this.config;
-    const key = normalizeKey(input.key);
+    const autoKey = input.autoKey ?? !normalizeKey(input.key ?? '');
+    const key = await this.resolveKey(input);
     const title = input.title?.trim() || key;
     const problems: string[] = [];
     let keyError: string | undefined;
     const reg = await readRegistry();
-    if (!key) keyError = 'Enter the ticket key';
+    if (!key) keyError = autoKey ? 'Enter a key: this project’s key pattern needs one, such as ABC-123' : 'Enter the ticket key';
     else if (key === '.' || /[/\\]|\.\./.test(key)) keyError = 'A key can’t contain /, \\ or .., since it names the workspace folder';
     else if (!keyPattern(c).test(key)) keyError = `Use a ticket key like ABC-123 or a lowercase slug`;
     else if (findWorkspace(reg, this.root, key)) keyError = `${key} already has a workspace`;
@@ -379,7 +416,7 @@ export class Project {
     const planRepo = async (name: string, cwd: string, path: string, ch: Omit<RepoChoice, 'name'>, defBase: string): Promise<PlannedRepo> => {
       const base = ch.base || defBase;
       const detached = !!ch.detached;
-      const branch = G.normalizeBranch(ch.branch ?? (detached ? '' : defaultBranch(key || 'KEY', input.title)));
+      const branch = G.normalizeBranch(ch.branch ?? (detached ? '' : defaultBranch(key || 'KEY', autoKey ? undefined : input.title)));
       const out: PlannedRepo = { name, path, branch: detached ? null : branch, base, detached, describe: '' };
       if (!detached) {
         const e = G.branchError(branch);
@@ -439,7 +476,7 @@ export class Project {
       trusted = (await this.trustReview({ ref: root.start })).trusted;
       if (!trusted) problems.unshift(`Review the hooks, compose files and templates on ${root.start} before Treeyard runs them (\`${await this.ty()} trust\`, or --trust)`);
     }
-    return { key, title, folder, stack, slot, block: blk, root, repos, services: svc.compose, hostServices: svc.host, steps, problems, keyError, memoryNeeded, trusted, trustRef: root.start };
+    return { key, title, folder, stack, slot, block: blk, root, repos, services: svc.compose, hostServices: svc.host, steps, problems, keyError, autoKey: autoKey && !!key, memoryNeeded, trusted, trustRef: root.start };
   }
 
   private createSteps(p: { hasStack: boolean; start: boolean; block: Block | null; root: PlannedRepo; repos: PlannedRepo[]; services: string[]; cache?: boolean }): Array<{ id: string; label: string }> {
@@ -511,6 +548,7 @@ export class Project {
         projectRoot: this.root,
         key: p.key,
         title: p.title,
+        ...(p.autoKey ? { autoKey: true } : {}),
         path: p.folder,
         createdAt: now,
         lastActivity: now,
@@ -1074,7 +1112,7 @@ export class Project {
       if (!(await this.repoAvailable(choice.name))) throw new Error(`${choice.name}: ${rc.path} has no checkout in the main project; run \`git submodule update --init ${rc.path}\` there first`);
       const cwd = join(this.root, rc.path);
       const base = choice.base || rc.base || this.config.base || 'main';
-      const branch = G.normalizeBranch(choice.branch ?? (choice.detached ? '' : defaultBranch(key, w.title === key ? undefined : w.title)));
+      const branch = G.normalizeBranch(choice.branch ?? (choice.detached ? '' : defaultBranch(key, w.autoKey || w.title === key ? undefined : w.title)));
       if (!choice.detached && G.branchError(branch)) throw new Error(G.branchError(branch));
       const log = await makeLogger(this.config.name, key, 'add-repo', progress);
       await G.fetch(cwd).catch((e) => log(`fetch failed: ${(e as Error).message}`));
