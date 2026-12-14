@@ -29,6 +29,8 @@ export interface WorkspaceRecord {
   projectRoot: string;
   key: string;
   title: string;
+  /** The key was derived (from the title or the base), so branch names leave the title out. */
+  autoKey?: boolean;
   path: string;
   /** Port slot, or null for "internal only" workspaces without host ports. */
   slot: number | null;

@@ -47,6 +47,18 @@ describe('config editor', () => {
     expect(out).not.toContain("path: 'services/api'");
   });
 
+  it('clears the agent and terminal commands', () => {
+    const src = SRC.replace("base: 'main',", "base: 'main',\n  agent: { run: ['claude'] },\n  terminal: { run: ['kitty'] },");
+    const out = editConfigText(src, [{ path: ['agent'] }, { path: ['terminal'] }]);
+    expect(out).not.toContain('agent:');
+    expect(out).not.toContain('terminal:');
+  });
+
+  it('refuses names that are Object.prototype members', () => {
+    expect(editablePath(['repos', 'constructor'])).toBe(false);
+    expect(editablePath(['compose', 'services', 'toString', 'ports'])).toBe(false);
+  });
+
   it('refuses paths outside the editor and values computed in code', () => {
     expect(editablePath(['commands', 'seed'])).toBe(false);
     expect(editablePath(['hooks'])).toBe(false);

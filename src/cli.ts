@@ -346,8 +346,10 @@ program
   .option('-v, --verbose', 'print command output')
   .action(async (keyRaw: string | undefined, specs: string[], o) => {
     const p = await project();
-    // A first argument with `=` is a repo choice, not a key: `ty add root=develop@detached`.
-    if (keyRaw?.includes('=')) {
+    // A first argument naming the root or a repo before `=` is a repo choice, not a key: `ty add root=develop@detached`.
+    // Anything else, such as a pasted ticket URL with a query string, stays a key.
+    const first = keyRaw?.split('=')[0] ?? '';
+    if (keyRaw?.includes('=') && (first === 'root' || Object.hasOwn(p.loaded?.config.repos ?? {}, first))) {
       specs = [keyRaw, ...specs];
       keyRaw = undefined;
     }
@@ -367,10 +369,12 @@ program
       const choices = specs.map(parseSpec);
       const root = choices.find((x) => x.name === 'root');
       const rootChoice = root ? { branch: root.branch, base: root.base, detached: root.detached } : undefined;
+      const autoKey = !key;
       key = await p.resolveKey({ key, title: o.title, root: rootChoice });
       if (!key) throw new Error('Name the workspace: this project’s key pattern accepts no derived key');
       const input: CreateInput = {
         key,
+        autoKey,
         title: o.title,
         root: rootChoice,
         repos: choices.filter((x) => x.name !== 'root'),

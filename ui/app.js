@@ -95,7 +95,7 @@ const S = {
 const ws = () => S.st?.workspaces ?? [];
 
 // Where you are lives in the address (?view=agents, ?ws=SHOP-142&tab=tests), so a reload keeps it and a link opens it.
-const VIEWS = ['worktrees', 'pulls', 'ports', 'main', 'orphans', 'caches', 'updates', 'agents', 'network'];
+const VIEWS = ['worktrees', 'pulls', 'ports', 'config', 'main', 'orphans', 'caches', 'updates', 'agents', 'network'];
 const START = new URLSearchParams(location.search);
 if (VIEWS.includes(START.get('view'))) S.view = START.get('view');
 if (START.get('ws')) S.selected = START.get('ws');
@@ -196,7 +196,7 @@ async function loadView(v) {
     if (v === 'updates') S.views.updates = await get('/api/updates');
     if (v === 'pulls') S.views.pulls = await get('/api/pulls');
     if (v === 'network') S.views.network = await get('/api/network');
-    if (v === 'config' && !S.st?.project.configError && !(S.cfg && cfgOps().length)) await loadConfigView();
+    if (v === 'config' && !remote() && !S.st?.project.configError && !(S.cfg && cfgOps().length)) await loadConfigView();
     if (S.view === v) render();
   } catch (e) {
     fail(e);
@@ -250,7 +250,15 @@ function openProjects(btn) {
 }
 
 const AP = { dir: null, det: null, form: null };
-const envName = (svc, i) => `${svc.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'SVC'}_PORT${i ? '_' + (i + 1) : ''}`;
+/** A port variable for a compose service: UPPER_CASE, never starting with a digit, unique among `used`. */
+const envName = (svc, i, used) => {
+  const stem = svc.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'SVC';
+  const base = `${/^\d/.test(stem) ? 'S' + stem : stem}_PORT${i ? '_' + (i + 1) : ''}`;
+  let n = base;
+  for (let k = 2; used.has(n); k++) n = `${base}_${k}`;
+  used.add(n);
+  return n;
+};
 
 function apShell(title, body, foot) {
   modal(`<div class="mh">${title}</div><div class="mb">${body}</div><div class="mf"><span class="sp"></span>${foot}</div>`);
@@ -317,6 +325,7 @@ async function apDetect(dir) {
     return;
   }
   let off = 0;
+  const used = new Set();
   AP.form = {
     name: det.name,
     base: det.base,
@@ -326,7 +335,7 @@ async function apDetect(dir) {
     services: det.services.map((s) => ({
       name: s.name,
       on: true,
-      ports: s.published.slice(0, 3).map((p, i) => ({ env: envName(s.name, i), offset: ++off, target: p })),
+      ports: s.published.slice(0, 3).map((p, i) => ({ env: envName(s.name, i, used), offset: ++off, target: p })),
       http: '',
       memory: '',
       by: s.repo ?? '@optional',
@@ -338,6 +347,8 @@ async function apDetect(dir) {
 function apSetupForm() {
   const det = AP.det;
   const f = AP.form;
+  // A service started by a repo that's unticked (or renamed away) is opt-in, and the select says so.
+  for (const s of f.services) if (s.by !== '@optional' && !f.repos.some((r) => r.on && r.name === s.by)) s.by = '@optional';
   const repoOpts = (by) => f.repos.filter((r) => r.on).map((r) => `<option value="${esc(r.name)}" ${by === r.name ? 'selected' : ''}>${esc(r.name)}</option>`).join('') + `<option value="@optional" ${by === '@optional' ? 'selected' : ''}>opt-in per workspace</option>`;
   apShell(
     'Set up a new project',
@@ -378,10 +389,25 @@ function apSetupForm() {
   bind('#apTracker', (el) => (f.tracker = el.value.trim()));
   bind('#apFiles', (el) => (f.files = el.value));
   bind('[data-apr]', (el) => ((f.repos[el.dataset.apr].on = el.checked), apSetupForm()), 'change');
-  bind('[data-aprn]', (el) => (f.repos[el.dataset.aprn].name = el.value.trim()));
+  bind('[data-aprn]', (el) => {
+    const r = f.repos[el.dataset.aprn];
+    const name = el.value.trim();
+    for (const s of f.services) if (s.by === r.name) s.by = name;
+    r.name = name;
+  });
+  bind('[data-aprn]', () => apSetupForm(), 'change');
   bind('[data-aprb]', (el) => (f.repos[el.dataset.aprb].base = el.value.trim()));
   bind('[data-aps]', (el) => (f.services[el.dataset.aps].on = el.checked), 'change');
-  bind('[data-app]', (el) => ((f.services[el.dataset.app].ports = Object.entries(parsePorts(el.value)).map(([env, offset]) => ({ env, offset }))), apSetupForm()), 'change');
+  bind(
+    '[data-app]',
+    (el) => {
+      const s = f.services[el.dataset.app];
+      s.ports = Object.entries(parsePorts(el.value)).map(([env, offset]) => ({ env, offset }));
+      if (!s.ports.some((p) => p.env === s.http)) s.http = '';
+      apSetupForm();
+    },
+    'change',
+  );
   bind('[data-aph]', (el) => (f.services[el.dataset.aph].http = el.value), 'change');
   bind('[data-apb]', (el) => (f.services[el.dataset.apb].by = el.value), 'change');
   bind('[data-apm]', (el) => (f.services[el.dataset.apm].memory = el.value));
@@ -2182,7 +2208,7 @@ function cfgOps() {
     set(['repos', n, 'base'], ra[n].base, r.base);
     set(['repos', n, 'services'], ra[n].services, r.services, (v) => !v.length);
   }
-  if (!a.compose && b.compose?.files.length) ops.push({ path: ['compose'], value: { files: b.compose.files, services: b.compose.services } });
+  if (!a.compose && b.compose?.files.length) ops.push({ path: ['compose'], value: { files: b.compose.files, ...(b.compose.mainProject ? { mainProject: b.compose.mainProject } : {}), services: b.compose.services } });
   else if (a.compose && !b.compose?.files.length) ops.push({ path: ['compose'] });
   else if (a.compose && b.compose) {
     set(['compose', 'files'], a.compose.files, b.compose.files);
@@ -2228,7 +2254,8 @@ function renderConfigDetail() {
   const d = $('#paneDetail');
   const c = S.cfg;
   if (!c) {
-    d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Project settings</b></div></div><div class="content"><div class="muted">${S.st.project.configError ? 'treeyard.config.ts doesn’t load; fix it in the file first.' : 'Loading…'}</div></div></div>`;
+    const msg = remote() ? `<div class="callout warn">${WARN}<div class="grow">Project settings open in Treeyard on the host only.</div></div>` : `<div class="muted">${S.st.project.configError ? 'treeyard.config.ts doesn’t load; fix it in the file first.' : 'Loading…'}</div>`;
+    d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Project settings</b></div></div><div class="content">${msg}</div></div>`;
     return;
   }
   const v = c.draft;
@@ -2295,9 +2322,19 @@ function renderConfigDetail() {
   bindConfig(d);
 }
 
+/** Splits a data-cf path: kind, then a name that may itself hold dots, then the field (repos.<name>.path). */
+function cfPath(path) {
+  const i = path.indexOf('.');
+  if (i < 0) return [path];
+  const a = path.slice(0, i);
+  if (a !== 'repos' && a !== 'svc') return [a, path.slice(i + 1)];
+  const j = path.lastIndexOf('.');
+  return [a, path.slice(i + 1, j), path.slice(j + 1)];
+}
+
 function cfSetPath(path, raw) {
   const v = S.cfg.draft;
-  const [a, b, c] = path.split('.');
+  const [a, b, c] = cfPath(path);
   const num = (x) => (x === '' ? null : Number(x));
   if (a === 'name' || a === 'base' || a === 'tracker') v[a] = raw.trim();
   else if (a === 'workspaces') v.workspaces[b] = raw.trim();
@@ -2310,7 +2347,11 @@ function cfSetPath(path, raw) {
     else v.compose.mainProject = raw.trim();
   } else if (a === 'svc') {
     const s = v.compose.services[b];
-    if (c === 'ports') s.ports = parsePorts(raw);
+    if (c === 'ports') {
+      s.ports = parsePorts(raw);
+      // A link to a port that's gone would fail validation while the select shows none.
+      if (s.http && !(s.http in s.ports)) s.http = '';
+    }
     else if (c === 'memory') s.memory = num(raw);
     else s[c] = raw.trim();
   }
@@ -2330,8 +2371,23 @@ function bindConfig(d) {
       cfDirtyNote();
     }),
   );
-  // Ports decide which link options exist, so re-render those rows once a ports field is left.
-  d.querySelectorAll('[data-cf$=".ports"]').forEach((el) => el.addEventListener('change', () => keepFocus(renderConfigDetail)()));
+  // Ports decide which link options exist: refresh that row's select in place, so focus and clicks aren't lost.
+  d.querySelectorAll('[data-cf$=".ports"]').forEach((el) =>
+    el.addEventListener('change', () => {
+      const name = cfPath(el.dataset.cf)[1];
+      const s = S.cfg.draft.compose.services[name];
+      const sel = [...d.querySelectorAll('select[data-cf]')].find((x) => x.dataset.cf === `svc.${name}.http`);
+      if (sel) sel.innerHTML = `<option value="">—</option>${Object.keys(s.ports).map((k) => `<option ${s.http === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}`;
+    }),
+  );
+  // Adding a service needs compose files; typing them enables it without a re-render.
+  d.querySelectorAll('[data-cf="compose.files"]').forEach((el) =>
+    el.addEventListener('input', () => {
+      const off = !S.cfg.draft.compose?.files.length;
+      $('#cfNewSvc').disabled = off;
+      $('#cfAddSvc').disabled = off;
+    }),
+  );
   d.querySelectorAll('[data-cfrs]').forEach(
     (el) =>
       (el.onchange = () => {
@@ -2344,7 +2400,9 @@ function bindConfig(d) {
   d.querySelectorAll('[data-cfdel]').forEach(
     (b) =>
       (b.onclick = () => {
-        const [kind, name] = b.dataset.cfdel.split('.');
+        const i = b.dataset.cfdel.indexOf('.');
+        const kind = b.dataset.cfdel.slice(0, i);
+        const name = b.dataset.cfdel.slice(i + 1);
         if (kind === 'repos') delete S.cfg.draft.repos[name];
         else {
           delete S.cfg.draft.compose.services[name];
@@ -2360,12 +2418,16 @@ function bindConfig(d) {
   };
   const add = (inp, fn) => {
     const n = $(inp).value.trim();
-    if (!/^[a-zA-Z0-9][\w.-]*$/.test(n) || n === 'root') return toast('Use letters, digits, “.”, “_” or “-”; “root” is reserved', { error: true });
+    if (!/^[a-zA-Z0-9][\w.-]*$/.test(n) || n === 'root' || n in Object.prototype) return toast(`Use letters, digits, “.”, “_” or “-”; “${esc(n)}” is reserved or not allowed`, { error: true });
     fn(n);
     renderConfigDetail();
   };
   $('#cfAddRepo').onclick = () => add('#cfNewRepo', (n) => (S.cfg.draft.repos[n] ??= { path: '', base: '', services: [] }));
-  $('#cfAddSvc').onclick = () => add('#cfNewSvc', (n) => (S.cfg.draft.compose.services[n] ??= { ports: {}, http: '', memory: null, optional: '' }));
+  $('#cfAddSvc').onclick = () =>
+    add('#cfNewSvc', (n) => {
+      S.cfg.draft.compose ??= { files: [], mainProject: '', services: {} };
+      S.cfg.draft.compose.services[n] ??= { ports: {}, http: '', memory: null, optional: '' };
+    });
   $('#cfReset').onclick = () => {
     S.cfg.draft = clone(S.cfg.loaded.values);
     S.cfg.error = null;
@@ -2379,18 +2441,21 @@ async function saveConfigView() {
   c.saving = true;
   c.error = null;
   renderConfigDetail();
+  let r;
   try {
-    const r = await post('/api/config', { hash: c.loaded.hash, ops: cfgOps() });
-    await loadConfigView();
-    toast(`${ICON.ok} Saved treeyard.config.ts${r.configError ? '; it doesn’t load: ' + esc(r.configError) : ''}`, { error: !!r.configError });
-    S.meta = null;
-    await refresh();
-    renderConfigDetail();
+    r = await post('/api/config', { hash: c.loaded.hash, ops: cfgOps() });
   } catch (e) {
     c.saving = false;
     c.error = e.message;
-    renderConfigDetail();
+    return renderConfigDetail();
   }
+  // Saved: what follows is reading it back, and a failure there isn't a failed save.
+  toast(`${ICON.ok} Saved treeyard.config.ts${r.configError ? '; it doesn’t load: ' + esc(r.configError) : ''}`, { error: !!r.configError });
+  S.cfg = null;
+  S.meta = null;
+  if (!r.configError) await loadConfigView().catch(fail);
+  await refresh();
+  renderConfigDetail();
 }
 
 // ---------- new workspace ----------
@@ -2849,7 +2914,7 @@ $('#newForm').onsubmit = (e) => {
   const st = nState();
   // The previewed key is the one created; the server derives it again only if none was shown.
   const key = st.key || N.plan.key;
-  nRun(post('/api/workspaces', { ...st.input, key }), key);
+  nRun(post('/api/workspaces', { ...st.input, key, ...(st.key ? {} : { autoKey: true }) }), key);
 };
 
 // ---------- command palette ----------
@@ -3031,7 +3096,7 @@ function render(force = true) {
 }
 
 // Keep focus on the same control across re-renders.
-const FOCUS_ATTRS = ['data-key', 'data-tab', 'data-port', 'data-cargs', 'data-rt', 'data-view', 'data-act', 'data-ch', 'data-fix', 'data-clr', 'data-prune'];
+const FOCUS_ATTRS = ['data-key', 'data-tab', 'data-port', 'data-cargs', 'data-rt', 'data-view', 'data-act', 'data-ch', 'data-fix', 'data-clr', 'data-prune', 'data-cf'];
 function focusKey(el) {
   if (!el || el === document.body || el === document.documentElement) return null;
   if (el.id) return '#' + CSS.escape(el.id);

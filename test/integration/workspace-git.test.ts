@@ -76,6 +76,12 @@ describe('workspaces on git (no Docker needed)', () => {
     expect(await p.resolveKey(input)).toBe('review-develop-2');
     expect(await p.resolveKey({ key: '', title: 'Fix' })).toBe('fix');
     expect((await p.plan({ key: '', title: 'Check the cart' })).root.branch).toBe('feature/check-the-cart');
+    // Callers that resolve the key first (UI, CLI) say so, and get the branch the preview showed.
+    const cart = { key: '', title: 'Check the cart', repos: [{ name: 'api' }] };
+    const made = await p.create({ ...cart, key: await p.resolveKey(cart), autoKey: true });
+    expect(git(made.path, 'branch', '--show-current').trim()).toBe('feature/check-the-cart');
+    expect(made.autoKey).toBe(true);
+    await p.remove('check-the-cart');
     await p.remove('review-develop');
   });
 

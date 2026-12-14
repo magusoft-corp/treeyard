@@ -63,7 +63,9 @@ const textHash = (t: string) => createHash('sha256').update(t).digest('hex');
 export function editablePath(path: string[]): boolean {
   const [a, b, c, d, ...rest] = path;
   if (rest.length || path.some((x) => typeof x !== 'string' || !x)) return false;
-  if (path.length === 1) return ['name', 'base', 'tracker', 'cache', 'compose'].includes(a);
+  // Repo and service names that are Object.prototype members confuse the AST proxy (and plain objects).
+  if (path.some((x) => x in Object.prototype)) return false;
+  if (path.length === 1) return ['name', 'base', 'tracker', 'cache', 'compose', 'agent', 'terminal'].includes(a);
   if (a === 'workspaces') return path.length === 2 && ['dir', 'keyPattern'].includes(b);
   if (a === 'limits') return path.length === 2 && (LIMITS as readonly string[]).includes(b);
   if (a === 'agent' || a === 'terminal') return path.length === 2 && b === 'run';

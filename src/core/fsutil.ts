@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, open, readFile, rename, writeFile, unlink, stat, link } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, rename, writeFile, unlink, stat, link } from 'node:fs/promises';
 import { basename, dirname, relative, isAbsolute } from 'node:path';
 import { treeyardHome } from './paths.js';
 
@@ -34,6 +34,8 @@ export async function writeTextAtomic(file: string, text: string, opts: { mode?:
   const tmp = `${file}.${process.pid}.${rand()}.tmp`;
   try {
     await writeFile(tmp, text, { mode: opts.mode ?? 0o666, flag: 'wx' });
+    // writeFile's mode is masked by the umask; an explicit mode is kept as given.
+    if (opts.mode !== undefined) await chmod(tmp, opts.mode);
     await rename(tmp, file);
   } catch (e) {
     await unlink(tmp).catch(() => {});

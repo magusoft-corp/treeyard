@@ -30,6 +30,8 @@ export interface RepoChoice {
 export interface CreateInput {
   /** Workspace key; empty derives one from the title or the checked-out ref. */
   key: string;
+  /** The key was derived by resolveKey (callers that resolve it first say so, so branches match the preview). */
+  autoKey?: boolean;
   title?: string;
   root?: Omit<RepoChoice, 'name'>;
   repos?: RepoChoice[];
@@ -371,7 +373,7 @@ export class Project {
 
   async plan(input: CreateInput): Promise<CreatePlan> {
     const c = this.config;
-    const autoKey = !normalizeKey(input.key ?? '');
+    const autoKey = input.autoKey ?? !normalizeKey(input.key ?? '');
     const key = await this.resolveKey(input);
     const title = input.title?.trim() || key;
     const problems: string[] = [];
@@ -538,6 +540,7 @@ export class Project {
         projectRoot: this.root,
         key: p.key,
         title: p.title,
+        ...(p.autoKey ? { autoKey: true } : {}),
         path: p.folder,
         createdAt: now,
         lastActivity: now,
@@ -1070,7 +1073,7 @@ export class Project {
       if (!(await this.repoAvailable(choice.name))) throw new Error(`${choice.name}: ${rc.path} has no checkout in the main project; run \`git submodule update --init ${rc.path}\` there first`);
       const cwd = join(this.root, rc.path);
       const base = choice.base || rc.base || this.config.base || 'main';
-      const branch = G.normalizeBranch(choice.branch ?? (choice.detached ? '' : defaultBranch(key, w.title === key || slugify(w.title) === key ? undefined : w.title)));
+      const branch = G.normalizeBranch(choice.branch ?? (choice.detached ? '' : defaultBranch(key, w.autoKey || w.title === key ? undefined : w.title)));
       if (!choice.detached && G.branchError(branch)) throw new Error(G.branchError(branch));
       const log = await makeLogger(this.config.name, key, 'add-repo', progress);
       await G.fetch(cwd).catch((e) => log(`fetch failed: ${(e as Error).message}`));

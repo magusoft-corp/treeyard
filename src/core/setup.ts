@@ -1,4 +1,4 @@
-import { readdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { parse as parseYaml } from 'yaml';
@@ -17,7 +17,10 @@ export interface DirListing {
 export async function listDirs(dir?: string): Promise<DirListing> {
   const d = await realpath(resolve(dir || homedir()));
   const all = await readdir(d, { withFileTypes: true });
-  const dirs = all.filter((e) => e.isDirectory() && !e.name.startsWith('.')).sort((a, b) => a.name.localeCompare(b.name));
+  // Links to folders count as folders; opening one goes through realpath.
+  const isDir = async (e: (typeof all)[number]) => e.isDirectory() || (e.isSymbolicLink() && !!(await stat(join(d, e.name)).catch(() => null))?.isDirectory());
+  const flags = await Promise.all(all.map((e) => (e.name.startsWith('.') ? false : isDir(e))));
+  const dirs = all.filter((_, i) => flags[i]).sort((a, b) => a.name.localeCompare(b.name));
   const entries = await Promise.all(
     dirs.slice(0, 500).map(async (e) => {
       const p = join(d, e.name);
@@ -57,7 +60,10 @@ const projectName = (dir: string) =>
     .replace(/^-+|-+$/g, '')
     .slice(0, 31) || 'project';
 
-const repoName = (path: string) => (basename(path).replace(/[^\w.-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '') || 'repo').replace(/^root$/, 'root-repo');
+const repoName = (path: string) => {
+  const n = basename(path).replace(/[^\w.-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '') || 'repo';
+  return n === 'root' || n in Object.prototype ? `${n}-repo` : n;
+};
 
 function publishedPorts(svc: unknown): number[] {
   const ports = (svc as { ports?: unknown[] })?.ports;
@@ -125,14 +131,17 @@ export async function detectProject(dir: string): Promise<Detection> {
     for (const r of repos.filter((x) => !x.initialized)) warnings.push(`${r.path} isn’t checked out; run git submodule update --init ${r.path} before a workspace includes it`);
   }
 
-  const composeFiles: string[] = [];
+  // Treeyard's own compose file when there is one, else the first standard one: services come only from
+  // the files the config will list, so it never names a service those files lack.
+  const found: string[] = [];
+  for (const f of COMPOSE_FILES) if (await exists(join(root, f))) found.push(f);
+  const own = found.filter((f) => f.startsWith('docker-compose.treeyard'));
+  const composeFiles = own.length ? own : found.slice(0, 1);
   const services: DetectedService[] = [];
-  for (const f of COMPOSE_FILES) {
-    if (!(await exists(join(root, f)))) continue;
-    composeFiles.push(f);
+  for (const f of composeFiles) {
     let doc: { services?: Record<string, unknown> };
     try {
-      doc = parseYaml(await readFile(join(root, f), 'utf8')) ?? {};
+      doc = parseYaml(await readFile(join(root, f), 'utf8'), { merge: true }) ?? {};
     } catch (e) {
       warnings.push(`${f} doesn’t parse: ${(e as Error).message.split('\n')[0]}`);
       continue;
@@ -147,9 +156,7 @@ export async function detectProject(dir: string): Promise<Detection> {
       } else services.push({ name, published: publishedPorts(svc), repo });
     }
   }
-  // An override file only makes sense with its base file; Treeyard's own file is usually all it needs.
-  const own = composeFiles.filter((f) => f.startsWith('docker-compose.treeyard'));
-  return { root, hasConfig: await findConfigFile(root), name: projectName(root), base, bases, repos, composeFiles: own.length ? own : composeFiles.slice(0, 1), services, warnings };
+  return { root, hasConfig: await findConfigFile(root), name: projectName(root), base, bases, repos, composeFiles, services, warnings };
 }
 
 export interface NewProjectConfig {

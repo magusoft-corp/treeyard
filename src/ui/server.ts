@@ -11,7 +11,7 @@ import { StepFailed } from '../core/journal.js';
 import * as M from '../core/machine.js';
 import { PortForwarder, isLoopback, lanAddresses, networkHosts, networkToken, rotateNetworkToken } from '../core/network.js';
 import { dockerInfo, ownedContainers } from '../core/compose.js';
-import { limits } from '../core/config.js';
+import { ConfigError, limits } from '../core/config.js';
 import { start as spawnProc, which, quote } from '../core/exec.js';
 import { readJournal } from '../core/journal.js';
 import type { Runtime } from '../core/registry.js';
@@ -498,8 +498,10 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       if (!compatible(pin.installed ?? pin.range, version)) return send(res, 409, { error: `${p.name} pins treeyard ${pin.installed ?? pin.range ?? '?'}, outside this machine service's ${version}; upgrade the project or the service` });
     }
     if (path === '/api/config' && m === 'GET') {
-      if (!p.loaded) return send(res, 409, { error: p.configError ?? 'The config doesn’t load' });
-      return send(res, 200, await (await import('../core/configEdit.js')).readEditable(p.loaded.file, p.loaded.config));
+      // Read the file as it is now, so the values shown are the ones the hash covers.
+      const np = await reload(id);
+      if (!np.loaded) return send(res, 409, { error: np.configError ?? 'The config doesn’t load' });
+      return send(res, 200, await (await import('../core/configEdit.js')).readEditable(np.loaded.file, np.loaded.config));
     }
     if (path === '/api/config' && m === 'POST') {
       if (!p.loaded) return send(res, 409, { error: p.configError ?? 'The config doesn’t load' });
@@ -528,6 +530,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
     if (path === '/api/plan' && m === 'POST') return send(res, 200, await p.plan(body as unknown as CreateInput));
     if (path === '/api/workspaces' && m === 'POST') {
       const input = body as unknown as CreateInput;
+      if (!String(input.key ?? '').trim()) input.autoKey = true;
       input.key = await p.resolveKey(input);
       const op = newOp('create', input.key, (emit, signal) => p.create(input, emit, signal));
       return send(res, 202, { op: op.id, key: input.key });
@@ -711,7 +714,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       });
       res.end(data);
     } catch (e) {
-      if (!res.headersSent) send(res, (e as { status?: number }).status ?? 500, { error: (e as Error).message });
+      if (!res.headersSent) send(res, (e as { status?: number }).status ?? (e instanceof ConfigError ? 400 : 500), { error: (e as Error).message });
       else res.end();
     }
   });
