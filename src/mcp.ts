@@ -144,7 +144,7 @@ export const TOOLS: Tool[] = [
   {
     name: 'create_workspace',
     title: 'Create workspace',
-    description: 'Creates a workspace for a task: a worktree of the root repo plus worktrees of the chosen repos, on new branches, with its own stack on its own port block. A failed create rolls back. Returns the same details as get_workspace.',
+    description: 'Creates a workspace for a task: a worktree of the root repo plus worktrees of the chosen repos, on new branches, with its own stack on its own port block. A failed create stops and keeps its finished steps, so the developer sees it in Treeyard and can retry or roll it back. Returns the same details as get_workspace.',
     inputSchema: object(
       {
         ...KEY,

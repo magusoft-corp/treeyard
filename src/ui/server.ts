@@ -323,6 +323,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       workspaces: ws,
       merged,
       failed: failed.map((w) => w.key),
+      rolledBack: p.loaded ? await p.rolledBack().catch(() => []) : [],
       trust: trust ? { trusted: trust.trusted, firstTime: trust.firstTime, changes: trust.changes } : null,
       memory: m,
       disk: diskSizes(id, p),
@@ -522,6 +523,7 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       if (action === 'cache-keys' && m === 'GET') return send(res, 200, await p.cacheKeys(key));
       if (action === 'last-test' && m === 'GET') return send(res, 200, { lines: await p.lastTestOutput(key) });
       if (action === 'journal' && m === 'GET') return send(res, 200, await readJournal(p.config.name, key));
+      if (action === 'rolled-back-log' && m === 'GET') return send(res, 200, { lines: await p.rolledBackLog(key) });
       if (action === 'logs' && m === 'GET') {
         const write = sse(res);
         const ac = new AbortController();
@@ -562,6 +564,9 @@ export async function serve(initial: Project | null, o: ServeOptions) {
           return send(res, 202, { op: newOp('create', key, (emit, signal) => p.resumeCreate(key, emit, signal)).id });
         case 'rollback':
           return send(res, 202, { op: newOp('rollback', key, (emit) => p.rollbackCreate(key, emit)).id });
+        case 'dismiss':
+          await p.dismissRolledBack(key);
+          return send(res, 200, { ok: true });
         case 'remove':
           return send(res, 202, { op: newOp('remove', key, (emit) => p.remove(key, { resume: !!body.resume }, emit)).id });
         case 'add-repo':

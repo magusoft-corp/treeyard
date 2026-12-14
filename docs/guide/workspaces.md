@@ -156,6 +156,7 @@ In a terminal, Treeyard asks:
 ```
 
 Without a terminal it rolls back, so nothing is left behind, unless you passed `--keep`.
+The log stays, and the UI and `ty ls` show the failed create until you dismiss it or create the key again.
 With `--keep`, or after choosing keep, the workspace stays in the state Create failed, and you decide later:
 
 ```sh

@@ -354,6 +354,8 @@ function renderList() {
     const sug = S.st.agents?.suggestion ?? [];
     if (sug.length) items.push(['ok', `<b>Use Treeyard from ${esc(agentNames(sug))}.</b> Your AI agents can then create workspaces, run tests in them and clean up.`, '<div class="attn-a"><button class="btn" type="button" id="agNo">Not now</button><button class="btn primary" type="button" id="agYes">Set up</button></div>']);
     for (const k of S.st.failed) items.push(['err', `<b>${esc(k)}</b> didn’t finish. Retry or roll back.`, `<button class="btn" type="button" data-goto="${esc(k)}">Show</button>`]);
+    for (const r of S.st.rolledBack ?? [])
+      items.push(['err', `<b>${esc(r.key)}</b>: creating it failed${r.step ? ` at “${esc(r.step)}”` : ''} and was rolled back. ${r.error ? `<span class="mono">${esc(r.error)}</span>` : ''}`, `<div class="attn-a"><button class="btn" type="button" data-rbdismiss="${esc(r.key)}">Dismiss</button><button class="btn" type="button" data-rblog="${esc(r.key)}">Log</button></div>`]);
     if (items.length)
       sc.insertAdjacentHTML(
         'afterbegin',
@@ -376,6 +378,14 @@ function renderList() {
         render();
       };
     sc.querySelectorAll('[data-goto]').forEach((b) => (b.onclick = () => select(b.dataset.goto)));
+    sc.querySelectorAll('[data-rblog]').forEach((b) => (b.onclick = () => openRolledBackLog(b.dataset.rblog)));
+    sc.querySelectorAll('[data-rbdismiss]').forEach(
+      (b) =>
+        (b.onclick = async () => {
+          await post(`/api/workspaces/${encodeURIComponent(b.dataset.rbdismiss)}/dismiss`, {}).catch(fail);
+          await refresh();
+        }),
+    );
     return;
   }
   const head = (t) => `<div class="bar"><h1>${t}</h1></div>`;
@@ -1720,6 +1730,15 @@ document.addEventListener('click', (e) => {
   if (!e.target.closest('#menu') && !e.target.closest('#moreBtn') && !e.target.closest('#projBtn')) $('#menu').hidden = true;
   if (!e.target.closest('#vsc') && !e.target.closest('#vscBtn') && !e.target.closest('#rdyCode') && !e.target.closest('[data-m="editor"]')) $('#vsc').hidden = true;
 });
+
+async function openRolledBackLog(key) {
+  try {
+    const { lines } = await get(`/api/workspaces/${encodeURIComponent(key)}/rolled-back-log`);
+    modal(`<div class="mh">Create log of ${esc(key)}</div><div class="mb"><pre class="term" style="height:auto;max-height:60vh;margin:0">${lines.map(colorLine).join('\n') || '<span class="muted">The log is empty.</span>'}</pre></div><div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Close</button></div>`);
+  } catch (e) {
+    fail(e);
+  }
+}
 
 async function openEnv(w) {
   try {

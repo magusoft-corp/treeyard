@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlink
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parse } from 'jsonc-parser';
-import { backupPath, client, isStale, register, repairStale, rowState, status, unregister, type Env, type ServerCommand } from '../../src/core/agents.js';
+import { backupPath, claudeProfiles, client, isStale, register, repairStale, rowState, status, unregister, type Env, type ServerCommand } from '../../src/core/agents.js';
 
 const cmd: ServerCommand = { command: '/usr/bin/env', args: ['node', 'mcp'] };
 const cmd2: ServerCommand = { command: '/bin/sh', args: ['-c', 'ty mcp'] };
@@ -62,6 +62,22 @@ describe('agent registration', () => {
     await register(agent('claude-code'), e, cmd);
     expect(existsSync(join(e.home, '.claude.json'))).toBe(false);
     expect(existsSync(join(e.home, 'alt', '.claude.json'))).toBe(true);
+  });
+
+  it('registers Claude Code in every CLAUDE_CONFIG_DIR profile it has seen', async () => {
+    const e = env();
+    process.env.TREEYARD_HOME = mkdtempSync(join(tmpdir(), 'ty-home-'));
+    mkdirSync(join(e.home, 'profiles/work'), { recursive: true });
+    e.vars.CLAUDE_CONFIG_DIR = join(e.home, 'profiles/work');
+    expect((await claudeProfiles(e)).map((c) => c.id)).toEqual(['claude-code@~']);
+    delete e.vars.CLAUDE_CONFIG_DIR;
+    const [work] = await claudeProfiles(e);
+    expect(work.id).toBe('claude-code@~/profiles/work');
+    expect(work.name).toBe('Claude Code (~/profiles/work)');
+    await register(agent(work.id), e, cmd);
+    expect((await status(agent('claude-code@~/profiles/work'), e)).registration).toEqual({ kind: 'registered', command: cmd });
+    expect(existsSync(join(e.home, 'profiles/work/.claude.json'))).toBe(true);
+    expect(existsSync(join(e.home, '.claude.json'))).toBe(false);
   });
 
   it('updates an entry in place and keeps the fields the user added', async () => {

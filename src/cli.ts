@@ -135,9 +135,11 @@ async function handleCreateFailure(p: Project, key: string, e: unknown, opts: { 
       process.stderr.write(`Kept. Continue later with ${ty} add ${key} --resume, or roll back with ${ty} add ${key} --rollback.\n`);
       process.exit(1);
     }
-    if (!process.stdin.isTTY) process.stderr.write('Rolling back, so nothing is left behind (pass --keep to keep the finished steps).\n');
-    await p.rollbackCreate(key, progressPrinter(!!opts.verbose)).catch(fail);
+    const unattended = !process.stdin.isTTY;
+    if (unattended) process.stderr.write('Rolling back, so nothing is left behind (pass --keep to keep the finished steps).\n');
+    await p.rollbackCreate(key, progressPrinter(!!opts.verbose), { record: unattended }).catch(fail);
     process.stderr.write(`Rolled back: worktrees, port block and containers removed.\n`);
+    if (unattended) process.stderr.write(`The log stays at ${e.logFile}; Treeyard shows this failure until it is dismissed.\n`);
     process.exit(1);
   }
 }
@@ -400,8 +402,10 @@ program
   .action(async (o) => {
     const p = await project();
     const list = await p.list({ git: !!o.git || !!o.json }).catch(fail);
-    if (o.json) console.log(JSON.stringify(list, null, 2));
-    else printWorkspaces(list);
+    if (o.json) return console.log(JSON.stringify(list, null, 2));
+    printWorkspaces(list);
+    for (const r of await p.rolledBack().catch(() => []))
+      console.log(`${c.yellow('!')} ${c.bold(r.key)}: creating it failed${r.step ? ` at "${r.step}"` : ''} and was rolled back ${c.dim(`(${new Date(r.at).toLocaleString()}, log ${r.log})`)}`);
   });
 
 program
@@ -1104,9 +1108,10 @@ agents
       return console.log(JSON.stringify({ command: current, agents: out }, null, 2));
     }
     const mark = { ready: ok, 'not-set-up': c.dim('·'), 'other-copy': c.yellow('!'), moved: c.yellow('!'), unreadable: no } as const;
-    for (const { s, state, detail } of rows) {
-      if (!s.installed && state !== 'unreadable') continue;
-      console.log(`${mark[state]} ${s.client.id.padEnd(16)} ${s.client.name.padEnd(20)} ${c.dim(detail)}`);
+    const shown = rows.filter((r) => r.s.installed || r.state === 'unreadable');
+    const idW = Math.max(16, ...shown.map((r) => r.s.client.id.length));
+    for (const { s, state, detail } of shown) {
+      console.log(`${mark[state]} ${s.client.id.padEnd(idW)} ${c.dim(detail)}`);
     }
     const missing = rows.filter((r) => !r.s.installed && r.state !== 'unreadable').map((r) => r.s.client.id);
     if (missing.length) console.log(c.dim(`Not found: ${missing.join(', ')}`));
