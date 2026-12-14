@@ -3,7 +3,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { commandDescription, commandSteps, ConfigError, keyPattern, type Step, limits, loadConfig, portOffsets, workspacesDir, type LoadedConfig, type RunSpec, type TreeyardConfig } from './config.js';
-import { exists } from './fsutil.js';
+import { exists, readJson, writeJsonAtomic } from './fsutil.js';
 import * as G from './git.js';
 import * as C from './compose.js';
 import { assignPorts, block, canBind, nextFreeInBlock, portHolder, slotOfPort, type Block } from './ports.js';
@@ -25,6 +25,14 @@ export interface RepoChoice {
   branch?: string;
   base?: string;
   detached?: boolean;
+}
+
+export interface RolledBack {
+  key: string;
+  at: string;
+  step: string | null;
+  error: string | null;
+  log: string;
 }
 
 export interface CreateInput {
@@ -567,6 +575,7 @@ export class Project {
       cache: rec.cache,
     });
     await addProject(this.root, this.config.name).catch(() => {});
+    await rm(paths.logs(this.config.name, p.key), { recursive: true, force: true });
     const j = newJournal('create', this.config.name, p.key, steps, { start: input.start !== false });
     await saveJournal(j);
     return holding(p.key, 'create', () => this.runCreate(j, progress, signal));
@@ -601,17 +610,22 @@ export class Project {
     });
   }
 
-  async rollbackCreate(key: string, progress?: Progress): Promise<void> {
+  /** `record` keeps the log and a note of the failure, so a rollback nobody watched (an agent, a script) still shows in Treeyard. */
+  async rollbackCreate(key: string, progress?: Progress, opts: { record?: boolean } = {}): Promise<void> {
     claim(key, 'rollback');
     const j = await this.pendingJournal(key, 'create').catch((e) => {
       busyOps.delete(key);
       throw e;
     });
+    const failed = j.steps.find((s) => s.status === 'failed');
     const log = await makeLogger(this.config.name, key, 'create', progress);
     try {
       await rollbackSteps(j, this.createDefs(j), { key }, log, progress);
       await clearJournal(this.config.name, key);
-      await rm(paths.logs(this.config.name, key), { recursive: true, force: true });
+      if (opts.record) {
+        const rec: RolledBack = { key, at: new Date().toISOString(), step: failed?.label ?? null, error: failed?.error ?? null, log: log.file };
+        await writeJsonAtomic(paths.rolledBack(this.config.name, key), rec);
+      } else await rm(paths.logs(this.config.name, key), { recursive: true, force: true });
       progress?.({ type: 'done', ok: true, logFile: log.file });
     } catch (e) {
       progress?.({ type: 'done', ok: false, error: (e as Error).message, logFile: log.file });
@@ -619,6 +633,31 @@ export class Project {
     } finally {
       busyOps.delete(key);
     }
+  }
+
+  /** Creates that failed and were rolled back on their own, newest first. */
+  async rolledBack(): Promise<RolledBack[]> {
+    const dir = join(paths.home(), 'logs', this.config.name);
+    const keys = await readdir(dir).catch(() => [] as string[]);
+    const live = new Set((await this.records()).map((w) => w.key));
+    const out: RolledBack[] = [];
+    for (const k of keys) {
+      if (live.has(k)) continue;
+      const r = await readJson<RolledBack | null>(paths.rolledBack(this.config.name, k), null);
+      if (r) out.push(r);
+    }
+    return out.sort((a, b) => b.at.localeCompare(a.at));
+  }
+
+  async rolledBackLog(key: string): Promise<string[]> {
+    const r = await readJson<RolledBack | null>(paths.rolledBack(this.config.name, key), null);
+    if (!r) throw new Error(`No rolled-back create for ${key}`);
+    return (await readFile(r.log, 'utf8').catch(() => '')).split('\n').filter(Boolean);
+  }
+
+  async dismissRolledBack(key: string): Promise<void> {
+    if ((await this.records()).some((w) => w.key === key)) throw new Error(`${key} has a workspace; nothing to dismiss`);
+    await rm(paths.logs(this.config.name, key), { recursive: true, force: true });
   }
 
   private async pendingJournal(key: string, op: Journal['op']): Promise<Journal> {

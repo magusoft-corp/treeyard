@@ -165,7 +165,9 @@ The file is removed when the operation finishes or is rolled back.
 | `logs/<project>/<key>/<service>.host.log` | Output of a service that runs on the host, shown by [`ty logs`](/reference/cli#ty-logs). |
 | `logs/service.log` | Output of the machine service on macOS. On Linux it goes to the systemd user journal (`journalctl --user -u treeyard`). |
 
-A workspace's log folder is removed with the workspace, and when its create is rolled back.
+A workspace's log folder is removed with the workspace, and when you roll its create back.
+A create that `ty add` rolled back on its own, without a terminal (an agent or a script), keeps its folder with `create.log` and `rolled-back.json` (the failed step, its error and when).
+The UI and `ty ls` show it until you dismiss it or create that key again.
 When a step fails, Treeyard prints the path of its log.
 
 ### stacks/
@@ -207,8 +209,10 @@ An invalid entry is replaced by the default port or a new token.
 Which agents Treeyard set up, so it keeps them pointing at the server when Treeyard or Node moves, and which agents the AI agents view already offered once:
 
 ```json
-{ "registered": ["claude-code", "codex"], "suggested": ["claude-code", "codex", "cursor"] }
+{ "registered": ["claude-code", "codex"], "suggested": ["claude-code", "codex", "cursor"], "claudeDirs": ["~/.claude-config/work"] }
 ```
+
+`claudeDirs` lists the Claude Code profile folders (`CLAUDE_CONFIG_DIR`) Treeyard has seen; each is offered as its own agent.
 
 ### Update files
 

@@ -121,7 +121,7 @@ Put them after the repo arguments, or the repos are read as their values.
 :::
 
 When a step fails on a terminal, `ty add` asks whether to retry the step, roll back or keep the finished steps.
-Without a terminal it rolls back, unless you pass `--keep`.
+Without a terminal it rolls back, unless you pass `--keep`, and keeps the log; the UI and `ty ls` show the failure until you dismiss it.
 A kept create continues with `ty add <key> --resume` or is undone with `ty add <key> --rollback`.
 The create fails before it starts when the key is taken, a branch is checked out elsewhere, a repo has no checkout in the main project, or Docker isn't running and the stack would start.
 It warns when the stack needs more Docker memory than is free.

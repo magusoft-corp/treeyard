@@ -136,6 +136,31 @@ describe('workspaces on git (no Docker needed)', () => {
     await p.remove('SHOP-5');
   });
 
+  it('keeps the log and a note of an unattended rollback until it is dismissed or the key is created again', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    const p = await trusted(main);
+    await p.create({ key: 'SHOP-6', repos: [{ name: 'api' }] }).catch(() => {});
+    await p.rollbackCreate('SHOP-6', undefined, { record: true });
+    const [r] = await p.rolledBack();
+    expect(r).toMatchObject({ key: 'SHOP-6', step: expect.any(String), error: expect.any(String) });
+    expect(existsSync(r.log)).toBe(true);
+    expect((await p.rolledBackLog('SHOP-6')).length).toBeGreaterThan(0);
+    await p.dismissRolledBack('SHOP-6');
+    expect(await p.rolledBack()).toEqual([]);
+
+    await p.create({ key: 'SHOP-6', repos: [{ name: 'api' }] }).catch(() => {});
+    await p.rollbackCreate('SHOP-6', undefined, { record: true });
+    writeFileSync(join(main, 'local.secrets'), 'fixed');
+    await p.create({ key: 'SHOP-6', repos: [{ name: 'api' }] });
+    expect(await p.rolledBack()).toEqual([]);
+    await p.remove('SHOP-6');
+
+    rmSync(join(main, 'local.secrets'));
+    await p.create({ key: 'SHOP-7', repos: [{ name: 'api' }] }).catch(() => {});
+    await p.rollbackCreate('SHOP-7');
+    expect(await p.rolledBack()).toEqual([]);
+  });
+
   it('removes a root whose submodules someone initialised inside it, after checking them', async () => {
     const { main } = fixture({ config: gitOnlyConfig() });
     writeFileSync(join(main, 'local.secrets'), '');

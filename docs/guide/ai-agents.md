@@ -74,6 +74,10 @@ See the [CLI reference](/reference/cli#ty-agents) for every option.
 On macOS, Claude Desktop and VS Code keep their settings under `~/Library/Application Support/` instead of `~/.config/`; Zed uses `~/.config/zed` on both.
 Treeyard follows the variables that move these folders: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, `QWEN_HOME`, `COPILOT_HOME`, `CLINE_DIR` and `XDG_CONFIG_HOME`.
 
+Claude Code with several profiles, each started with its own `CLAUDE_CONFIG_DIR` (from direnv, a shell alias or another app), shows one row per profile, such as `claude-code@~/.claude-config/work`.
+Treeyard finds a profile when `ty` runs with that variable set and, on Linux, when a running process of yours has it set, and remembers it in `agents.json`.
+Set each profile up once; an agent started in a profile without Treeyard has no Treeyard tools.
+
 An agent counts as installed when its settings folder exists or its program is on your `PATH`.
 
 ### Any other agent
