@@ -25,10 +25,15 @@ export async function ensureDir(dir: string): Promise<void> {
 const rand = () => randomBytes(6).toString('hex');
 
 export async function writeJsonAtomic(file: string, data: unknown, opts: { mode?: number } = {}): Promise<void> {
+  await writeTextAtomic(file, JSON.stringify(data, null, 2) + '\n', opts);
+}
+
+/** Writes a file through a temporary sibling and a rename, so readers never see half of it. */
+export async function writeTextAtomic(file: string, text: string, opts: { mode?: number } = {}): Promise<void> {
   await ensureDir(dirname(file));
   const tmp = `${file}.${process.pid}.${rand()}.tmp`;
   try {
-    await writeFile(tmp, JSON.stringify(data, null, 2) + '\n', { mode: opts.mode ?? 0o666, flag: 'wx' });
+    await writeFile(tmp, text, { mode: opts.mode ?? 0o666, flag: 'wx' });
     await rename(tmp, file);
   } catch (e) {
     await unlink(tmp).catch(() => {});

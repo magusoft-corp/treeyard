@@ -70,11 +70,11 @@ From top to bottom:
 
 - **Project switcher.**
   The project's name; click it to switch between registered projects.
-  In the machine service and the desktop app it also has **Add project…**, which asks for a folder with a `treeyard.config.ts` (the same as [`ty project add`](/guide/machine-service#projects)).
+  In the machine service and the desktop app it also has **Add or set up a project…**; see [Add a project](#add-a-project).
   A project that pins a Treeyard version outside the running one is marked "version mismatch": you can look at it, but changes are off.
 - **Search or run…** opens the [command menu](#command-menu).
 - **Shortcuts** lists the [keyboard shortcuts](#keyboard-shortcuts).
-- **Workspaces**, **Pull requests** and **Ports**, then under **Stacks**: **Main stack**, **Orphaned**, **Caches**, **Updates**, **AI agents** and **Network**.
+- **Workspaces**, **Pull requests**, **Ports** and **Project settings**, then under **Stacks**: **Main stack**, **Orphaned**, **Caches**, **Updates**, **AI agents** and **Network**.
   Counters show the number of workspaces, open pull requests, port blocks in use, orphaned stacks, cache size and a new version.
 - **Docker memory**: memory used out of Docker's limit, "Room for about N more stacks" (from `limits.memoryPerStack`) and "N of M stacks running" (from `limits.maxRunning`).
 - **Run doctor** runs the same checks as `ty doctor`.
@@ -189,14 +189,19 @@ The fields, top to bottom:
   Treeyard looks for the branch in every repo, fills in the title and key, ticks the repos that have the branch and checks it out there.
   It warns when the branch is already checked out in another workspace and offers to open it.
   See [Reviewing pull requests](/guide/reviewing-pull-requests).
-- **Title** (optional): used in the branch name; defaults to the ticket key.
-- **Ticket**: a ticket key such as `SHOP-142` or a short lowercase slug.
+- **Title** (optional): used in the branch name.
+- **Key** (optional): a ticket key such as `SHOP-142` or a short lowercase slug.
   A pasted ticket URL or branch name is reduced to its key.
-  Under the field you see the folder and stack name it will use, or why the key is refused.
+  Left empty, Treeyard picks one: the title as a slug, or `review-<base>` for a workspace detached at a base, with `-2`, `-3`… when it is taken.
+  The field shows the key it will use; under it you see the folder and stack name, or why the key is refused.
 - **Repos and branches**: one row per repo.
   The root is always included; tick the repos the task touches.
-  Each row has the branch name (default `feature/<KEY>-<title>`) and a base: "from main", or "detached, for review" to check out a branch that is already checked out elsewhere.
-  The root row offers "new from main" or "detached at main" instead.
+  Each row has the branch name (default `feature/<KEY>-<title>`) and a base: "from main" (a new or existing branch), or "detached at main", "detached at develop"… for each offered base.
+  Detached checks out that base as it is, without a branch, so the branch field is not needed; clearing the branch field does the same.
+  Use it to review or try the current `develop` without creating a branch.
+
+![A review workspace without a key or a branch](../images/review-workspace.png)
+
   A repo without a checkout in the main project is greyed out, with the `git submodule update --init` command to fix it.
 - **Run** (click **Change** to open): for each service that has a `host` command, Docker, "Host (prints command)" or Off; each optional service Off or On; **Ports**: "Port block" or "Internal only"; **Caches**: "Reuse" or "Build everything".
   The summary next to **Run** shows the current choice, for example "port block · reuse caches".
@@ -235,7 +240,35 @@ When the create failed before the workspace was recorded, there is nothing to ke
 If you close the dialog instead, the workspace stays in the **Unfinished** group with **Retry from that step** and **Roll back**.
 A removal that stops halfway stays in **Removal unfinished** with **Continue removal** (`ty rm <KEY> --resume`).
 
+## Add a project
+
+**Add or set up a project…** in the project switcher (or **Add project…** when there are none) opens a folder browser: go up with **↑**, open a folder by clicking it, or type a path.
+Folders marked **git** are repositories and **treeyard** already have a config.
+Choose the main checkout of a repository and press **Use this folder**.
+
+![The Add project folder browser](../images/add-project.png)
+
+- A folder with a `treeyard.config.ts` is added as it is, after a warning that its config is code that runs on this computer (the same as [`ty project add`](/guide/machine-service#projects)).
+- Any other folder gets a setup form, filled in from what Treeyard reads in it without running anything: the name from the folder, the base branch from `origin`, the submodules as repos, and the compose files with their services and published ports.
+  Adjust the port variables and offsets, the link of each service, which repo turns it on (or opt-in per workspace), and the memory, then press **Create config and add project**.
+  Treeyard writes `treeyard.config.ts`, checks that it loads, and registers the project; commit the file like any other.
+
+![Setting up a new project](../images/setup-project.png)
+
+Browsing folders and setting up projects work only in Treeyard on the host, not in a [network session](/guide/network-access).
+
 ## Views
+
+### Project settings
+
+Edits the common properties of `treeyard.config.ts`: name, base branch, ticket link and caches; the workspaces folder and key pattern; repos with their path, base and the services they turn on; compose files and services with their ports, link, memory and optional label; the agent and terminal commands; and the limits.
+
+![Project settings](../images/project-settings.png)
+
+**Save** changes only what you edited and keeps the rest of the file as written, comments included; commands, checks, hooks and anything else stay in the file.
+Before writing, Treeyard checks that the edited config loads and passes the same rules as `ty doctor`; it refuses to save when the file changed since you opened it, when a value you edited is computed in code, or when you rename a project that still has workspaces.
+A config whose default export isn't an object literal is shown read only.
+Saving changes a committed file, so the next workspace asks you to [trust](/concepts/how-it-works#trust) it again; existing workspaces keep the config of their own branch.
 
 ### Pull requests
 

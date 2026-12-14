@@ -60,7 +60,7 @@ export interface DesktopUpdater {
 
 /** What a network session may not do: anything that acts on the host's own desktop, settings or trust. */
 export function hostOnly(method: string, path: string): boolean {
-  if (path === '/api/agents' || path.startsWith('/api/agents/') || path.startsWith('/api/machine/') || path.startsWith('/api/desktop/') || path.startsWith('/api/projects') || path === '/api/settings') return true;
+  if (path === '/api/agents' || path.startsWith('/api/agents/') || path.startsWith('/api/machine/') || path.startsWith('/api/desktop/') || path.startsWith('/api/projects') || path === '/api/settings' || path.startsWith('/api/fs/') || path === '/api/config') return true;
   if (method === 'POST' && (path === '/api/trust' || path === '/api/network' || path.startsWith('/api/network/') || path === '/api/orphans/prune' || path === '/api/caches/remove')) return true;
   if (path === '/api/updates/preview') return true;
   return /^\/api\/workspaces\/[^/]+\/(code|terminal|debug|agent)$/.test(path);
@@ -373,6 +373,17 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       await load();
       return send(res, 200, e);
     }
+    // Folder picker and setup of new projects: they read names and files, and never load a project's config.
+    if (path === '/api/fs/list' && m === 'GET') return send(res, 200, await (await import('../core/setup.js')).listDirs(url.searchParams.get('dir') ?? undefined));
+    if (path === '/api/projects/detect' && m === 'GET') return send(res, 200, await (await import('../core/setup.js')).detectProject(String(url.searchParams.get('dir'))));
+    if (path === '/api/projects/setup' && m === 'POST') {
+      const S = await import('../core/setup.js');
+      const det = await S.detectProject(String(body.path));
+      await S.writeNewConfig(det.root, body.config as never);
+      const e = await addProject(det.root, (await Project.open(det.root)).name);
+      await load();
+      return send(res, 200, e);
+    }
     if (path === '/api/projects/remove' && m === 'POST') {
       await removeProject(String(body.id));
       projects.delete(String(body.id));
@@ -486,6 +497,19 @@ export async function serve(initial: Project | null, o: ServeOptions) {
       const version = await M.treeyardVersion();
       if (!compatible(pin.installed ?? pin.range, version)) return send(res, 409, { error: `${p.name} pins treeyard ${pin.installed ?? pin.range ?? '?'}, outside this machine service's ${version}; upgrade the project or the service` });
     }
+    if (path === '/api/config' && m === 'GET') {
+      if (!p.loaded) return send(res, 409, { error: p.configError ?? 'The config doesn’t load' });
+      return send(res, 200, await (await import('../core/configEdit.js')).readEditable(p.loaded.file, p.loaded.config));
+    }
+    if (path === '/api/config' && m === 'POST') {
+      if (!p.loaded) return send(res, 409, { error: p.configError ?? 'The config doesn’t load' });
+      const E = await import('../core/configEdit.js');
+      const ops = Array.isArray(body.ops) ? (body.ops as Array<{ path: string[]; value?: unknown }>) : [];
+      const saved = await E.saveConfig(p.loaded.file, String(body.hash), ops, { canRename: !(await p.records()).length });
+      const np = await reload(id);
+      if (np.loaded && np.name !== p.name) await addProject(np.root, np.name);
+      return send(res, 200, { hash: saved.hash, configError: np.configError });
+    }
     if (path === '/api/new' && m === 'GET') {
       const c = p.config;
       const mem = memory();
@@ -504,8 +528,9 @@ export async function serve(initial: Project | null, o: ServeOptions) {
     if (path === '/api/plan' && m === 'POST') return send(res, 200, await p.plan(body as unknown as CreateInput));
     if (path === '/api/workspaces' && m === 'POST') {
       const input = body as unknown as CreateInput;
+      input.key = await p.resolveKey(input);
       const op = newOp('create', input.key, (emit, signal) => p.create(input, emit, signal));
-      return send(res, 202, { op: op.id });
+      return send(res, 202, { op: op.id, key: input.key });
     }
     if (wsm) {
       if (!action && m === 'GET') {

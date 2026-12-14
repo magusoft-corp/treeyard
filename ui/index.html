@@ -16,6 +16,7 @@
     <button class="nav" type="button" data-view="worktrees"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4" cy="3.5" r="1.5"/><circle cx="4" cy="12.5" r="1.5"/><circle cx="12" cy="6" r="1.5"/><path d="M4 5v6M12 7.5c0 2.5-3 2-7 3.5"/></svg>Workspaces<span class="count" id="cWt"></span></button>
     <button class="nav" type="button" data-view="pulls" aria-keyshortcuts="R"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4" cy="3.5" r="1.5"/><circle cx="4" cy="12.5" r="1.5"/><circle cx="12" cy="12.5" r="1.5"/><path d="M4 5v6M12 11V7.5c0-1.5-1-2.5-2.5-2.5H8M9.5 3.5 8 5l1.5 1.5"/></svg>Pull requests<span class="count" id="cPulls"></span></button>
     <button class="nav" type="button" data-view="ports" aria-keyshortcuts="P"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M5 7v2M8 7v2M11 7v2"/></svg>Ports<span class="count" id="cPorts"></span></button>
+    <button class="nav" type="button" data-view="config"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6"/><circle cx="10" cy="4.5" r="1.5"/><circle cx="6" cy="11.5" r="1.5"/></svg>Project settings</button>
     <div class="group">Stacks</div>
     <button class="nav" type="button" data-view="main"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2 14 5 8 8 2 5z"/><path d="m2 8 6 3 6-3M2 11l6 3 6-3"/></svg>Main stack</button>
     <button class="nav" type="button" data-view="orphans"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M8 5v3.5M8 11h0"/></svg>Orphaned<span class="count" id="cOrph"></span></button>
@@ -43,8 +44,8 @@
       <fieldset id="nFields" class="nwf">
         <div class="nw-key nw-from"><label for="nFrom">From</label><input id="nFrom" class="nw-in mono" autocomplete="off" spellcheck="false" placeholder="Pull request link or branch to review (optional)"><button class="btn sm" type="button" id="nFromBtn">Find</button></div>
         <div class="note" id="nFromMsg" hidden></div>
-        <input class="mt" id="nTitle" aria-label="Title" placeholder="Title (optional, defaults to the ticket key)">
-        <div class="nw-key"><label for="nKey">Ticket</label><input id="nKey" class="nw-in mono" autocomplete="off" spellcheck="false" placeholder="ABC-123"><span class="note" id="nKeyMsg"></span></div>
+        <input class="mt" id="nTitle" aria-label="Title" placeholder="Title (optional)">
+        <div class="nw-key"><label for="nKey">Key</label><input id="nKey" class="nw-in mono" autocomplete="off" spellcheck="false" placeholder="ABC-123 (optional)"><span class="note" id="nKeyMsg"></span></div>
         <div class="nw-sec">Repos and branches</div>
         <div class="nw-rows" id="nRepos"></div>
         <details class="nw-run" id="nRunBox"><summary><span class="muted">Run</span> <span id="nRunSum"></span> <span class="link" style="margin-left:auto">Change</span></summary>

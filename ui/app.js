@@ -196,6 +196,7 @@ async function loadView(v) {
     if (v === 'updates') S.views.updates = await get('/api/updates');
     if (v === 'pulls') S.views.pulls = await get('/api/pulls');
     if (v === 'network') S.views.network = await get('/api/network');
+    if (v === 'config' && !S.st?.project.configError && !(S.cfg && cfgOps().length)) await loadConfigView();
     if (S.view === v) render();
   } catch (e) {
     fail(e);
@@ -204,8 +205,8 @@ async function loadView(v) {
 
 function renderOffline(e) {
   if (e.data?.noProjects) {
-    $('#paneList').innerHTML = `<div class="bar"><h1>Treeyard</h1></div><div class="callout" style="margin:12px 16px"><div class="grow"><b>No projects yet.</b> Add a folder with a <span class="mono">treeyard.config.ts</span>.</div><button class="btn primary" type="button" id="offAdd">Add project…</button></div>`;
-    $('#offAdd').onclick = openAddProject;
+    $('#paneList').innerHTML = `<div class="bar"><h1>Treeyard</h1></div><div class="callout" style="margin:12px 16px"><div class="grow"><b>No projects yet.</b> Add a git repository; Treeyard sets up its <span class="mono">treeyard.config.ts</span> if it has none.</div><button class="btn primary" type="button" id="offAdd">Add project…</button></div>`;
+    $('#offAdd').onclick = () => openAddProject();
     return;
   }
   $('#paneList').innerHTML = `<div class="bar"><h1>Treeyard</h1></div><div class="callout err" style="margin:12px 16px">${ICON.orphan}<div class="grow"><b>Can’t reach ty ui.</b> ${esc(e.message)}. Start it again with <span class="mono">ty ui</span>.</div></div>`;
@@ -216,7 +217,7 @@ function renderOffline(e) {
 function switchProject(id) {
   PROJECT = id;
   history.replaceState(null, '', `/?project=${encodeURIComponent(id)}`);
-  Object.assign(S, { meta: null, selected: null, details: {}, out: {}, cmdOut: {}, prs: {}, views: {}, tab: 'services', view: 'worktrees' });
+  Object.assign(S, { meta: null, cfg: null, selected: null, details: {}, out: {}, cmdOut: {}, prs: {}, views: {}, tab: 'services', view: 'worktrees' });
   refresh();
 }
 
@@ -231,7 +232,7 @@ function openProjects(btn) {
         (p) => `<button type="button" data-p="${esc(p.id)}"><span class="logo" style="width:18px;height:18px;border-radius:5px;display:grid;place-items:center;font-size:10px;font-weight:700;background:${p.compatible ? 'var(--accent)' : 'var(--yellow)'};color:var(--accent-fg);flex:none">${esc(p.name[0]?.toUpperCase() ?? '?')}</span><span style="display:grid;min-width:0"><span>${esc(p.name)}${p.compatible ? '' : ' <span class="note" style="color:var(--yellow)">version mismatch</span>'}</span><span class="note" style="overflow-wrap:anywhere">${esc(p.root)}${p.pinned ? ` · ${esc(p.pinned)}` : ''}</span></span>${p.id === st.projectId ? '<span class="kbd">✓</span>' : ''}</button>`,
       )
       .join('') +
-    (machine && !st.remote ? '<hr><button type="button" data-p="add">Add project…</button>' : '') +
+    (machine && !st.remote ? '<hr><button type="button" data-p="add">Add or set up a project…</button>' : '') +
     `<div class="note" style="padding:6px 8px;border-top:1px solid var(--line);margin-top:4px">${machine ? `Machine service ${esc(st.machine?.version ?? st.version)} serves every registered project.` : `This is ${esc(st.project.name)}’s own UI. Run <span class="mono">ty service install</span> for one UI across projects.`}</div>`;
   m.hidden = false;
   m.style.top = r.bottom + 4 + 'px';
@@ -248,20 +249,180 @@ function openProjects(btn) {
   );
 }
 
-function openAddProject() {
-  modal(`<div class="mh">Add project</div><div class="mb"><label class="nw-key" style="grid-template-columns:60px minmax(0,1fr)"><span>Folder</span><input class="nw-in mono" id="apPath" placeholder="/home/you/code/project" spellcheck="false"></label>
-    <div class="note">A folder with a <span class="mono">treeyard.config.ts</span>. CLI <span class="mono">ty project add &lt;path&gt;</span></div></div>
-    <div class="mf"><span class="sp"></span><button class="btn" type="button" id="mClose">Cancel</button><button class="btn primary" type="button" id="apGo">Add</button></div>`);
-  $('#apGo').onclick = async () => {
-    try {
-      const e = await post('/api/projects', { path: $('#apPath').value.trim() });
-      $('#rmScrim').hidden = true;
-      toast(`${ICON.ok} Added ${esc(e.name)}`);
-      switchProject(e.id);
-    } catch (err) {
-      fail(err);
-    }
+const AP = { dir: null, det: null, form: null };
+const envName = (svc, i) => `${svc.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'SVC'}_PORT${i ? '_' + (i + 1) : ''}`;
+
+function apShell(title, body, foot) {
+  modal(`<div class="mh">${title}</div><div class="mb">${body}</div><div class="mf"><span class="sp"></span>${foot}</div>`);
+  $('#rmBox').style.width = 'min(860px, 100%)';
+}
+
+/** Add project: browse to a folder, then add its config or set Treeyard up in it. */
+async function openAddProject(dir) {
+  let l;
+  try {
+    l = await get(`/api/fs/list${dir ? `?dir=${encodeURIComponent(dir)}` : ''}`);
+  } catch (e) {
+    return fail(e);
+  }
+  AP.dir = l.dir;
+  apShell(
+    'Add project',
+    `<div class="ap-path"><button class="btn" type="button" id="apUp" ${l.parent ? '' : 'disabled'} aria-label="Parent folder">↑</button><input class="nw-in mono" id="apPath" value="${esc(l.dir)}" spellcheck="false" aria-label="Folder"><button class="btn" type="button" id="apGo">Open</button></div>
+    <div class="ap-list" role="list">${
+      l.entries.length
+        ? l.entries
+            .map(
+              (e) => `<button type="button" data-dir="${esc(e.path)}"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" style="color:var(--muted)"><path d="M2 4.5h4l1.5 1.5H14v6.5H2z"/></svg><span class="grow">${esc(e.name)}</span>${e.config ? '<span class="chip">treeyard</span>' : ''}${e.git ? '<span class="chip">git</span>' : ''}</button>`,
+            )
+            .join('')
+        : '<div class="note" style="padding:10px">No folders here.</div>'
+    }${l.truncated ? '<div class="note" style="padding:6px 10px">Showing the first 500 folders.</div>' : ''}</div>
+    <div class="note">Choose the main checkout of a git repository. A folder with <span class="mono">treeyard.config.ts</span> is added as it is; any other folder gets a config set up from its submodules and compose files. CLI <span class="mono">ty project add &lt;path&gt;</span></div>`,
+    `<button class="btn" type="button" id="mClose">Cancel</button><button class="btn primary" type="button" id="apPick">Use this folder</button>`,
+  );
+  $('#apUp').onclick = () => openAddProject(l.parent);
+  $('#apGo').onclick = () => openAddProject($('#apPath').value.trim());
+  $('#apPath').addEventListener('keydown', (e) => e.key === 'Enter' && openAddProject($('#apPath').value.trim()));
+  $('#rmBox').querySelectorAll('[data-dir]').forEach((b) => (b.onclick = () => openAddProject(b.dataset.dir)));
+  $('#apPick').onclick = () => apDetect($('#apPath').value.trim() || l.dir);
+}
+
+async function apDetect(dir) {
+  let det;
+  try {
+    det = await get(`/api/projects/detect?dir=${encodeURIComponent(dir)}`);
+  } catch (e) {
+    return fail(e);
+  }
+  AP.det = det;
+  if (det.hasConfig) {
+    apShell(
+      'Add project',
+      `<div class="prop" style="grid-template-columns:70px minmax(0,1fr)"><span class="k">Folder</span><span class="v mono">${esc(det.root)}</span></div>
+      <div class="callout warn">${WARN}<div class="grow"><b>This folder already has ${esc(det.hasConfig.split('/').pop())}.</b> Adding the project loads that file, which is code and runs on this computer. Add only projects you trust; Treeyard still asks before it runs their hooks.</div></div>`,
+      `<button class="btn" type="button" id="apBack">Back</button><button class="btn primary" type="button" id="apAdd">Add project</button>`,
+    );
+    $('#apBack').onclick = () => openAddProject(det.root);
+    $('#apAdd').onclick = async () => {
+      try {
+        const e = await post('/api/projects', { path: det.root });
+        $('#rmScrim').hidden = true;
+        toast(`${ICON.ok} Added ${esc(e.name)}`);
+        switchProject(e.id);
+      } catch (err) {
+        fail(err);
+      }
+    };
+    return;
+  }
+  let off = 0;
+  AP.form = {
+    name: det.name,
+    base: det.base,
+    tracker: '',
+    repos: det.repos.map((r) => ({ ...r, on: r.initialized, base: '' })),
+    files: det.composeFiles.join(', '),
+    services: det.services.map((s) => ({
+      name: s.name,
+      on: true,
+      ports: s.published.slice(0, 3).map((p, i) => ({ env: envName(s.name, i), offset: ++off, target: p })),
+      http: '',
+      memory: '',
+      by: s.repo ?? '@optional',
+    })),
   };
+  apSetupForm();
+}
+
+function apSetupForm() {
+  const det = AP.det;
+  const f = AP.form;
+  const repoOpts = (by) => f.repos.filter((r) => r.on).map((r) => `<option value="${esc(r.name)}" ${by === r.name ? 'selected' : ''}>${esc(r.name)}</option>`).join('') + `<option value="@optional" ${by === '@optional' ? 'selected' : ''}>opt-in per workspace</option>`;
+  apShell(
+    'Set up a new project',
+    `<div class="note">No <span class="mono">treeyard.config.ts</span> in <span class="mono">${esc(det.root)}</span> yet. Treeyard read the folder without running anything; check what it found and adjust.</div>
+    ${det.warnings.map((w) => `<div class="callout warn">${WARN}<div class="grow">${esc(w)}</div></div>`).join('')}
+    <div class="cf-grid">
+      ${cfField('Name', 'Lowercase letters, digits and dashes', `<input class="nw-in mono" id="apName" value="${esc(f.name)}" spellcheck="false">`)}
+      ${cfField('Base branch', 'New branches start here', `<input class="nw-in mono" id="apBase" value="${esc(f.base)}" list="apBases" spellcheck="false"><datalist id="apBases">${det.bases.map((b) => `<option value="${esc(b)}">`).join('')}</datalist>`)}
+      ${cfField('Ticket link', 'Optional; <span class="mono">{key}</span> is the workspace key', `<input class="nw-in" id="apTracker" value="${esc(f.tracker)}" placeholder="https://tracker.example.com/browse/{key}" spellcheck="false">`)}
+      ${cfField('Compose files', det.composeFiles.length ? 'Found in the folder' : 'None found; leave empty for worktrees without a stack', `<input class="nw-in mono" id="apFiles" value="${esc(f.files)}" placeholder="docker-compose.yml" spellcheck="false">`)}
+    </div>
+    <div class="sect"><h3>Repos</h3>${
+      f.repos.length
+        ? `<div class="tablewrap"><table class="table cf-table"><thead><tr><th></th><th>Name</th><th>Path</th><th>Base</th></tr></thead><tbody>${f.repos
+            .map((r, i) => `<tr><td><input type="checkbox" data-apr="${i}" ${r.on ? 'checked' : ''} aria-label="Include ${esc(r.name)}"></td><td><input class="nw-in mono" data-aprn="${i}" value="${esc(r.name)}"></td><td class="mono">${esc(r.path)}${r.initialized ? '' : ' <span class="note">not checked out</span>'}</td><td><input class="nw-in mono" data-aprb="${i}" value="${esc(r.base)}" placeholder="${esc(f.base)}"></td></tr>`)
+            .join('')}</tbody></table></div>`
+        : '<div class="note">No submodules: workspaces get a worktree of the root repo. Add nested repos later in Project settings.</div>'
+    }</div>
+    <div class="sect"><h3>Services</h3>${
+      f.services.length
+        ? `<div class="tablewrap"><table class="table cf-table"><thead><tr><th></th><th>Service</th><th>Ports (env = offset)</th><th>Link</th><th>Started by</th><th>Memory GB</th></tr></thead><tbody>${f.services
+            .map(
+              (s, i) => `<tr><td><input type="checkbox" data-aps="${i}" ${s.on ? 'checked' : ''} aria-label="Include ${esc(s.name)}"></td><td class="mono">${esc(s.name)}</td>
+              <td><input class="nw-in mono" data-app="${i}" value="${esc(s.ports.map((p) => `${p.env}=${p.offset}`).join(', '))}" placeholder="none"></td>
+              <td><select class="nw-in" data-aph="${i}"><option value="">—</option>${s.ports.map((p) => `<option ${s.http === p.env ? 'selected' : ''}>${esc(p.env)}</option>`).join('')}</select></td>
+              <td><select class="nw-in" data-apb="${i}">${repoOpts(s.by)}</select></td>
+              <td><input class="nw-in" data-apm="${i}" type="number" min="0" step="0.05" value="${esc(s.memory)}" style="width:70px"></td></tr>`,
+            )
+            .join('')}</tbody></table></div>
+          <div class="note">Each port gets its own host port per workspace: the block start plus its offset. A service starts when a workspace includes the repo that turns it on; services nobody turns on are opt-in in the New workspace form.</div>`
+        : '<div class="note">No compose services found.</div>'
+    }</div>`,
+    `<button class="btn" type="button" id="apBack">Back</button><button class="btn primary" type="button" id="apCreate">Create config and add project</button>`,
+  );
+  const bind = (sel, fn, ev = 'input') => $('#rmBox').querySelectorAll(sel).forEach((el) => el.addEventListener(ev, () => fn(el)));
+  bind('#apName', (el) => (f.name = el.value.trim()));
+  bind('#apBase', (el) => (f.base = el.value.trim()));
+  bind('#apTracker', (el) => (f.tracker = el.value.trim()));
+  bind('#apFiles', (el) => (f.files = el.value));
+  bind('[data-apr]', (el) => ((f.repos[el.dataset.apr].on = el.checked), apSetupForm()), 'change');
+  bind('[data-aprn]', (el) => (f.repos[el.dataset.aprn].name = el.value.trim()));
+  bind('[data-aprb]', (el) => (f.repos[el.dataset.aprb].base = el.value.trim()));
+  bind('[data-aps]', (el) => (f.services[el.dataset.aps].on = el.checked), 'change');
+  bind('[data-app]', (el) => ((f.services[el.dataset.app].ports = Object.entries(parsePorts(el.value)).map(([env, offset]) => ({ env, offset }))), apSetupForm()), 'change');
+  bind('[data-aph]', (el) => (f.services[el.dataset.aph].http = el.value), 'change');
+  bind('[data-apb]', (el) => (f.services[el.dataset.apb].by = el.value), 'change');
+  bind('[data-apm]', (el) => (f.services[el.dataset.apm].memory = el.value));
+  $('#apBack').onclick = () => openAddProject(det.root);
+  $('#apCreate').onclick = apCreate;
+}
+
+function apConfig() {
+  const f = AP.form;
+  const repos = f.repos.filter((r) => r.on);
+  const svcs = f.services.filter((s) => s.on);
+  const files = parseList(f.files);
+  const config = { name: f.name, base: f.base || undefined, tracker: f.tracker || undefined };
+  config.repos = Object.fromEntries(repos.map((r) => [r.name, { path: r.path, base: r.base || undefined, services: svcs.filter((s) => s.by === r.name).map((s) => s.name) }]));
+  if (files.length)
+    config.compose = {
+      files,
+      services: Object.fromEntries(
+        svcs.map((s) => [
+          s.name,
+          {
+            ports: s.ports.length ? Object.fromEntries(s.ports.map((p) => [p.env, p.offset])) : undefined,
+            http: s.http || undefined,
+            memory: s.memory === '' ? undefined : Number(s.memory),
+            optional: s.by === '@optional' || !repos.some((r) => r.name === s.by) ? s.name : undefined,
+          },
+        ]),
+      ),
+    };
+  return config;
+}
+
+async function apCreate() {
+  try {
+    const e = await post('/api/projects/setup', { path: AP.det.root, config: apConfig() });
+    $('#rmScrim').hidden = true;
+    toast(`${ICON.ok} Wrote treeyard.config.ts and added ${esc(e.name)}; review it in Project settings and commit it`);
+    switchProject(e.id);
+  } catch (err) {
+    fail(err);
+  }
 }
 
 function renderSide() {
@@ -429,6 +590,8 @@ function renderList() {
     renderPullsList(p, head, banner);
   } else if (S.view === 'network') {
     renderNetworkList(p, head, banner);
+  } else if (S.view === 'config') {
+    renderConfigList(p, head, banner);
   } else if (S.view === 'agents') {
     const v = S.views.agents;
     p.innerHTML = `${head('AI agents')}<div class="scroll" style="padding:16px;display:grid;gap:12px;align-content:start">${banner}
@@ -458,6 +621,7 @@ function renderDetail() {
     S.logES = null;
   }
   if (S.view === 'ports') return renderPortsDetail();
+  if (S.view === 'config') return renderConfigDetail();
   if (S.view === 'main') {
     const v = S.views.main;
     d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Main stack</b> <span class="mono">${esc(v?.project ?? '')}</span></div></div><div class="content">${
@@ -1773,7 +1937,7 @@ function openAddRepo(w) {
       .map(
         (r, i) => `<div class="nw-row"><label class="nw-name"><input type="radio" name="arRepo" value="${esc(r.name)}" ${i ? '' : 'checked'} ${r.available ? '' : 'disabled'}><span class="mono">${esc(r.name)}</span></label>
       <input class="nw-in mono" id="ar_b_${i}" aria-label="${esc(r.name)} branch" spellcheck="false" value="${esc(`feature/${w.key}`)}">
-      <select id="ar_x_${i}" aria-label="${esc(r.name)} base">${r.bases.map((b) => `<option value="${esc(b)}">from ${esc(b)}</option>`).join('')}<option value="@detached">detached, for review</option></select>
+      <select id="ar_x_${i}" aria-label="${esc(r.name)} base">${r.bases.map((b) => `<option value="${esc(b)}">from ${esc(b)}</option>`).join('')}${r.bases.map((b) => `<option value="@detached:${esc(b)}">detached at ${esc(b)}, no branch</option>`).join('')}</select>
       ${r.available ? '' : `<div class="nw-msg note">No checkout in the main project; run <span class="mono">git submodule update --init ${esc(r.path)}</span> there first.</div>`}</div>`,
       )
       .join('')}</div>
@@ -1783,8 +1947,11 @@ function openAddRepo(w) {
     const sel = document.querySelector('input[name="arRepo"]:checked');
     if (!sel) return;
     const i = avail.findIndex((r) => r.name === sel.value);
-    const base = $(`#ar_x_${i}`).value;
-    const body = { name: sel.value, branch: $(`#ar_b_${i}`).value.trim(), ...(base === '@detached' ? { detached: true } : { base }) };
+    const pick = $(`#ar_x_${i}`).value;
+    const at = pick.startsWith('@detached:') ? pick.slice(10) : null;
+    const branch = normBranch($(`#ar_b_${i}`).value);
+    // Detached at a base, or no branch typed: check the base out as is, without a new branch.
+    const body = at !== null || !branch ? { name: sel.value, detached: true, base: at ?? pick } : { name: sel.value, branch, base: pick };
     $('#rmScrim').hidden = true;
     runOp(post(`/api/workspaces/${encodeURIComponent(w.key)}/add-repo`, body), w.key, (ok, e) => toast(ok ? `${ICON.ok} Added ${esc(body.name)} to ${esc(w.key)}${isRunning(w) ? '; start the stack again to run its services' : ''}` : `${ICON.fail} ${esc(e)}`));
   };
@@ -1950,6 +2117,282 @@ async function openVsc(btn, w) {
   p.style.top = Math.max(8, Math.min(r.bottom + 4, innerHeight - p.offsetHeight - 8)) + 'px';
 }
 
+// ---------- project settings (treeyard.config.ts) ----------
+
+const CF_SECTIONS = [
+  ['general', 'General', 'Name, base branch and ticket links'],
+  ['workspaces', 'Workspaces', 'Folder and key pattern'],
+  ['repos', 'Repos', 'Submodules and nested repos a workspace can include'],
+  ['services', 'Services', 'Compose files, ports and memory'],
+  ['tools', 'Tools', 'Agent and terminal commands'],
+  ['limits', 'Limits', 'Running stacks, memory and caches'],
+];
+const CF_LIMITS = [
+  ['maxRunning', 'Stacks running at once', '3'],
+  ['memoryPerStack', 'GB per stack without declared memory', '2'],
+  ['idleStopMinutes', 'Stop idle stacks after (minutes, 0 = never)', '120'],
+  ['cacheMaxAgeDays', 'Evict unused caches after (days)', '30'],
+  ['cacheMaxGb', 'Keep caches under (GB)', '20'],
+];
+const clone = (v) => JSON.parse(JSON.stringify(v));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const portsText = (ports) => Object.entries(ports ?? {}).map(([k, v]) => `${k}=${v}`).join(', ');
+const parsePorts = (t) => {
+  const out = {};
+  for (const part of t.split(/[,\s]+/).filter(Boolean)) {
+    const [k, v] = part.split('=');
+    out[k.trim()] = Number(v);
+  }
+  return out;
+};
+const listText = (l) => (l ?? []).join(', ');
+const parseList = (t) => t.split(/[,\n]+/).map((x) => x.trim()).filter(Boolean);
+
+async function loadConfigView() {
+  const c = await get('/api/config');
+  S.cfg = { loaded: c, draft: clone(c.values), error: null, saving: false };
+}
+
+/** The edits between what was loaded and the draft, as path/value operations for the server. */
+function cfgOps() {
+  const a = S.cfg.loaded.values;
+  const b = S.cfg.draft;
+  const ops = [];
+  const set = (path, from, to, empty = (v) => v === '' || v === null || v === undefined) => {
+    if (same(from, to)) return;
+    ops.push(empty(to) ? { path } : { path, value: to });
+  };
+  set(['name'], a.name, b.name);
+  set(['base'], a.base, b.base);
+  set(['tracker'], a.tracker, b.tracker);
+  if (a.cache !== b.cache) ops.push(b.cache ? { path: ['cache'] } : { path: ['cache'], value: false });
+  set(['workspaces', 'dir'], a.workspaces.dir, b.workspaces.dir);
+  set(['workspaces', 'keyPattern'], a.workspaces.keyPattern, b.workspaces.keyPattern);
+  for (const [k] of CF_LIMITS) set(['limits', k], a.limits[k], b.limits[k]);
+  for (const k of ['agent', 'terminal']) if (!same(a[k], b[k])) ops.push(b[k].length ? { path: [k, 'run'], value: b[k] } : { path: [k] });
+  const ra = a.repos;
+  const rb = b.repos;
+  for (const n of Object.keys(ra)) if (!rb[n]) ops.push({ path: ['repos', n] });
+  for (const [n, r] of Object.entries(rb)) {
+    if (!ra[n]) {
+      ops.push({ path: ['repos', n], value: Object.fromEntries(Object.entries(r).filter(([, v]) => v !== '' && !(Array.isArray(v) && !v.length))) });
+      continue;
+    }
+    set(['repos', n, 'path'], ra[n].path, r.path);
+    set(['repos', n, 'base'], ra[n].base, r.base);
+    set(['repos', n, 'services'], ra[n].services, r.services, (v) => !v.length);
+  }
+  if (!a.compose && b.compose?.files.length) ops.push({ path: ['compose'], value: { files: b.compose.files, services: b.compose.services } });
+  else if (a.compose && !b.compose?.files.length) ops.push({ path: ['compose'] });
+  else if (a.compose && b.compose) {
+    set(['compose', 'files'], a.compose.files, b.compose.files);
+    set(['compose', 'mainProject'], a.compose.mainProject, b.compose.mainProject);
+    const sa = a.compose.services;
+    const sb = b.compose.services;
+    for (const n of Object.keys(sa)) if (!sb[n]) ops.push({ path: ['compose', 'services', n] });
+    for (const [n, s] of Object.entries(sb)) {
+      if (!sa[n]) {
+        ops.push({ path: ['compose', 'services', n], value: Object.fromEntries(Object.entries(s).filter(([, v]) => v !== '' && v !== null && !(typeof v === 'object' && !Object.keys(v).length))) });
+        continue;
+      }
+      set(['compose', 'services', n, 'ports'], sa[n].ports, s.ports, (v) => !Object.keys(v).length);
+      set(['compose', 'services', n, 'http'], sa[n].http, s.http);
+      set(['compose', 'services', n, 'memory'], sa[n].memory, s.memory);
+      set(['compose', 'services', n, 'optional'], sa[n].optional, s.optional);
+    }
+  }
+  return ops;
+}
+
+function renderConfigList(p, head, banner) {
+  const c = S.cfg;
+  p.innerHTML = `${head('Project settings')}<div class="scroll">${banner}${CF_SECTIONS.map(
+    ([id, t, note]) => `<button class="row cf-nav" type="button" data-cfs="${id}" style="grid-template-columns:minmax(0,1fr);height:auto;padding:10px 16px"><span style="display:grid"><span>${t}</span><span class="note">${note}</span></span></button>`,
+  ).join('')}
+    ${c?.loaded ? `<div class="note" style="padding:12px 16px">Saved to <span class="mono" style="overflow-wrap:anywhere">${esc(c.loaded.file)}</span>. Commands, checks and hooks stay in the file; this page leaves them as written, comments included.</div>` : ''}</div>`;
+  p.querySelectorAll('[data-cfs]').forEach(
+    (b) =>
+      (b.onclick = () => {
+        const t = $(`#cf-${b.dataset.cfs}`);
+        if (t) t.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }),
+  );
+}
+
+function cfField(label, note, input) {
+  return `<label class="cf-f"><span>${label}${note ? `<span class="note">${note}</span>` : ''}</span>${input}</label>`;
+}
+const cfIn = (path, value, attrs = '') => `<input ${attrs.includes('class=') ? '' : 'class="nw-in"'} data-cf="${esc(path)}" value="${esc(value ?? '')}" spellcheck="false" autocomplete="off" ${attrs}>`;
+
+function renderConfigDetail() {
+  const d = $('#paneDetail');
+  const c = S.cfg;
+  if (!c) {
+    d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Project settings</b></div></div><div class="content"><div class="muted">${S.st.project.configError ? 'treeyard.config.ts doesn’t load; fix it in the file first.' : 'Loading…'}</div></div></div>`;
+    return;
+  }
+  const v = c.draft;
+  const ro = c.loaded.readOnly || remote();
+  const dirty = cfgOps().length;
+  const repoNames = Object.keys(v.repos);
+  const svcNames = Object.keys(v.compose?.services ?? {});
+  const repoRows = Object.entries(v.repos)
+    .map(
+      ([n, r]) => `<tr><td class="mono">${esc(n)}</td><td>${cfIn(`repos.${n}.path`, r.path, 'placeholder="services/api"')}</td><td>${cfIn(`repos.${n}.base`, r.base, `placeholder="${esc(v.base || 'main')}"`)}</td>
+      <td><div class="cf-chips">${svcNames.map((s) => `<label class="pick${r.services.includes(s) ? ' on' : ''}"><input type="checkbox" data-cfrs="${esc(n)}" value="${esc(s)}" ${r.services.includes(s) ? 'checked' : ''}>${esc(s)}</label>`).join('') || '<span class="note">No services</span>'}</div></td>
+      <td><button class="ibtn" type="button" data-cfdel="repos.${esc(n)}" aria-label="Remove ${esc(n)}">✕</button></td></tr>`,
+    )
+    .join('');
+  const svcRows = Object.entries(v.compose?.services ?? {})
+    .map(
+      ([n, s]) => `<tr><td class="mono">${esc(n)}</td><td>${cfIn(`svc.${n}.ports`, portsText(s.ports), 'placeholder="API_PORT=1" class="nw-in mono"')}</td>
+      <td><select class="nw-in" data-cf="svc.${esc(n)}.http"><option value="">—</option>${Object.keys(s.ports).map((k) => `<option ${s.http === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select></td>
+      <td>${cfIn(`svc.${n}.memory`, s.memory ?? '', 'type="number" min="0" step="0.05" placeholder="GB" style="width:80px"')}</td>
+      <td>${cfIn(`svc.${n}.optional`, s.optional, 'placeholder="Always on"')}</td>
+      <td><button class="ibtn" type="button" data-cfdel="svc.${esc(n)}" aria-label="Remove ${esc(n)}">✕</button></td></tr>`,
+    )
+    .join('');
+  d.innerHTML = `<div class="main"><div class="bar"><div class="crumbs"><b>Project settings</b> <span class="mono muted">${esc(c.loaded.file.split('/').pop())}</span></div><span class="sp"></span>
+    <span class="note" id="cfDirty">${dirty ? `${dirty} unsaved change${dirty > 1 ? 's' : ''}` : 'Saved'}</span>
+    <button class="btn" type="button" id="cfReset" ${dirty ? '' : 'disabled'}>Discard</button>
+    <button class="btn primary" type="button" id="cfSave" ${dirty && !ro && !c.saving ? '' : 'disabled'}>${c.saving ? 'Saving…' : 'Save'}</button></div>
+    <div class="content cf">
+    ${c.error ? `<div class="callout err">${ICON.fail}<div class="grow"><b>Not saved.</b> <span style="white-space:pre-wrap">${esc(c.error)}</span></div></div>` : ''}
+    ${c.loaded.readOnly ? `<div class="callout warn">${WARN}<div class="grow"><b>Read only.</b> ${esc(c.loaded.readOnly)}; edit treeyard.config.ts in your editor.</div></div>` : ''}
+    ${remote() ? `<div class="callout warn">${WARN}<div class="grow">Project settings can be changed in Treeyard on the host only.</div></div>` : ''}
+    <fieldset class="cf-body" ${ro ? 'disabled' : ''}>
+    <div class="sect" id="cf-general"><h3>General</h3><div class="cf-grid">
+      ${cfField('Name', 'Stack and image names; lowercase letters, digits and dashes', cfIn('name', v.name, 'class="nw-in mono"'))}
+      ${cfField('Base branch', 'New branches start here', cfIn('base', v.base, 'placeholder="main" class="nw-in mono"'))}
+      ${cfField('Ticket link', '<span class="mono">{key}</span> is replaced by the workspace key', cfIn('tracker', v.tracker, 'placeholder="https://tracker.example.com/browse/{key}"'))}
+      ${cfField('Reuse caches', 'Images and seeded snapshots from the same inputs', `<span><button class="switch" type="button" role="switch" id="cfCache" aria-checked="${v.cache}" aria-label="Reuse caches"></button></span>`)}
+    </div></div>
+    <div class="sect" id="cf-workspaces"><h3>Workspaces</h3><div class="cf-grid">
+      ${cfField('Folder', 'Relative to the main checkout', cfIn('workspaces.dir', v.workspaces.dir, `placeholder="../treeyard/${esc(v.name)}" class="nw-in mono"`))}
+      ${cfField('Key pattern', 'Regular expression; empty accepts ABC-123 or a lowercase slug', cfIn('workspaces.keyPattern', v.workspaces.keyPattern, 'placeholder="^[A-Z]+-\\d+$" class="nw-in mono"'))}
+    </div></div>
+    <div class="sect" id="cf-repos"><h3>Repos</h3>
+      <div class="tablewrap"><table class="table cf-table"><thead><tr><th>Name</th><th>Path</th><th>Base</th><th>Turns on</th><th></th></tr></thead><tbody>${repoRows || '<tr><td colspan="5" class="muted">Root only. Add the submodules or nested repos a workspace can include.</td></tr>'}</tbody></table></div>
+      <div class="cf-add"><input class="nw-in mono" id="cfNewRepo" placeholder="New repo name, e.g. api" spellcheck="false"><button class="btn sm" type="button" id="cfAddRepo">Add repo</button></div>
+    </div>
+    <div class="sect" id="cf-services"><h3>Services</h3><div class="cf-grid">
+      ${cfField('Compose files', 'Relative to the root worktree, in merge order', cfIn('compose.files', listText(v.compose?.files), 'placeholder="docker-compose.treeyard.yml" class="nw-in mono"'))}
+      ${cfField('Main stack project', 'Compose project of the main checkout’s own stack', cfIn('compose.mainProject', v.compose?.mainProject ?? '', `placeholder="${esc(S.st.project.root?.split('/').pop() ?? '')}" class="nw-in mono"`))}
+    </div>
+      <div class="tablewrap"><table class="table cf-table"><thead><tr><th>Service</th><th>Ports (env = offset 1–99)</th><th>Link</th><th>Memory</th><th>Optional label</th><th></th></tr></thead><tbody>${svcRows || '<tr><td colspan="6" class="muted">No services yet.</td></tr>'}</tbody></table></div>
+      <div class="cf-add"><input class="nw-in mono" id="cfNewSvc" placeholder="Service name from the compose file" spellcheck="false" ${v.compose?.files.length ? '' : 'disabled'}><button class="btn sm" type="button" id="cfAddSvc" ${v.compose?.files.length ? '' : 'disabled'}>Add service</button></div>
+    </div>
+    <div class="sect" id="cf-tools"><h3>Tools</h3><div class="cf-grid">
+      ${cfField('Agent command', 'For “Open agent here”, run in the root worktree', cfIn('agent', v.agent.map(shq).join(' '), 'placeholder="claude" class="nw-in mono"'))}
+      ${cfField('Terminal command', '<span class="mono">{{TY_ROOT}}</span> is the root worktree; empty uses the system terminal', cfIn('terminal', v.terminal.map(shq).join(' '), 'placeholder="system terminal" class="nw-in mono"'))}
+    </div></div>
+    <div class="sect" id="cf-limits"><h3>Limits</h3><div class="cf-grid">
+      ${CF_LIMITS.map(([k, label, def]) => cfField(label, '', cfIn(`limits.${k}`, v.limits[k] ?? '', `type="number" min="0" step="any" placeholder="${def}"`))).join('')}
+    </div></div>
+    </fieldset>
+    <div class="cli">Saves to <code>${esc(c.loaded.file)}</code>; review the change with <code>git diff</code> and commit it like any other.</div>
+    </div></div>`;
+  bindConfig(d);
+}
+
+function cfSetPath(path, raw) {
+  const v = S.cfg.draft;
+  const [a, b, c] = path.split('.');
+  const num = (x) => (x === '' ? null : Number(x));
+  if (a === 'name' || a === 'base' || a === 'tracker') v[a] = raw.trim();
+  else if (a === 'workspaces') v.workspaces[b] = raw.trim();
+  else if (a === 'limits') v.limits[b] = num(raw);
+  else if (a === 'agent' || a === 'terminal') v[a] = splitArgs(raw);
+  else if (a === 'repos') v.repos[b][c] = raw.trim();
+  else if (a === 'compose') {
+    v.compose ??= { files: [], mainProject: '', services: {} };
+    if (b === 'files') v.compose.files = parseList(raw);
+    else v.compose.mainProject = raw.trim();
+  } else if (a === 'svc') {
+    const s = v.compose.services[b];
+    if (c === 'ports') s.ports = parsePorts(raw);
+    else if (c === 'memory') s.memory = num(raw);
+    else s[c] = raw.trim();
+  }
+}
+
+function cfDirtyNote() {
+  const n = cfgOps().length;
+  $('#cfDirty').textContent = n ? `${n} unsaved change${n > 1 ? 's' : ''}` : 'Saved';
+  $('#cfReset').disabled = !n;
+  $('#cfSave').disabled = !n || !!S.cfg.loaded.readOnly || remote() || S.cfg.saving;
+}
+
+function bindConfig(d) {
+  d.querySelectorAll('[data-cf]').forEach((el) =>
+    el.addEventListener('input', () => {
+      cfSetPath(el.dataset.cf, el.value);
+      cfDirtyNote();
+    }),
+  );
+  // Ports decide which link options exist, so re-render those rows once a ports field is left.
+  d.querySelectorAll('[data-cf$=".ports"]').forEach((el) => el.addEventListener('change', () => keepFocus(renderConfigDetail)()));
+  d.querySelectorAll('[data-cfrs]').forEach(
+    (el) =>
+      (el.onchange = () => {
+        const r = S.cfg.draft.repos[el.dataset.cfrs];
+        r.services = el.checked ? [...new Set([...r.services, el.value])] : r.services.filter((s) => s !== el.value);
+        el.parentElement.classList.toggle('on', el.checked);
+        cfDirtyNote();
+      }),
+  );
+  d.querySelectorAll('[data-cfdel]').forEach(
+    (b) =>
+      (b.onclick = () => {
+        const [kind, name] = b.dataset.cfdel.split('.');
+        if (kind === 'repos') delete S.cfg.draft.repos[name];
+        else {
+          delete S.cfg.draft.compose.services[name];
+          for (const r of Object.values(S.cfg.draft.repos)) r.services = r.services.filter((s) => s !== name);
+        }
+        renderConfigDetail();
+      }),
+  );
+  $('#cfCache').onclick = () => {
+    S.cfg.draft.cache = !S.cfg.draft.cache;
+    $('#cfCache').setAttribute('aria-checked', String(S.cfg.draft.cache));
+    cfDirtyNote();
+  };
+  const add = (inp, fn) => {
+    const n = $(inp).value.trim();
+    if (!/^[a-zA-Z0-9][\w.-]*$/.test(n) || n === 'root') return toast('Use letters, digits, “.”, “_” or “-”; “root” is reserved', { error: true });
+    fn(n);
+    renderConfigDetail();
+  };
+  $('#cfAddRepo').onclick = () => add('#cfNewRepo', (n) => (S.cfg.draft.repos[n] ??= { path: '', base: '', services: [] }));
+  $('#cfAddSvc').onclick = () => add('#cfNewSvc', (n) => (S.cfg.draft.compose.services[n] ??= { ports: {}, http: '', memory: null, optional: '' }));
+  $('#cfReset').onclick = () => {
+    S.cfg.draft = clone(S.cfg.loaded.values);
+    S.cfg.error = null;
+    renderConfigDetail();
+  };
+  $('#cfSave').onclick = saveConfigView;
+}
+
+async function saveConfigView() {
+  const c = S.cfg;
+  c.saving = true;
+  c.error = null;
+  renderConfigDetail();
+  try {
+    const r = await post('/api/config', { hash: c.loaded.hash, ops: cfgOps() });
+    await loadConfigView();
+    toast(`${ICON.ok} Saved treeyard.config.ts${r.configError ? '; it doesn’t load: ' + esc(r.configError) : ''}`, { error: !!r.configError });
+    S.meta = null;
+    await refresh();
+    renderConfigDetail();
+  } catch (e) {
+    c.saving = false;
+    c.error = e.message;
+    renderConfigDetail();
+  }
+}
+
 // ---------- new workspace ----------
 
 const N = { op: null, opener: null, timer: null, plan: null, seq: 0, fromSeq: 0, pref: {} };
@@ -1983,7 +2426,7 @@ function nBuild() {
         ? `<div class="nw-row off" data-r="${i}"><span class="nw-name"><input type="checkbox" disabled aria-label="${esc(r.name)} has no checkout"><span class="mono">${esc(r.name)}</span></span><div class="note" style="grid-column:2 / -1">No checkout in the main project; run <span class="mono">git submodule update --init ${esc(r.path)}</span> there to use it.</div></div>`
         : `<div class="nw-row" data-r="${i}"><label class="nw-name"><input type="checkbox" id="r_${i}" ${r.fixed ? 'checked disabled' : ''} aria-label="Include ${esc(r.name)}"><span class="mono">${esc(r.name)}</span></label>
        <input class="nw-in mono" id="b_${i}" aria-label="${esc(r.name)} branch" spellcheck="false" autocomplete="off">
-       <select id="x_${i}" aria-label="${esc(r.name)} base">${r.bases.map((b) => `<option value="${esc(b)}">${r.fixed ? 'new from' : 'from'} ${esc(b)}</option>`).join('')}<option value="@detached">${r.fixed ? `detached at ${esc(r.bases[0])}` : 'detached, for review'}</option></select>
+       <select id="x_${i}" aria-label="${esc(r.name)} base"><optgroup label="New or existing branch">${r.bases.map((b) => `<option value="${esc(b)}">${r.fixed ? 'new from' : 'from'} ${esc(b)}</option>`).join('')}</optgroup><optgroup label="No branch, for review">${r.bases.map((b) => `<option value="@detached:${esc(b)}">detached at ${esc(b)}</option>`).join('')}</optgroup></select>
        <div class="nw-msg note" id="m_${i}"></div></div>`,
     )
     .join('');
@@ -1993,7 +2436,7 @@ function nBuild() {
       e.target.dataset.touched = '1';
       nPreview();
     });
-    $('#x_' + i).addEventListener('input', nPreview);
+    $('#x_' + i).addEventListener('input', () => nDetach(i));
     if (!r.fixed) $('#r_' + i).addEventListener('input', nPreview);
   });
   const svcs = S.meta.services;
@@ -2007,19 +2450,38 @@ function nBuild() {
   $('#nOpts').querySelectorAll('select').forEach((s) => s.addEventListener('input', nPreview));
 }
 
+/** A "detached at <base>" choice checks out the base itself, so the row needs no branch name. */
+function nDetach(i) {
+  const b = $('#b_' + i);
+  const at = $('#x_' + i).value.startsWith('@detached:');
+  if (at && b.dataset.saved === undefined) {
+    b.dataset.saved = b.dataset.touched ? b.value : '';
+    b.value = '';
+  } else if (!at && b.dataset.saved !== undefined) {
+    b.value = b.dataset.saved;
+    delete b.dataset.saved;
+  }
+  nPreview();
+}
+
 function nState() {
   const key = normKey();
   const title = $('#nTitle').value.trim();
   const rows = nRows().map((r, i) => {
     if (!r.available) return { ...r, i, on: false };
     const b = $('#b_' + i);
-    if (!b.dataset.touched) b.value = `feature/${key || 'KEY'}${title ? '-' + slug(title) : ''}`;
-    const base = $('#x_' + i).value;
-    const detached = base === '@detached' || base === '@pr';
-    return { ...r, i, on: !!r.fixed || $('#r_' + i).checked, branch: normBranch(b.value), base: detached ? r.bases[0] : base, detached, ref: base === '@pr' };
+    const sel = $('#x_' + i).value;
+    const ref = sel === '@pr';
+    const at = sel.startsWith('@detached:') ? sel.slice(10) : null;
+    const branch = normBranch(b.value);
+    // Untouched: the server names the branch (feature/<key>-<title>). Cleared: no branch, detached at the base.
+    const auto = !b.dataset.touched && at === null && !ref;
+    const detached = ref || at !== null || (!auto && !branch);
+    return { ...r, i, on: !!r.fixed || $('#r_' + i).checked, branch: auto ? undefined : branch, base: at ?? (ref ? r.bases[0] : sel), detached, ref, auto, at };
   });
   const root = rows[0];
   const repos = rows.slice(1).filter((r) => r.on);
+  const choice = (r) => (r.ref ? { detached: true, branch: r.branch } : r.detached ? { detached: true, base: r.base } : { branch: r.branch, base: r.base });
   const runtimes = {};
   $('#nOpts')
     .querySelectorAll('[data-rt]')
@@ -2030,8 +2492,8 @@ function nState() {
   const input = {
     key,
     title: title || undefined,
-    root: root.detached ? (root.ref ? { detached: true, branch: root.branch } : { detached: true, base: root.base }) : { branch: root.branch, base: root.base },
-    repos: repos.map((r) => (r.detached ? { name: r.name, branch: r.branch, detached: true } : { name: r.name, branch: r.branch, base: r.base })),
+    root: choice(root),
+    repos: repos.map((r) => ({ name: r.name, ...choice(r) })),
     runtimes,
     optional,
     ports: $('#nPorts').value === 'auto',
@@ -2040,13 +2502,16 @@ function nState() {
   return { key, title, rows, root, repos, input };
 }
 
-function nCli(st) {
+/** The CLI form of the dialog; `planned` names the branches the server picked for untouched rows. */
+function nCli(st, planned = {}) {
   const def = (r) => r.bases[0];
+  const spec = (r) => (r.ref ? `${r.branch}@detached` : r.detached ? `${r.base === def(r) ? '' : r.base}@detached` : `${r.branch ?? planned[r.name]?.branch ?? ''}${r.base !== def(r) ? '@' + r.base : ''}`);
+  const rootSpec = spec(st.root);
   return (
-    `${ty()} add ${st.key ? shq(st.key) : '<KEY>'}` +
+    `${ty()} add${st.key ? ' ' + shq(st.key) : ''}` +
     (st.title ? ` --title ${/^[^"$\`\\!]*$/.test(st.title) ? `"${st.title}"` : shq(st.title)}` : '') +
-    ` ${shq(`root=${st.root.detached ? `${st.root.ref ? st.root.branch : ''}@detached` : st.root.branch}${!st.root.detached && st.root.base !== def(st.root) ? '@' + st.root.base : ''}`)}` +
-    st.repos.map((r) => ` ${shq(`${r.name}=${r.branch}${r.detached ? '@detached' : r.base !== def(r) ? '@' + r.base : ''}`)}`).join('') +
+    (rootSpec ? ` ${shq(`root=${rootSpec}`)}` : '') +
+    st.repos.map((r) => ` ${shq(spec(r) ? `${r.name}=${spec(r)}` : r.name)}`).join('') +
     Object.entries(st.input.runtimes)
       .map(([s, v]) => ` --run ${s}=${v}`)
       .join('') +
@@ -2062,7 +2527,9 @@ function nPreview() {
   st.rows.forEach((r) => {
     if (!r.available) return;
     $(`.nw-row[data-r="${r.i}"]`).classList.toggle('off', !r.on);
-    $('#b_' + r.i).disabled = !r.on || (r.fixed && r.detached);
+    const b = $('#b_' + r.i);
+    b.disabled = !r.on || r.ref || r.at !== null;
+    b.placeholder = r.detached ? 'No branch: checks out the base' : 'Branch (empty: no new branch)';
     $('#x_' + r.i).disabled = !r.on;
   });
   const sum = [st.input.ports ? 'port block' : 'internal only', st.input.cache ? 'reuse caches' : 'build everything', ...Object.entries(st.input.runtimes).map(([s, v]) => `${s} ${v === 'host' ? 'on host' : 'off'}`), ...st.input.optional.map((o) => `${o} on`)];
@@ -2084,14 +2551,18 @@ async function nPlan(st) {
   if (seq !== N.seq || N.op) return;
   N.plan = plan;
   const typedKey = $('#nKey').value.trim() !== '';
-  $('#nKey').classList.toggle('bad', !!plan.keyError && typedKey);
-  $('#nKeyMsg').textContent = plan.keyError && typedKey ? plan.keyError : st.key ? `Folder ${plan.folder} · stack ${plan.stack}` : 'Enter a ticket key or a short slug';
-  $('#nKeyMsg').style.color = plan.keyError && typedKey ? 'var(--red)' : '';
+  $('#nKey').classList.toggle('bad', !!plan.keyError);
+  $('#nKey').placeholder = plan.autoKey ? plan.key : 'ABC-123 (optional)';
+  $('#nKeyMsg').textContent = plan.keyError ? plan.keyError : plan.key ? `${plan.autoKey ? 'Automatic key · ' : ''}Folder ${plan.folder} · stack ${plan.stack}` : 'Optional: a ticket key or a short slug';
+  $('#nKeyMsg').style.color = plan.keyError ? 'var(--red)' : '';
   const byName = Object.fromEntries([plan.root, ...plan.repos].filter((x) => x?.name).map((x) => [x.name, x]));
+  $('#nCli').textContent = nCli({ ...st, key: st.key || (plan.autoKey ? '' : plan.key) }, byName);
   st.rows.forEach((r) => {
     if (!r.available) return;
     const p = byName[r.name];
     const m = $('#m_' + r.i);
+    const b = $('#b_' + r.i);
+    if (r.auto && p?.branch && !b.dataset.touched) b.value = p.branch;
     $('#b_' + r.i).classList.toggle('bad', !!p?.error);
     m.innerHTML = !r.on ? 'Not in this workspace' : p?.error ? `<span style="color:var(--red)">${esc(p.error)}</span>` : esc(p?.describe ?? '');
   });
@@ -2107,7 +2578,7 @@ async function nPlan(st) {
       L.push(`<span class="${plan.memoryNeeded > freeGb ? 'err' : ''}">Needs about ${plan.memoryNeeded.toFixed(1)} GB of Docker memory; ${freeGb.toFixed(1)} GB free.</span>`);
     }
   }
-  const probs = plan.problems.filter((x) => x !== plan.keyError || typedKey);
+  const probs = plan.problems;
   if (probs.length) L.push(`<span class="err"><b>Can’t create yet:</b> ${esc(probs[0])}${probs.length > 1 ? ` (and ${probs.length - 1} more, shown above)` : ''}</span>${plan.trusted === false && plan.trustRef ? ' <button class="link" type="button" id="nTrust">Review…</button>' : ''}`);
   $('#nPreview').innerHTML = L.map((x) => `<div>${x}</div>`).join('');
   const nt = $('#nTrust');
@@ -2148,15 +2619,15 @@ async function nResolve() {
       const sel = $('#x_' + i);
       if (!r.fixed) $('#r_' + i).checked = !!x?.hasBranch;
       b.dataset.touched = '1';
+      delete b.dataset.saved;
       if (x?.hasBranch) {
         b.value = x.branch;
         if (!x.detached) option(sel, x.base, `from ${x.base}`);
-        else if (r.fixed) option(sel, '@pr', `detached at ${x.branch}`);
-        else sel.value = '@detached';
+        else option(sel, '@pr', `detached at ${x.branch}`);
       } else {
         // Not part of the change: when included anyway, it stands at its base, detached.
-        b.value = r.bases[0];
-        sel.value = '@detached';
+        b.value = '';
+        sel.value = `@detached:${r.bases[0]}`;
       }
     });
     const has = t.repos.filter((r) => r.hasBranch);
@@ -2293,7 +2764,8 @@ async function nRun(opPromise, key) {
   N.cancelled = false;
   let res;
   try {
-    const { op } = await opPromise;
+    const { op, key: resolved } = await opPromise;
+    if (resolved) key = resolved;
     N.op = { id: op, key };
     res = await stream(op, (e) => {
       if (e.type === 'plan') {
@@ -2375,7 +2847,9 @@ $('#newForm').onsubmit = (e) => {
   e.preventDefault();
   if (N.op || !N.plan || N.plan.problems.length) return;
   const st = nState();
-  nRun(post('/api/workspaces', st.input), st.key);
+  // The previewed key is the one created; the server derives it again only if none was shown.
+  const key = st.key || N.plan.key;
+  nRun(post('/api/workspaces', { ...st.input, key }), key);
 };
 
 // ---------- command palette ----------

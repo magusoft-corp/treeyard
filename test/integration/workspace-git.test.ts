@@ -55,6 +55,30 @@ describe('workspaces on git (no Docker needed)', () => {
     expect((await readRegistry()).workspaces).toEqual([]);
   });
 
+  it('creates a review workspace without a key or a branch, detached at the chosen base', async () => {
+    const { main } = fixture({ config: gitOnlyConfig() });
+    git(main, 'branch', 'develop');
+    writeFileSync(join(main, 'local.secrets'), 'TOKEN=dev\n');
+    const p = await trusted(main);
+    const input = { key: '', root: { detached: true, base: 'develop' }, repos: [{ name: 'api', detached: true, base: 'main' }] };
+    const plan = await p.plan(input);
+    expect(plan.problems).toEqual([]);
+    expect(plan.autoKey).toBe(true);
+    expect(plan.key).toBe('review-develop');
+    expect(plan.root.branch).toBeNull();
+    const w = await p.create({ ...input, key: await p.resolveKey(input) });
+    expect(w.key).toBe('review-develop');
+    expect(git(w.path, 'branch', '--show-current').trim()).toBe('');
+    expect(git(w.path, 'rev-parse', 'HEAD')).toBe(git(main, 'rev-parse', 'develop'));
+    expect(git(join(w.path, 'services/api'), 'branch', '--show-current').trim()).toBe('');
+    expect(git(main, 'branch', '--list').trim().split('\n')).toHaveLength(2);
+    // The next one gets a free key, normalized the way a later create sees it.
+    expect(await p.resolveKey(input)).toBe('review-develop-2');
+    expect(await p.resolveKey({ key: '', title: 'Fix' })).toBe('fix');
+    expect((await p.plan({ key: '', title: 'Check the cart' })).root.branch).toBe('feature/check-the-cart');
+    await p.remove('review-develop');
+  });
+
   it('refuses a branch that is checked out elsewhere and invalid keys', async () => {
     const { main } = fixture({ config: gitOnlyConfig() });
     const p = await trusted(main);
